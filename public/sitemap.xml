@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+        xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+  <url>
+    <loc>https://booyahdesk.com/</loc>
+    <lastmod>2026-11-15</lastmod>
+    <changefreq>daily</changefreq>
+    <priority>1.0</priority>
+    <image:image>
+      <image:loc>https://booyahdesk.com/hero-arena.jpg</image:loc>
+      <image:title>BooyahDesk Free Fire Tournament Bangladesh</image:title>
+    </image:image>
+    <image:image>
+      <image:loc>https://booyahdesk.com/pwa-512x512.png</image:loc>
+      <image:title>BooyahDesk Official Logo</image:title>
+    </image:image>
+    <image:image>
+      <image:loc>https://booyahdesk.com/cat-br.jpg</image:loc>
+      <image:title>Free Fire BR Match Tournament</image:title>
+    </image:image>
+    <image:image>
+      <image:loc>https://booyahdesk.com/cat-cs.jpg</image:loc>
+      <image:title>Free Fire Clash Squad Tournament</image:title>
+    </image:image>
+    <image:image>
+      <image:loc>https://booyahdesk.com/cat-lonewolf.jpg</image:loc>
+      <image:title>Free Fire Lone Wolf 1v1 Match</image:title>
+    </image:image>
+  </url>
+</urlset>

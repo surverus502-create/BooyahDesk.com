@@ -1,0 +1,6 @@
+{
+  "name": "BooyahDesk",
+  "description": "BooyahDesk – Professional Free Fire Tournament, Esports Arena & Match Management Platform",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

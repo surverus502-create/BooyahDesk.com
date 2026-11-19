@@ -1,0 +1,408 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Registered BooyahDesk player account, gaming profile, and dual wallet balances",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "numericId": { "type": "number" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "emailVerified": { "type": "boolean" },
+        "name": { "type": "string", "maxLength": 80 },
+        "firstName": { "type": "string", "maxLength": 40 },
+        "lastName": { "type": "string", "maxLength": 40 },
+        "username": { "type": "string", "maxLength": 40 },
+        "ign": { "type": "string", "maxLength": 40 },
+        "gameUid": { "type": "string", "maxLength": 30 },
+        "phone": { "type": "string", "maxLength": 15 },
+        "photoURL": { "type": "string", "maxLength": 150000 },
+        "coverUrl": { "type": "string", "maxLength": 200000 },
+        "avatarId": { "type": "string", "maxLength": 24 },
+        "depositBalance": { "type": "number" },
+        "winningBalance": { "type": "number" },
+        "totalKills": { "type": "number" },
+        "totalWins": { "type": "number" },
+        "matchesPlayed": { "type": "number" },
+        "totalEarned": { "type": "number" },
+        "referralCode": { "type": "string", "maxLength": 24 },
+        "referredBy": { "type": "string", "maxLength": 128 },
+        "referralCount": { "type": "number" },
+        "referralEarned": { "type": "number" },
+        "lastReferralClaimUid": { "type": "string", "maxLength": 128 },
+        "lastPromoClaimId": { "type": "string", "maxLength": 196 },
+        "lastDailyClaim": { "type": "number" },
+        "lastSpinClaim": { "type": "number" },
+        "banned": { "type": "boolean" }
+      },
+      "required": ["uid", "numericId", "email", "depositBalance", "winningBalance", "banned"]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Public non-PII player leaderboard statistics",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "numericId": { "type": "number" },
+        "name": { "type": "string", "maxLength": 80 },
+        "ign": { "type": "string", "maxLength": 40 },
+        "username": { "type": "string", "maxLength": 40 },
+        "photoURL": { "type": "string", "maxLength": 150000 },
+        "avatarId": { "type": "string", "maxLength": 24 },
+        "totalKills": { "type": "number" },
+        "totalWins": { "type": "number" },
+        "matchesPlayed": { "type": "number" },
+        "totalEarned": { "type": "number" },
+        "monthlyKey": { "type": "string", "maxLength": 16 },
+        "monthlyEarned": { "type": "number" },
+        "monthlyWins": { "type": "number" },
+        "monthlyMatches": { "type": "number" },
+        "lastEarnedAtMs": { "type": "number" },
+        "referralCode": { "type": "string", "maxLength": 24 },
+        "referralCount": { "type": "number" },
+        "referralEarned": { "type": "number" }
+      },
+      "required": ["uid", "name", "totalEarned"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Public BooyahDesk site configuration controlled by admin",
+      "type": "object",
+      "properties": {
+        "brandName": { "type": "string", "maxLength": 40 },
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string", "maxLength": 500 },
+        "communityChatLogo": { "type": "string", "maxLength": 150000 },
+        "gameRules": { "type": "array" },
+        "privacyPolicy": { "type": "object" },
+        "developerInfo": { "type": "object" }
+      },
+      "required": ["brandName"]
+    },
+    "AdminSecret": {
+      "title": "AdminSecret",
+      "description": "Restricted admin panel passcode and administrative settings",
+      "type": "object",
+      "properties": {
+        "passcode": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["passcode"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Tournament category definition",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 60 },
+        "subtitle": { "type": "string", "maxLength": 120 },
+        "imageUrl": { "type": "string", "maxLength": 160000 },
+        "active": { "type": "boolean" },
+        "order": { "type": "number" }
+      },
+      "required": ["id", "name", "active"]
+    },
+    "Match": {
+      "title": "Match",
+      "description": "Free Fire tournament match schedule, prize structure, and slot roster",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "matchNumber": { "type": "string", "maxLength": 24 },
+        "categoryId": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 100 },
+        "gameMode": { "type": "string", "enum": ["Solo", "Duo", "Squad"] },
+        "perspective": { "type": "string", "maxLength": 20 },
+        "map": { "type": "string", "maxLength": 40 },
+        "entryFee": { "type": "number" },
+        "totalPrize": { "type": "number" },
+        "perKill": { "type": "number" },
+        "topPrizes": { "type": "array" },
+        "maxSlots": { "type": "number" },
+        "filledSlots": { "type": "number" },
+        "slotTeams": { "type": "object" },
+        "slotProfiles": { "type": "object" },
+        "startTime": { "type": "number" },
+        "status": { "type": "string", "enum": ["upcoming", "live", "completed", "cancelled"] },
+        "randomPlayer": { "type": "boolean" },
+        "ruleId": { "type": "string", "maxLength": 64 },
+        "rules": { "type": "string", "maxLength": 3000 }
+      },
+      "required": ["id", "categoryId", "title", "gameMode", "entryFee", "totalPrize", "maxSlots", "filledSlots", "startTime", "status"]
+    },
+    "MatchRoomSecret": {
+      "title": "MatchRoomSecret",
+      "description": "Private Room ID and Password restricted to joined participants and admin",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "maxLength": 64 },
+        "roomPassword": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["roomId", "roomPassword"]
+    },
+    "Registration": {
+      "title": "Registration",
+      "description": "Player match join registration and team roster",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 196 },
+        "matchId": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "slotNumber": { "type": "number" },
+        "teamName": { "type": "string", "maxLength": 60 },
+        "entryFeePaid": { "type": "number" },
+        "status": { "type": "string", "enum": ["joined", "refunded", "completed"] }
+      },
+      "required": ["id", "matchId", "uid", "slotNumber", "status"]
+    },
+    "Deposit": {
+      "title": "Deposit",
+      "description": "User deposit request with TrxID verification",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "method": { "type": "string", "enum": ["bkash", "nagad", "rocket"] },
+        "senderPhone": { "type": "string", "pattern": "^01[3-9][0-9]{8}$" },
+        "trxId": { "type": "string", "maxLength": 60 },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] }
+      },
+      "required": ["id", "uid", "method", "senderPhone", "trxId", "amount", "status"]
+    },
+    "Withdrawal": {
+      "title": "Withdrawal",
+      "description": "User withdrawal request from Winning Balance",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "method": { "type": "string", "enum": ["bkash", "nagad", "rocket"] },
+        "accountType": { "type": "string", "enum": ["Personal", "Agent"] },
+        "phone": { "type": "string", "pattern": "^01[3-9][0-9]{8}$" },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "paid", "rejected"] }
+      },
+      "required": ["id", "uid", "method", "accountType", "phone", "amount", "status"]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Immutable wallet activity ledger entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 32 },
+        "amount": { "type": "number" },
+        "title": { "type": "string", "maxLength": 120 }
+      },
+      "required": ["id", "uid", "type", "amount", "title"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "In-app user and broadcast notification",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "maxLength": 500 },
+        "read": { "type": "boolean" }
+      },
+      "required": ["id", "uid", "title", "message", "read"]
+    },
+    "PromoCode": {
+      "title": "PromoCode",
+      "description": "Admin-managed wallet promo code",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 32 },
+        "amount": { "type": "number" },
+        "maxUses": { "type": "number" },
+        "usedCount": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["code", "amount", "maxUses", "usedCount", "active"]
+    },
+    "PromoClaim": {
+      "title": "PromoClaim",
+      "description": "Per-user promo redemption lock",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "code": { "type": "string", "maxLength": 32 },
+        "amount": { "type": "number" }
+      },
+      "required": ["uid", "code", "amount"]
+    },
+    "UsedTrx": {
+      "title": "UsedTrx",
+      "description": "Duplicate TrxID prevention lock",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "trxId": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["uid", "trxId"]
+    },
+    "Counter": {
+      "title": "Counter",
+      "description": "Sequential numeric user ID generator",
+      "type": "object",
+      "properties": {
+        "nextNumericId": { "type": "number" }
+      },
+      "required": ["nextNumericId"]
+    },
+    "TopUpOrder": {
+      "title": "TopUpOrder",
+      "description": "In-app Free Fire Diamond and Membership top-up order paid via wallet",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "packageId": { "type": "string", "maxLength": 64 },
+        "packageName": { "type": "string", "maxLength": 80 },
+        "playerUid": { "type": "string", "maxLength": 30 },
+        "price": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "completed", "rejected"] }
+      },
+      "required": ["id", "uid", "packageName", "playerUid", "price", "status"]
+    },
+    "Dispute": {
+      "title": "Dispute",
+      "description": "Anti-cheat and rule violation report submitted by match participants",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "matchId": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "suspectedIgn": { "type": "string", "maxLength": 60 },
+        "violationType": { "type": "string", "maxLength": 40 },
+        "proofUrl": { "type": "string", "maxLength": 500 },
+        "details": { "type": "string", "maxLength": 600 },
+        "status": { "type": "string", "enum": ["open", "resolved", "dismissed"] }
+      },
+      "required": ["id", "matchId", "uid", "suspectedIgn", "violationType", "status"]
+    },
+    "QuestClaim": {
+      "title": "QuestClaim",
+      "description": "Idempotent record of claimed daily/weekly quest reward per period",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 196 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "questId": { "type": "string", "maxLength": 64 },
+        "periodKey": { "type": "string", "maxLength": 32 },
+        "reward": { "type": "number" }
+      },
+      "required": ["id", "uid", "questId", "periodKey", "reward"]
+    },
+    "ReferralEvent": {
+      "title": "ReferralEvent",
+      "description": "Non-PII referral attribution record for tracking referrer quest progress",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "refereeUid": { "type": "string", "maxLength": 128 },
+        "referrerCode": { "type": "string", "maxLength": 24 },
+        "bonusAmount": { "type": "number" },
+        "claimedByReferrer": { "type": "boolean" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": ["refereeUid", "referrerCode", "createdAtMs"]
+    },
+    "LiveFeedItem": {
+      "title": "LiveFeedItem",
+      "description": "Public non-PII social proof ticker entry for real-time wins and withdrawals",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "type": { "type": "string", "enum": ["withdraw", "match_win", "win", "challenge", "challenge_win"] },
+        "text": { "type": "string", "maxLength": 180 },
+        "amount": { "type": "number" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": ["id", "type", "text", "amount", "createdAtMs"]
+    },
+    "CustomChallenge": {
+      "title": "CustomChallenge",
+      "description": "Player-created 1v1, 2v2, or 4v4 custom room challenge with entry fee escrow and proof verification",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "creatorUid": { "type": "string", "maxLength": 128 },
+        "creatorName": { "type": "string", "maxLength": 80 },
+        "creatorIgn": { "type": "string", "maxLength": 60 },
+        "opponentUid": { "type": "string", "maxLength": 128 },
+        "opponentIgn": { "type": "string", "maxLength": 60 },
+        "title": { "type": "string", "maxLength": 100 },
+        "mode": { "type": "string", "enum": ["1v1", "2v2", "4v4"] },
+        "map": { "type": "string", "maxLength": 40 },
+        "entryFee": { "type": "number" },
+        "commissionPercent": { "type": "number" },
+        "status": { "type": "string", "enum": ["open", "accepted", "proof_submitted", "completed", "cancelled"] },
+        "rules": { "type": "string", "maxLength": 1000 }
+      },
+      "required": ["id", "creatorUid", "creatorName", "creatorIgn", "title", "mode", "map", "entryFee", "commissionPercent", "status", "rules"]
+    },
+    "CustomChallengeRoomSecret": {
+      "title": "CustomChallengeRoomSecret",
+      "description": "Private Room ID and Password accessible only to challenge creator, opponent, and admin",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "maxLength": 64 },
+        "roomPassword": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["roomId", "roomPassword"]
+    },
+    "CommunityChatMessage": {
+      "title": "CommunityChatMessage",
+      "description": "Real-time message in the BooyahDesk player community chat supporting text, images, and voice notes",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "numericId": { "type": "number" },
+        "senderName": { "type": "string", "maxLength": 80 },
+        "senderUsername": { "type": "string", "maxLength": 40 },
+        "avatarId": { "type": "string", "maxLength": 24 },
+        "photoURL": { "type": "string", "maxLength": 150000 },
+        "isAdmin": { "type": "boolean" },
+        "msgType": { "type": "string", "enum": ["text", "image", "voice"] },
+        "text": { "type": "string", "maxLength": 300 },
+        "imageUrl": { "type": "string", "maxLength": 240000 },
+        "voiceUrl": { "type": "string", "maxLength": 260000 },
+        "voiceDuration": { "type": "number" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": ["id", "uid", "senderName", "createdAtMs"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": { "schema": { "$ref": "#/entities/User" }, "description": "Private user profiles & wallets" },
+    "/leaderboard/{uid}": { "schema": { "$ref": "#/entities/LeaderboardEntry" }, "description": "Public leaderboard entries" },
+    "/app_config/{docId}": { "schema": { "$ref": "#/entities/AppConfig" }, "description": "Public app configuration" },
+    "/admin_secrets/{docId}": { "schema": { "$ref": "#/entities/AdminSecret" }, "description": "Admin-only secrets" },
+    "/categories/{categoryId}": { "schema": { "$ref": "#/entities/Category" }, "description": "Tournament categories" },
+    "/matches/{matchId}": { "schema": { "$ref": "#/entities/Match" }, "description": "Tournament matches" },
+    "/matches/{matchId}/private/{docId}": { "schema": { "$ref": "#/entities/MatchRoomSecret" }, "description": "Private room ID & password" },
+    "/registrations/{regId}": { "schema": { "$ref": "#/entities/Registration" }, "description": "Match registrations" },
+    "/deposits/{depositId}": { "schema": { "$ref": "#/entities/Deposit" }, "description": "Deposit requests" },
+    "/withdrawals/{withdrawId}": { "schema": { "$ref": "#/entities/Withdrawal" }, "description": "Withdrawal requests" },
+    "/transactions/{txId}": { "schema": { "$ref": "#/entities/Transaction" }, "description": "Wallet ledger" },
+    "/notifications/{notifId}": { "schema": { "$ref": "#/entities/Notification" }, "description": "User & broadcast notifications" },
+    "/promo_codes/{code}": { "schema": { "$ref": "#/entities/PromoCode" }, "description": "Redeemable promo codes" },
+    "/promo_claims/{claimId}": { "schema": { "$ref": "#/entities/PromoClaim" }, "description": "Promo redemption records" },
+    "/used_trx/{trxKey}": { "schema": { "$ref": "#/entities/UsedTrx" }, "description": "Unique TrxID registry" },
+    "/counters/{counterId}": { "schema": { "$ref": "#/entities/Counter" }, "description": "Sequential counters" },
+    "/topup_orders/{orderId}": { "schema": { "$ref": "#/entities/TopUpOrder" }, "description": "Diamond top-up orders" },
+    "/disputes/{disputeId}": { "schema": { "$ref": "#/entities/Dispute" }, "description": "Anti-cheat dispute reports" },
+    "/quest_claims/{claimId}": { "schema": { "$ref": "#/entities/QuestClaim" }, "description": "Daily/Weekly quest reward claims" },
+    "/referral_events/{refereeUid}": { "schema": { "$ref": "#/entities/ReferralEvent" }, "description": "Referral tracking events" },
+    "/live_feed/{feedId}": { "schema": { "$ref": "#/entities/LiveFeedItem" }, "description": "Public real-time social proof feed" },
+    "/custom_challenges/{challengeId}": { "schema": { "$ref": "#/entities/CustomChallenge" }, "description": "1v1/2v2/4v4 player custom challenges" },
+    "/custom_challenges/{challengeId}/private/{docId}": { "schema": { "$ref": "#/entities/CustomChallengeRoomSecret" }, "description": "Private room credentials for custom challenges" },
+    "/community_chat/{msgId}": { "schema": { "$ref": "#/entities/CommunityChatMessage" }, "description": "Real-time community player chat messages" }
+  }
+}

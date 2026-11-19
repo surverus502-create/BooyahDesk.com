@@ -1,0 +1,769 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && 'email' in request.auth.token
+        && request.auth.token.email.lower() == 'rakib.hassan.425326@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isNotBanned() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.banned == false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 196 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidBdPhone(phone) {
+      return phone is string && (phone == '' || phone.matches('^01[3-9][0-9]{8}$'));
+    }
+
+    function isValidUserProfile(data, uid) {
+      return data.uid == uid
+        && data.numericId is number && data.numericId >= 100000
+        && data.email is string && data.email.size() <= 160
+        && data.name is string && data.name.size() <= 80
+        && data.depositBalance is number && data.depositBalance >= 0
+        && data.winningBalance is number && data.winningBalance >= 0
+        && data.totalKills is number && data.totalKills >= 0
+        && data.totalWins is number && data.totalWins >= 0
+        && data.matchesPlayed is number && data.matchesPlayed >= 0
+        && data.totalEarned is number && data.totalEarned >= 0
+        && data.banned is bool
+        && isValidBdPhone(data.phone)
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 150000))
+        && (!('coverUrl' in data) || (data.coverUrl is string && data.coverUrl.size() <= 200000))
+        && (!('avatarId' in data) || (data.avatarId is string && data.avatarId.size() <= 24))
+        && (!('bookmarkedMatches' in data) || (data.bookmarkedMatches is list && data.bookmarkedMatches.size() <= 50));
+    }
+
+    function isValidCustomChallenge(data) {
+      return data.id is string && data.id.size() >= 3 && data.id.size() <= 128
+        && data.creatorUid is string && data.creatorUid.size() >= 6 && data.creatorUid.size() <= 128
+        && data.creatorName is string && data.creatorName.size() <= 80
+        && data.creatorIgn is string && data.creatorIgn.size() >= 1 && data.creatorIgn.size() <= 60
+        && (!('creatorGameUid' in data) || (data.creatorGameUid is string && data.creatorGameUid.size() <= 30))
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 100
+        && data.mode in ['1v1', '2v2', '4v4']
+        && data.map is string && data.map.size() >= 2 && data.map.size() <= 40
+        && data.entryFee is number && data.entryFee >= 10 && data.entryFee <= 50000
+        && data.commissionPercent is number && data.commissionPercent >= 0 && data.commissionPercent <= 50
+        && data.status in ['open', 'accepted', 'proof_submitted', 'completed', 'cancelled']
+        && data.rules is string && data.rules.size() <= 1000
+        && data.opponentUid is string && data.opponentUid.size() <= 128
+        && data.opponentIgn is string && data.opponentIgn.size() <= 60
+        && (!('opponentGameUid' in data) || (data.opponentGameUid is string && data.opponentGameUid.size() <= 30))
+        && (!('opponentNote' in data) || (data.opponentNote is string && data.opponentNote.size() <= 300))
+        && (!('proofSubmittedAtMs' in data) || data.proofSubmittedAtMs is number)
+        && (!('resolvedAtMs' in data) || data.resolvedAtMs is number)
+        && (!('adminSeen' in data) || data.adminSeen is bool);
+    }
+
+    // 1. Users (Private profile & wallet; PII strictly isolated to owner & admin)
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isValidId(uid)
+        && isOwner(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().banned == false
+        && incoming().depositBalance == 0
+        && incoming().winningBalance == 0
+        && incoming().totalKills == 0
+        && incoming().totalWins == 0
+        && incoming().matchesPlayed == 0
+        && incoming().totalEarned == 0
+        && (!('referralCount' in incoming()) || incoming().referralCount == 0)
+        && (!('referralEarned' in incoming()) || incoming().referralEarned == 0)
+        && (!('lastDailyClaim' in incoming()) || incoming().lastDailyClaim == 0)
+        && (!('lastSpinClaim' in incoming()) || incoming().lastSpinClaim == 0);
+
+      allow update: if isValidId(uid) && (
+        isAdmin() || (
+          isOwner(uid)
+          && existing().banned == false
+          && isValidUserProfile(incoming(), uid)
+          && incoming().uid == existing().uid
+          && incoming().numericId == existing().numericId
+          && incoming().banned == existing().banned
+          && (
+            // Profile details, avatar & permanent squad edit (cannot alter balances or stats)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'firstName', 'lastName', 'username', 'ign', 'gameUid',
+                'phone', 'photoURL', 'coverUrl', 'avatarId', 'permanentSquad', 'bookmarkedMatches',
+                'emailVerified', 'updatedAt'
+              ])
+              && incoming().depositBalance == existing().depositBalance
+              && incoming().winningBalance == existing().winningBalance
+            )
+            ||
+            // Match join, Custom Challenge stake, or Diamond top-up spend (balances can only decrease or stay equal)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'depositBalance', 'winningBalance', 'matchesPlayed', 'updatedAt'
+              ])
+              && incoming().depositBalance <= existing().depositBalance
+              && incoming().winningBalance <= existing().winningBalance
+              && incoming().matchesPlayed >= existing().matchesPlayed
+              && incoming().matchesPlayed <= existing().matchesPlayed + 1
+            )
+            ||
+            // Withdraw debit (winning balance strictly decreases)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['winningBalance', 'updatedAt'])
+              && incoming().winningBalance < existing().winningBalance
+              && incoming().depositBalance == existing().depositBalance
+            )
+            ||
+            // Daily bonus claim (strict cooldown monotonic check + config-verified reward)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['depositBalance', 'lastDailyClaim', 'updatedAt'])
+              && incoming().winningBalance == existing().winningBalance
+              && incoming().lastDailyClaim is number
+              && incoming().lastDailyClaim <= request.time.toMillis() + 300000
+              && (!('lastDailyClaim' in existing()) || existing().lastDailyClaim == null || existing().lastDailyClaim == 0 || (incoming().lastDailyClaim - existing().lastDailyClaim) >= 3600000)
+              && (
+                !exists(/databases/$(database)/documents/app_config/public)
+                || !('limits' in get(/databases/$(database)/documents/app_config/public).data)
+                || !('dailyBonusEnabled' in get(/databases/$(database)/documents/app_config/public).data.limits)
+                || get(/databases/$(database)/documents/app_config/public).data.limits.dailyBonusEnabled != false
+              )
+              && incoming().depositBalance >= existing().depositBalance
+              && (incoming().depositBalance - existing().depositBalance) <= 1000
+              && (
+                !exists(/databases/$(database)/documents/app_config/public)
+                || !('limits' in get(/databases/$(database)/documents/app_config/public).data)
+                || !('dailyBonusAmount' in get(/databases/$(database)/documents/app_config/public).data.limits)
+                || get(/databases/$(database)/documents/app_config/public).data.limits.dailyBonusAmount > 1000
+                || (incoming().depositBalance - existing().depositBalance) == get(/databases/$(database)/documents/app_config/public).data.limits.dailyBonusAmount
+              )
+            )
+            ||
+            // Lucky Spin claim (enforced 20-hour cooldown + monotonic server-bounded timestamp)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['depositBalance', 'lastSpinClaim', 'updatedAt'])
+              && incoming().winningBalance == existing().winningBalance
+              && incoming().lastSpinClaim is number
+              && incoming().lastSpinClaim <= request.time.toMillis() + 300000
+              && (!('lastSpinClaim' in existing()) || existing().lastSpinClaim == null || existing().lastSpinClaim == 0 || (incoming().lastSpinClaim - existing().lastSpinClaim) >= 72000000)
+              && incoming().depositBalance >= existing().depositBalance
+              && (incoming().depositBalance - existing().depositBalance) <= 1000
+            )
+            ||
+            // Promo code credit (strict atomic proof via promo_claims + promo_codes validation)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['depositBalance', 'lastPromoClaimId', 'updatedAt'])
+              && incoming().winningBalance == existing().winningBalance
+              && incoming().lastPromoClaimId is string
+              && isValidId(incoming().lastPromoClaimId)
+              && incoming().lastPromoClaimId.matches('^' + uid + '_[A-Z0-9_\\-]+$')
+              && !exists(/databases/$(database)/documents/promo_claims/$(incoming().lastPromoClaimId))
+              && existsAfter(/databases/$(database)/documents/promo_claims/$(incoming().lastPromoClaimId))
+              && getAfter(/databases/$(database)/documents/promo_claims/$(incoming().lastPromoClaimId)).data.uid == uid
+              && incoming().depositBalance >= existing().depositBalance
+              && (incoming().depositBalance - existing().depositBalance) == getAfter(/databases/$(database)/documents/promo_claims/$(incoming().lastPromoClaimId)).data.amount
+              && (incoming().depositBalance - existing().depositBalance) <= 500
+            )
+            ||
+            // One-time referral bonus credit per user account (referrer code remains reusable by unlimited other users)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['depositBalance', 'referredBy', 'updatedAt'])
+              && (!('referredBy' in existing()) || existing().referredBy == '')
+              && incoming().referredBy is string
+              && incoming().referredBy.size() >= 3
+              && incoming().referredBy.size() <= 24
+              && incoming().referredBy != existing().referralCode
+              && !exists(/databases/$(database)/documents/referral_events/$(uid))
+              && existsAfter(/databases/$(database)/documents/referral_events/$(uid))
+              && incoming().winningBalance == existing().winningBalance
+              && incoming().depositBalance >= existing().depositBalance
+              && (incoming().depositBalance - existing().depositBalance) <= 500
+            )
+            ||
+            // Referrer reward claim (atomic 1-time claim per referral_event matching owner's referralCode)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['depositBalance', 'referralCount', 'referralEarned', 'lastReferralClaimUid', 'updatedAt'])
+              && incoming().winningBalance == existing().winningBalance
+              && incoming().lastReferralClaimUid is string
+              && isValidId(incoming().lastReferralClaimUid)
+              && incoming().lastReferralClaimUid != uid
+              && ('referralCode' in existing())
+              && existing().referralCode is string
+              && exists(/databases/$(database)/documents/referral_events/$(incoming().lastReferralClaimUid))
+              && get(/databases/$(database)/documents/referral_events/$(incoming().lastReferralClaimUid)).data.referrerCode == existing().referralCode
+              && (!('claimedByReferrer' in get(/databases/$(database)/documents/referral_events/$(incoming().lastReferralClaimUid)).data) || get(/databases/$(database)/documents/referral_events/$(incoming().lastReferralClaimUid)).data.claimedByReferrer != true)
+              && getAfter(/databases/$(database)/documents/referral_events/$(incoming().lastReferralClaimUid)).data.claimedByReferrer == true
+              && (
+                (!('referralCount' in existing()) && incoming().referralCount == 1) ||
+                (existing().referralCount is number && incoming().referralCount == existing().referralCount + 1)
+              )
+              && incoming().depositBalance >= existing().depositBalance
+              && (incoming().depositBalance - existing().depositBalance) <= 500
+              && (
+                (!('referralEarned' in existing()) && incoming().referralEarned == (incoming().depositBalance - existing().depositBalance)) ||
+                (existing().referralEarned is number && (incoming().referralEarned - existing().referralEarned) == (incoming().depositBalance - existing().depositBalance))
+              )
+            )
+            ||
+            // Daily/Weekly Quest claim (strict atomic proof via quest_claims + bounded <= 1000)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['depositBalance', 'lastQuestClaimId', 'updatedAt'])
+              && incoming().winningBalance == existing().winningBalance
+              && incoming().lastQuestClaimId is string
+              && incoming().lastQuestClaimId.size() <= 196
+              && incoming().lastQuestClaimId.matches('^' + uid + '_[a-zA-Z0-9_\\-]+$')
+              && !exists(/databases/$(database)/documents/quest_claims/$(incoming().lastQuestClaimId))
+              && existsAfter(/databases/$(database)/documents/quest_claims/$(incoming().lastQuestClaimId))
+              && getAfter(/databases/$(database)/documents/quest_claims/$(incoming().lastQuestClaimId)).data.uid == uid
+              && incoming().depositBalance > existing().depositBalance
+              && (incoming().depositBalance - existing().depositBalance) == getAfter(/databases/$(database)/documents/quest_claims/$(incoming().lastQuestClaimId)).data.reward
+              && (incoming().depositBalance - existing().depositBalance) <= 1000
+            )
+            ||
+            // Custom Challenge open-cancel self-refund (strict atomic transition open -> cancelled)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['depositBalance', 'lastChallengeRefundId', 'updatedAt'])
+              && incoming().winningBalance == existing().winningBalance
+              && incoming().lastChallengeRefundId is string
+              && isValidId(incoming().lastChallengeRefundId)
+              && get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.creatorUid == uid
+              && get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.status == 'open'
+              && getAfter(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.status == 'cancelled'
+              && (incoming().depositBalance - existing().depositBalance) == get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.entryFee
+            )
+          )
+        )
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // 2. Public Leaderboard (No PII; score/earnings fields locked to admin)
+    match /leaderboard/{uid} {
+      allow read: if true;
+      allow create: if isValidId(uid) && (
+        isAdmin() || (
+          isOwner(uid)
+          && incoming().uid == uid
+          && incoming().name is string && incoming().name.size() <= 80
+          && (!('photoURL' in incoming()) || (incoming().photoURL is string && incoming().photoURL.size() <= 150000))
+          && (!('referralCode' in incoming()) || (incoming().referralCode is string && incoming().referralCode.size() <= 24))
+          && (!('referralCount' in incoming()) || incoming().referralCount == 0)
+          && (!('referralEarned' in incoming()) || incoming().referralEarned == 0)
+          && (!('totalKills' in incoming()) || incoming().totalKills == 0)
+          && (!('totalWins' in incoming()) || incoming().totalWins == 0)
+          && (!('totalEarned' in incoming()) || incoming().totalEarned == 0)
+          && (!('monthlyEarned' in incoming()) || incoming().monthlyEarned == 0)
+          && (!('monthlyWins' in incoming()) || incoming().monthlyWins == 0)
+        )
+      );
+      allow update: if isValidId(uid) && (
+        isAdmin() || (
+          isOwner(uid)
+          && isNotBanned()
+          && incoming().uid == uid
+          && incoming().name is string && incoming().name.size() <= 80
+          && !incoming().diff(existing()).affectedKeys().hasAny([
+            'totalKills', 'totalWins', 'totalEarned', 'monthlyEarned', 'monthlyWins', 'lastEarnedAtMs', 'numericId'
+          ])
+          && (!('photoURL' in incoming()) || (incoming().photoURL is string && incoming().photoURL.size() <= 150000))
+          && (!('referralCode' in incoming()) || (incoming().referralCode is string && incoming().referralCode.size() <= 24))
+          && (!('matchesPlayed' in incoming()) || !('matchesPlayed' in existing()) || (incoming().matchesPlayed is number && incoming().matchesPlayed >= existing().matchesPlayed && incoming().matchesPlayed <= existing().matchesPlayed + 1))
+          && (
+            !('referralCount' in incoming())
+            || (
+              incoming().referralCount is number
+              && incoming().referralCount >= 0
+              && exists(/databases/$(database)/documents/users/$(uid))
+              && incoming().referralCount <= get(/databases/$(database)/documents/users/$(uid)).data.referralCount
+            )
+          )
+          && (
+            !('referralEarned' in incoming())
+            || (
+              incoming().referralEarned is number
+              && incoming().referralEarned >= 0
+              && exists(/databases/$(database)/documents/users/$(uid))
+              && incoming().referralEarned <= get(/databases/$(database)/documents/users/$(uid)).data.referralEarned
+            )
+          )
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // 3. Public App Config (Banners, Popups, Notices, Payment Numbers, Limits, Social Links)
+    match /app_config/{docId} {
+      allow read: if true;
+      allow write: if isValidId(docId) && isAdmin();
+    }
+
+    // 4. Admin Secrets (Passcode & private admin settings - strictly admin only)
+    match /admin_secrets/{docId} {
+      allow read, write: if isValidId(docId) && isAdmin();
+    }
+
+    // 5. Categories
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow write: if isValidId(categoryId) && isAdmin();
+    }
+
+    // 6. Matches
+    match /matches/{matchId} {
+      allow read: if true;
+      allow create, delete: if isValidId(matchId) && isAdmin();
+      allow update: if isValidId(matchId) && (
+        isAdmin() || (
+          isNotBanned()
+          && existing().status == 'upcoming'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['filledSlots', 'takenSlots', 'slotTeams', 'slotProfiles', 'updatedAt'])
+          && existsAfter(/databases/$(database)/documents/registrations/$(request.auth.uid + '_' + matchId))
+          && getAfter(/databases/$(database)/documents/registrations/$(request.auth.uid + '_' + matchId)).data.status == 'joined'
+          && incoming().takenSlots is list
+          && incoming().takenSlots.size() <= existing().maxSlots
+          && (
+            (
+              incoming().filledSlots == existing().filledSlots + 1
+              && incoming().filledSlots <= existing().maxSlots
+            )
+            ||
+            (
+              ('randomPlayer' in existing())
+              && existing().randomPlayer == true
+              && existing().gameMode in ['Duo', 'Squad']
+              && incoming().filledSlots == existing().filledSlots
+              && incoming().takenSlots == existing().takenSlots
+            )
+          )
+          && incoming().entryFee == existing().entryFee
+          && incoming().totalPrize == existing().totalPrize
+          && incoming().status == existing().status
+          && (!('slotProfiles' in incoming()) || incoming().slotProfiles is map)
+        )
+      );
+
+      // Private Room ID & Password: Only Admin or Actively Joined Players can read!
+      match /private/{docId} {
+        allow read: if isValidId(docId) && (
+          isAdmin() || (
+            isSignedIn()
+            && exists(/databases/$(database)/documents/registrations/$(request.auth.uid + '_' + matchId))
+            && get(/databases/$(database)/documents/registrations/$(request.auth.uid + '_' + matchId)).data.status in ['joined', 'completed']
+          )
+        );
+        allow write: if isValidId(docId) && isAdmin();
+      }
+    }
+
+    // 7. Match Registrations (regId = uid_matchId)
+    match /registrations/{regId} {
+      allow get: if isValidId(regId) && (isAdmin() || (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid)));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(regId)
+        && isNotBanned()
+        && incoming().uid == request.auth.uid
+        && regId == (request.auth.uid + '_' + incoming().matchId)
+        && incoming().status == 'joined'
+        && incoming().slotNumber is number && incoming().slotNumber >= 1;
+      allow update: if isValidId(regId) && (
+        isAdmin() || (
+          isNotBanned()
+          && existing().uid == request.auth.uid
+          && existing().status == 'refunded'
+          && incoming().uid == request.auth.uid
+          && regId == (request.auth.uid + '_' + incoming().matchId)
+          && incoming().status == 'joined'
+          && incoming().slotNumber is number && incoming().slotNumber >= 1
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // 8. Deposits
+    match /deposits/{depositId} {
+      allow get: if isValidId(depositId) && (isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(depositId)
+        && isNotBanned()
+        && incoming().uid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().amount is number && incoming().amount >= 10 && incoming().amount <= 100000
+        && incoming().method in ['bkash', 'nagad', 'rocket']
+        && incoming().senderPhone.matches('^01[3-9][0-9]{8}$')
+        && incoming().trxId is string && incoming().trxId.size() >= 4 && incoming().trxId.size() <= 60;
+      allow update, delete: if isAdmin();
+    }
+
+    // 9. Withdrawals
+    match /withdrawals/{withdrawId} {
+      allow get: if isValidId(withdrawId) && (isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(withdrawId)
+        && isNotBanned()
+        && incoming().uid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().amount is number && incoming().amount >= 10 && incoming().amount <= 100000
+        && incoming().method in ['bkash', 'nagad', 'rocket']
+        && incoming().accountType in ['Personal', 'Agent']
+        && incoming().phone.matches('^01[3-9][0-9]{8}$');
+      allow update, delete: if isAdmin();
+    }
+
+    // 10. Transactions
+    match /transactions/{txId} {
+      allow get: if isValidId(txId) && (isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(txId) && (
+        isAdmin() || (
+          isNotBanned()
+          && incoming().uid == request.auth.uid
+          && incoming().id == txId
+          && incoming().amount is number
+          && incoming().amount >= -100000
+          && incoming().amount <= 1000
+          && incoming().title is string && incoming().title.size() <= 160
+        )
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    // 11. Notifications
+    match /notifications/{notifId} {
+      allow get: if isValidId(notifId) && (isAdmin() || (isSignedIn() && (resource.data.uid == request.auth.uid || resource.data.uid == 'ALL')));
+      allow list: if isAdmin() || (isSignedIn() && (resource.data.uid == request.auth.uid || resource.data.uid == 'ALL'));
+      allow create: if isValidId(notifId) && (
+        isAdmin() || (
+          isNotBanned()
+          && incoming().id == notifId
+          && incoming().read == false
+          && incoming().title is string && incoming().title.size() <= 120
+          && incoming().message is string && incoming().message.size() <= 500
+          && (
+            incoming().uid == request.auth.uid
+            || (
+              ('challengeId' in incoming())
+              && isValidId(incoming().challengeId)
+              && exists(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId))
+              && get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.creatorUid == request.auth.uid
+              && get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.opponentUid == incoming().uid
+            )
+          )
+        )
+      );
+      allow update: if isValidId(notifId) && (
+        isAdmin() || (
+          isSignedIn()
+          && resource.data.uid == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['read'])
+          && incoming().read is bool
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // 12. Promo Codes & Claims
+    match /promo_codes/{code} {
+      allow read: if isSignedIn();
+      allow create, delete: if isValidId(code) && isAdmin();
+      allow update: if isValidId(code) && (
+        isAdmin() || (
+          isNotBanned()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['usedCount'])
+          && existing().active == true
+          && existing().usedCount < existing().maxUses
+          && incoming().usedCount == existing().usedCount + 1
+          && !exists(/databases/$(database)/documents/promo_claims/$(request.auth.uid + '_' + code))
+          && existsAfter(/databases/$(database)/documents/promo_claims/$(request.auth.uid + '_' + code))
+        )
+      );
+    }
+
+    match /promo_claims/{claimId} {
+      allow get: if isValidId(claimId) && (isAdmin() || (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid)));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(claimId)
+        && isNotBanned()
+        && incoming().uid == request.auth.uid
+        && incoming().code is string && incoming().code.size() >= 2 && incoming().code.size() <= 40
+        && claimId == (request.auth.uid + '_' + incoming().code)
+        && exists(/databases/$(database)/documents/promo_codes/$(incoming().code))
+        && get(/databases/$(database)/documents/promo_codes/$(incoming().code)).data.active == true
+        && get(/databases/$(database)/documents/promo_codes/$(incoming().code)).data.usedCount < get(/databases/$(database)/documents/promo_codes/$(incoming().code)).data.maxUses
+        && incoming().amount is number && incoming().amount >= 0 && incoming().amount <= 500
+        && (
+          incoming().amount == get(/databases/$(database)/documents/promo_codes/$(incoming().code)).data.amount
+          || (get(/databases/$(database)/documents/promo_codes/$(incoming().code)).data.amount > 500 && incoming().amount == 500)
+        );
+      allow update, delete: if isAdmin();
+    }
+
+    // 13. Duplicate TrxID Lock
+    match /used_trx/{trxKey} {
+      allow get: if isValidId(trxKey) && isSignedIn();
+      allow list: if isAdmin();
+      allow create: if isValidId(trxKey)
+        && isNotBanned()
+        && incoming().uid == request.auth.uid
+        && incoming().trxId is string && incoming().trxId.size() >= 4 && incoming().trxId.size() <= 60
+        && incoming().method in ['bkash', 'nagad', 'rocket']
+        && trxKey == (incoming().method + '_' + incoming().trxId);
+      allow update, delete: if isAdmin();
+    }
+
+    // 14. Sequential User Numeric ID Counter
+    match /counters/{counterId} {
+      allow read: if isValidId(counterId) && isSignedIn();
+      allow create: if isValidId(counterId)
+        && isSignedIn()
+        && incoming().nextNumericId is number
+        && incoming().nextNumericId >= 100001;
+      allow update: if isValidId(counterId) && (
+        isAdmin() || (
+          isSignedIn()
+          && incoming().nextNumericId is number
+          && existing().nextNumericId is number
+          && incoming().nextNumericId == existing().nextNumericId + 1
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // 15. In-App Free Fire Diamond Top-Up Orders
+    match /topup_orders/{orderId} {
+      allow get: if isValidId(orderId) && (isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(orderId)
+        && isNotBanned()
+        && incoming().uid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().price is number && incoming().price >= 10 && incoming().price <= 50000
+        && incoming().playerUid is string && incoming().playerUid.size() >= 4 && incoming().playerUid.size() <= 30;
+      allow update, delete: if isAdmin();
+    }
+
+    // 16. Anti-Cheat & Rule Violation Disputes
+    match /disputes/{disputeId} {
+      allow get: if isValidId(disputeId) && (isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(disputeId)
+        && isNotBanned()
+        && incoming().uid == request.auth.uid
+        && incoming().status == 'open'
+        && incoming().suspectedIgn is string && incoming().suspectedIgn.size() >= 1 && incoming().suspectedIgn.size() <= 60;
+      allow update, delete: if isAdmin();
+    }
+
+    // 17. Daily & Weekly Quest Claims (1 claim per quest per period)
+    match /quest_claims/{claimId} {
+      allow get: if isValidId(claimId) && (isAdmin() || (isSignedIn() && (resource == null || resource.data.uid == request.auth.uid)));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(claimId)
+        && isNotBanned()
+        && incoming().uid == request.auth.uid
+        && claimId.matches('^' + request.auth.uid + '_[a-zA-Z0-9_\\-]+$')
+        && incoming().questId is string && incoming().questId.size() >= 1 && incoming().questId.size() <= 64
+        && incoming().periodKey is string && incoming().periodKey.size() >= 1 && incoming().periodKey.size() <= 32
+        && incoming().reward is number && incoming().reward >= 1 && incoming().reward <= 1000;
+      allow update, delete: if isAdmin();
+    }
+
+    // 18. Non-PII Referral Events (Track referrals without exposing user PII)
+    match /referral_events/{refereeUid} {
+      allow get: if isValidId(refereeUid) && (isAdmin() || isOwner(refereeUid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.referrerCode is string && resource.data.referrerCode.size() >= 3);
+      allow create: if isValidId(refereeUid)
+        && isOwner(refereeUid)
+        && isNotBanned()
+        && incoming().refereeUid == request.auth.uid
+        && incoming().referrerCode is string && incoming().referrerCode.size() >= 3 && incoming().referrerCode.size() <= 24
+        && incoming().referrerCode != get(/databases/$(database)/documents/users/$(request.auth.uid)).data.referralCode
+        && (!('bonusAmount' in incoming()) || (incoming().bonusAmount is number && incoming().bonusAmount >= 0 && incoming().bonusAmount <= 500))
+        && (!('claimedByReferrer' in incoming()) || incoming().claimedByReferrer == false)
+        && incoming().createdAtMs is number;
+      allow update: if isValidId(refereeUid) && (
+        isAdmin() || (
+          isNotBanned()
+          && refereeUid != request.auth.uid
+          && (!('claimedByReferrer' in existing()) || existing().claimedByReferrer != true)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['claimedByReferrer', 'claimedAtMs'])
+          && incoming().claimedByReferrer == true
+          && incoming().claimedAtMs is number
+          && ('referralCode' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.referralCode == existing().referrerCode
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // 19. Public Live Payment & Winner Feed (Non-PII Social Proof Ticker)
+    match /live_feed/{feedId} {
+      allow read: if true;
+      allow create, update, delete: if isValidId(feedId) && isAdmin();
+    }
+
+    // 20. In-App 1v1 / 2v2 / 4v4 Player Custom Room Challenges
+    match /custom_challenges/{challengeId} {
+      allow read: if true;
+      allow create: if isValidId(challengeId)
+        && isNotBanned()
+        && isValidCustomChallenge(incoming())
+        && incoming().creatorUid == request.auth.uid
+        && incoming().creatorGameUid is string
+        && incoming().creatorGameUid.size() >= 4
+        && incoming().creatorGameUid.size() <= 30
+        && incoming().opponentUid == ''
+        && incoming().opponentIgn == ''
+        && incoming().status == 'open';
+
+      allow update: if isValidId(challengeId) && isValidCustomChallenge(incoming()) && (
+        isAdmin() || (
+          isNotBanned()
+          && incoming().creatorUid == existing().creatorUid
+          && incoming().entryFee == existing().entryFee
+          && incoming().commissionPercent == existing().commissionPercent
+          && (
+            // Action 1: Opponent Accepts Open Challenge (only IGN + FF UID)
+            (
+              existing().status == 'open'
+              && existing().creatorUid != request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'opponentUid', 'opponentNumericId', 'opponentName', 'opponentIgn', 'opponentGameUid',
+                'opponentNote', 'status', 'acceptedAtMs', 'updatedAt'
+              ])
+              && incoming().opponentUid == request.auth.uid
+              && incoming().opponentIgn.size() >= 1
+              && incoming().opponentGameUid is string
+              && incoming().opponentGameUid.size() >= 4
+              && incoming().opponentGameUid.size() <= 30
+              && incoming().status == 'accepted'
+            )
+            ||
+            // Action 2: Creator Cancels Open (Unaccepted) Challenge for Auto-Refund
+            (
+              existing().status == 'open'
+              && existing().creatorUid == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              && incoming().status == 'cancelled'
+            )
+            ||
+            // Action 3: Creator Submits Winner Proof / Issue Description
+            (
+              existing().status in ['accepted', 'proof_submitted']
+              && existing().creatorUid == request.auth.uid
+              && incoming().status == 'proof_submitted'
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'creatorProof', 'status', 'proofSubmittedAtMs', 'adminSeen', 'updatedAt'
+              ])
+              && incoming().adminSeen == false
+              && incoming().proofSubmittedAtMs is number
+              && incoming().creatorProof is map
+              && incoming().creatorProof.note is string && incoming().creatorProof.note.size() <= 500
+              && incoming().creatorProof.imageUrl is string && incoming().creatorProof.imageUrl.size() <= 320000
+            )
+            ||
+            // Action 4: Opponent Submits Winner Proof / Issue Description
+            (
+              existing().status in ['accepted', 'proof_submitted']
+              && existing().opponentUid == request.auth.uid
+              && incoming().status == 'proof_submitted'
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'opponentProof', 'status', 'proofSubmittedAtMs', 'adminSeen', 'updatedAt'
+              ])
+              && incoming().adminSeen == false
+              && incoming().proofSubmittedAtMs is number
+              && incoming().opponentProof is map
+              && incoming().opponentProof.note is string && incoming().opponentProof.note.size() <= 500
+              && incoming().opponentProof.imageUrl is string && incoming().opponentProof.imageUrl.size() <= 320000
+            )
+          )
+        )
+      );
+
+      allow delete: if isValidId(challengeId) && isAdmin();
+
+      // Private Room ID & Password: Only Creator sets/updates; Admin, Creator, and Accepted Opponent can read!
+      match /private/{docId} {
+        allow read: if isValidId(docId) && (
+          isAdmin() || (
+            isSignedIn()
+            && (
+              get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.creatorUid == request.auth.uid
+              || get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.opponentUid == request.auth.uid
+            )
+          )
+        );
+        allow write: if isValidId(docId)
+          && isNotBanned()
+          && get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.creatorUid == request.auth.uid;
+      }
+    }
+
+    // 21. Real-Time Player Community Chat
+    function isValidCommunityChatMsg(data) {
+      return data.keys().hasAll(['id', 'uid', 'senderName', 'createdAtMs'])
+        && data.keys().hasOnly([
+          'id', 'uid', 'numericId', 'senderName', 'senderUsername',
+          'avatarId', 'photoURL', 'isAdmin', 'msgType', 'text',
+          'imageUrl', 'voiceUrl', 'voiceDuration', 'createdAtMs', 'createdAt'
+        ])
+        && data.id is string && data.id.size() >= 3 && data.id.size() <= 128
+        && data.uid is string && data.uid == request.auth.uid
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80
+        && (!('numericId' in data) || data.numericId is number)
+        && (!('senderUsername' in data) || (data.senderUsername is string && data.senderUsername.size() <= 40))
+        && (!('avatarId' in data) || (data.avatarId is string && data.avatarId.size() <= 24))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 150000))
+        && (!('isAdmin' in data) || data.isAdmin == false || isAdmin())
+        && (!('msgType' in data) || data.msgType in ['text', 'image', 'voice'])
+        && (!('text' in data) || (data.text is string && data.text.size() <= 300))
+        && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 240000))
+        && (!('voiceUrl' in data) || (data.voiceUrl is string && data.voiceUrl.size() <= 260000))
+        && (!('voiceDuration' in data) || (data.voiceDuration is number && data.voiceDuration >= 0 && data.voiceDuration <= 60))
+        && (
+          ('text' in data && data.text is string && data.text.size() >= 1)
+          || ('imageUrl' in data && data.imageUrl is string && data.imageUrl.size() >= 10)
+          || ('voiceUrl' in data && data.voiceUrl is string && data.voiceUrl.size() >= 10)
+        )
+        && data.createdAtMs is number;
+    }
+
+    match /community_chat/{msgId} {
+      allow read: if isSignedIn();
+      allow create: if isValidId(msgId)
+        && isNotBanned()
+        && isValidCommunityChatMsg(incoming());
+      allow update: if isValidId(msgId) && isAdmin();
+      allow delete: if isValidId(msgId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+    }
+  }
+}

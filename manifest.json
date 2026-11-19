@@ -1,0 +1,45 @@
+{
+  "id": "./",
+  "name": "BooyahDesk – Free Fire Tournament",
+  "short_name": "BooyahDesk",
+  "description": "Free Fire ও ই-স্পোর্টস টুর্নামেন্টে জয়েন করুন, লাইভ রুম আইডি ও ইনস্ট্যান্ট প্রাইজ জিতুন BooyahDesk-এ।",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#0b111e",
+  "background_color": "#0b111e",
+  "lang": "bn",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
