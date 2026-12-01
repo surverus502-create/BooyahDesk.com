@@ -73,6 +73,7 @@
         "maintenanceMode": { "type": "boolean" },
         "maintenanceMessage": { "type": "string", "maxLength": 500 },
         "communityChatLogo": { "type": "string", "maxLength": 150000 },
+        "createMatchRules": { "type": "object" },
         "gameRules": { "type": "array" },
         "privacyPolicy": { "type": "object" },
         "developerInfo": { "type": "object" }
@@ -183,7 +184,7 @@
         "amount": { "type": "number" },
         "status": { "type": "string", "enum": ["pending", "paid", "rejected"] }
       },
-      "required": ["id", "uid", "method", "accountType", "phone", "amount", "status"]
+      "required": ["id", "uid", "method", "phone", "amount", "status"]
     },
     "Transaction": {
       "title": "Transaction",
@@ -377,6 +378,37 @@
         "createdAtMs": { "type": "number" }
       },
       "required": ["id", "uid", "senderName", "createdAtMs"]
+    },
+    "CustomChallengeChatMessage": {
+      "title": "CustomChallengeChatMessage",
+      "description": "Private 1-to-1 text and voice message between custom challenge creator and opponent (no files or images allowed)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "numericId": { "type": "number" },
+        "senderName": { "type": "string", "maxLength": 80 },
+        "senderUsername": { "type": "string", "maxLength": 40 },
+        "avatarId": { "type": "string", "maxLength": 24 },
+        "photoURL": { "type": "string", "maxLength": 150000 },
+        "msgType": { "type": "string", "enum": ["text", "voice"] },
+        "text": { "type": "string", "maxLength": 400 },
+        "voiceUrl": { "type": "string", "maxLength": 260000 },
+        "voiceDuration": { "type": "number" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": ["id", "uid", "senderName", "msgType", "createdAtMs"]
+    },
+    "UsernameReservation": {
+      "title": "UsernameReservation",
+      "description": "Unique lowercase username claim lock enforcing 1 username per user account",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "updatedAtMs": { "type": "number" }
+      },
+      "required": ["uid", "username", "updatedAtMs"]
     }
   },
   "firestore": {
@@ -403,6 +435,8 @@
     "/live_feed/{feedId}": { "schema": { "$ref": "#/entities/LiveFeedItem" }, "description": "Public real-time social proof feed" },
     "/custom_challenges/{challengeId}": { "schema": { "$ref": "#/entities/CustomChallenge" }, "description": "1v1/2v2/4v4 player custom challenges" },
     "/custom_challenges/{challengeId}/private/{docId}": { "schema": { "$ref": "#/entities/CustomChallengeRoomSecret" }, "description": "Private room credentials for custom challenges" },
-    "/community_chat/{msgId}": { "schema": { "$ref": "#/entities/CommunityChatMessage" }, "description": "Real-time community player chat messages" }
+    "/custom_challenges/{challengeId}/chat/{msgId}": { "schema": { "$ref": "#/entities/CustomChallengeChatMessage" }, "description": "Private 1-to-1 text & voice chat strictly between challenge creator and opponent" },
+    "/community_chat/{msgId}": { "schema": { "$ref": "#/entities/CommunityChatMessage" }, "description": "Real-time community player chat messages" },
+    "/usernames/{usernameLower}": { "schema": { "$ref": "#/entities/UsernameReservation" }, "description": "Unique lowercase username claim lock" }
   }
 }

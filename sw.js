@@ -1,9 +1,10 @@
 // BooyahDesk Service Worker (Offline Shell & Fast Static Caching)
-const CACHE_NAME = 'booyahdesk-v40';
+const CACHE_NAME = 'booyahdesk-v53';
 const APP_SHELL = [
   './',
   './index.html',
   './style.css',
+  './i18n.js',
   './app.js',
   './firebase-config.js',
   './manifest.json',

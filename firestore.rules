@@ -434,7 +434,7 @@ service cloud.firestore {
         && incoming().status == 'pending'
         && incoming().amount is number && incoming().amount >= 10 && incoming().amount <= 100000
         && incoming().method in ['bkash', 'nagad', 'rocket']
-        && incoming().accountType in ['Personal', 'Agent']
+        && (!('accountType' in incoming()) || incoming().accountType in ['Personal', 'Agent', ''])
         && incoming().phone.matches('^01[3-9][0-9]{8}$');
       allow update, delete: if isAdmin();
     }
@@ -726,6 +726,67 @@ service cloud.firestore {
           && isNotBanned()
           && get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.creatorUid == request.auth.uid;
       }
+
+      // Private 1-to-1 Challenge Chat: Strictly Creator & Accepted Opponent only; Text & Voice ONLY (No files/images)
+      function isChallengeChatParticipant(challengeId) {
+        return isSignedIn()
+          && exists(/databases/$(database)/documents/custom_challenges/$(challengeId))
+          && get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.opponentUid is string
+          && get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.opponentUid.size() >= 6
+          && (
+            get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.creatorUid == request.auth.uid
+            || get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.opponentUid == request.auth.uid
+          );
+      }
+
+      function isValidChallengeChatMsg(data) {
+        return data.keys().hasAll(['id', 'uid', 'senderName', 'msgType', 'createdAtMs'])
+          && data.keys().hasOnly([
+            'id', 'uid', 'numericId', 'senderName', 'senderUsername',
+            'avatarId', 'photoURL', 'msgType', 'text', 'voiceUrl',
+            'voiceDuration', 'createdAtMs', 'createdAt'
+          ])
+          && data.id is string && data.id.size() >= 3 && data.id.size() <= 128
+          && data.uid is string && data.uid == request.auth.uid
+          && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80
+          && (!('numericId' in data) || data.numericId is number)
+          && (!('senderUsername' in data) || (data.senderUsername is string && data.senderUsername.size() <= 40))
+          && (!('avatarId' in data) || (data.avatarId is string && data.avatarId.size() <= 24))
+          && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 150000))
+          && data.msgType in ['text', 'voice']
+          && data.createdAtMs is number && data.createdAtMs > 0
+          && data.createdAt == request.time
+          && (
+            (
+              data.msgType == 'text'
+              && ('text' in data) && data.text is string && data.text.size() >= 1 && data.text.size() <= 400
+              && !('voiceUrl' in data) && !('voiceDuration' in data)
+            )
+            ||
+            (
+              data.msgType == 'voice'
+              && ('voiceUrl' in data) && data.voiceUrl is string && data.voiceUrl.size() >= 15 && data.voiceUrl.size() <= 260000
+              && data.voiceUrl.matches('^data:audio/.*')
+              && ('voiceDuration' in data) && data.voiceDuration is number && data.voiceDuration >= 1 && data.voiceDuration <= 60
+              && !('text' in data)
+            )
+          );
+      }
+
+      match /chat/{msgId} {
+        allow get: if isValidId(msgId) && isChallengeChatParticipant(challengeId);
+        allow list: if isChallengeChatParticipant(challengeId);
+        allow create: if isValidId(msgId)
+          && isNotBanned()
+          && isValidChallengeChatMsg(incoming())
+          && incoming().id == msgId
+          && isChallengeChatParticipant(challengeId)
+          && get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.status in ['accepted', 'proof_submitted'];
+        allow update: if false;
+        allow delete: if isValidId(msgId)
+          && isChallengeChatParticipant(challengeId)
+          && existing().uid == request.auth.uid;
+      }
     }
 
     // 21. Real-Time Player Community Chat
@@ -764,6 +825,40 @@ service cloud.firestore {
         && isValidCommunityChatMsg(incoming());
       allow update: if isValidId(msgId) && isAdmin();
       allow delete: if isValidId(msgId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+    }
+
+    // 22. Unique Lowercase Username Registry (Non-PII Claim Lock)
+    function isValidUsernameClaim(data, usernameLower) {
+      return data.keys().hasAll(['uid', 'username', 'updatedAtMs'])
+        && data.keys().hasOnly(['uid', 'username', 'updatedAtMs'])
+        && data.uid is string && data.uid.size() >= 6 && data.uid.size() <= 128
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 32
+        && data.username.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.username.lower() == usernameLower
+        && data.updatedAtMs is number && data.updatedAtMs > 0;
+    }
+
+    match /usernames/{usernameLower} {
+      allow get: if isValidId(usernameLower)
+        && usernameLower.size() >= 3
+        && usernameLower.size() <= 32
+        && usernameLower == usernameLower.lower();
+      allow list: if isAdmin();
+      allow create: if isValidId(usernameLower)
+        && usernameLower.size() >= 3
+        && usernameLower.size() <= 32
+        && usernameLower == usernameLower.lower()
+        && isSignedIn()
+        && isValidUsernameClaim(incoming(), usernameLower)
+        && incoming().uid == request.auth.uid;
+      allow update: if isValidId(usernameLower)
+        && usernameLower.size() >= 3
+        && usernameLower.size() <= 32
+        && usernameLower == usernameLower.lower()
+        && isValidUsernameClaim(incoming(), usernameLower)
+        && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid && incoming().uid == request.auth.uid));
+      allow delete: if isValidId(usernameLower)
+        && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
     }
   }
 }

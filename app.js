@@ -43,11 +43,21 @@ import {
   runTransaction,
   writeBatch,
   serverTimestamp,
-  increment
+  increment,
+  enableNetwork
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { firebaseConfig, BRAND_CONFIG } from "./firebase-config.js";
+import {
+  getAppLang,
+  setAppLang,
+  t,
+  translateText,
+  applyDomLanguage,
+  syncLangSwitchButtons,
+  startLanguageObserver
+} from "./i18n.js";
 
-// Initialize Firebase with long-polling fallback & resilient local cache
+// Initialize Firebase with auto-detect long polling & resilient local cache
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const fsDbId = firebaseConfig.firestoreDatabaseId || undefined;
@@ -56,7 +66,7 @@ try {
   db = initializeFirestore(
     app,
     {
-      experimentalForceLongPolling: true,
+      experimentalAutoDetectLongPolling: true,
       localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
     },
     fsDbId
@@ -66,7 +76,7 @@ try {
     db = initializeFirestore(
       app,
       {
-        experimentalForceLongPolling: true,
+        experimentalAutoDetectLongPolling: true,
         localCache: memoryLocalCache()
       },
       fsDbId
@@ -109,23 +119,16 @@ async function getDocWithFallback(docRef, retries = 3) {
   throw lastErr;
 }
 
-// Validate Firestore connection on startup with retry before flagging config errors
+// Validate Firestore connection on startup without redundant server roundtrip contention
 async function testFirestoreConnection() {
-  for (let i = 0; i < 3; i++) {
-    try {
-      await getDocFromServer(doc(db, "app_config", "public"));
-      return;
-    } catch (err) {
-      if (isOfflineFirestoreErr(err)) {
-        if (i < 2) {
-          await sleepMs(1200 * (i + 1));
-          continue;
-        }
-        if (typeof navigator === "undefined" || navigator.onLine !== false) {
-          console.error("Please check your Firebase configuration.");
-        }
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  try {
+    await getDocFromServer(doc(db, "app_config", "public"));
+  } catch (err) {
+    if (isOfflineFirestoreErr(err)) {
+      if (typeof navigator === "undefined" || navigator.onLine !== false) {
+        console.warn("Firestore connection delayed on startup; operating with cache until connected.");
       }
-      return;
     }
   }
 }
@@ -247,9 +250,96 @@ const DEFAULT_APP_CONFIG = {
       "BooyahDesk-এ অংশগ্রহণকারী সকল প্লেয়ারের তথ্য সুরক্ষিত রাখা হয়। কোনো প্রকার হ্যাক, ফাইল ইউজ, এমুলেটর (অনুমোদিত না হলে) বা ফেক TrxID ব্যবহার করলে অ্যাকাউন্ট ব্যান ও ব্যালেন্স বাজেয়াপ্ত করা হবে। ম্যাচ শুরুর ১০ মিনিট আগে Room ID ও Password দেওয়া হয়।"
   },
   privacyPolicy: {
-    title: "Privacy Policy & Fair Play Rules",
+    title: "Privacy Policy",
+    lastUpdated: "November 2026",
+    brandName: BRAND_CONFIG.brandName || "BooyahDesk",
+    tagline:
+      "Competitive mobile gaming tournaments in Bangladesh. Join daily matches, win prizes and withdraw easily.",
+    introText:
+      "This policy explains what information BooyahDesk collects when you use the app or the website, how it is used, who it is shared with, and the choices you have. By registering or using any part of the platform you agree to the practices described below.",
+    sec1Title: "Information we collect",
+    sec1Groups: [
+      {
+        heading: "Account information",
+        items: [
+          "Your name and the username you choose when registering",
+          "The email address used to create your account",
+          "Your password, stored only as a secure hash — the plain password is never stored",
+          "A profile photo, if you upload one"
+        ]
+      },
+      {
+        heading: "Payment and wallet information",
+        items: [
+          "Deposit and withdrawal amounts and times",
+          "The payment method (bKash, Nagad, Rocket) and the transaction ID you submit for a deposit",
+          "The mobile or wallet number used for deposit and withdrawal requests",
+          "Your wallet balance and prize transfer records",
+          "Device push notification token, if you allow notifications"
+        ]
+      },
+      {
+        heading: "Match and activity information",
+        items: [
+          "Matches you join and the in-game player names (IGN / UID) you enter",
+          "Results, kills, positions and prize amounts",
+          "Messages you post in Community Chat or Challenge Chat"
+        ]
+      }
+    ],
+    sec2Title: "How we use your information",
+    sec2Rows: [
+      { purpose: "Creating your account and signing you in", infoUsed: "Name, username, email, password hash" },
+      { purpose: "Processing deposits and withdrawals", infoUsed: "Payment details, wallet balance" },
+      { purpose: "Running tournaments and publishing results", infoUsed: "Player names, match entries, kills and positions" },
+      { purpose: "Paying out prizes", infoUsed: "Account, wallet balance, transaction records" },
+      { purpose: "Answering questions in AI Support", infoUsed: "Your messages in that conversation" },
+      { purpose: "Sending push notifications", infoUsed: "FCM device token (only if you allow it)" },
+      { purpose: "Security and fraud prevention", infoUsed: "Account activity, login attempts" }
+    ],
+    sec3Title: "Who we share information with",
+    sec3Items: [
+      "Leaderboard rankings and published match result sheets display your in-game name (IGN), kills, wins and prize amounts.",
+      "We do not sell, rent or trade your email address, password or private mobile numbers to third parties."
+    ],
+    sec4Title: "Data security",
+    sec4Items: [
+      "Passwords are securely hashed and never stored in plain text",
+      "Authentication sessions use signed tokens protected against unauthorized cross-site access",
+      "A fresh authenticated session token is used whenever you sign in",
+      "All database reads and writes are validated by strict security rules",
+      "Login, registration and password-reset requests are protected against abuse",
+      "All connections use HTTPS",
+      "Uploaded photos are checked for image type and limited in file size"
+    ],
+    sec4Alert:
+      "No system is completely secure. If you think someone else has access to your account, change your password right away and contact support.",
+    sec5Title: "Data retention",
+    sec5Items: [
+      "Your account information is kept for as long as your account is active.",
+      "Transaction records are kept for accounting and to resolve disputes."
+    ],
+    sec6Title: "Your rights and choices",
+    sec6Cards: [
+      { title: "Access", desc: "See the information stored in your account on the Profile page." },
+      { title: "Correction", desc: "Change your name or profile photo at any time from the Profile page." },
+      { title: "AI Support history", desc: "Delete your AI Support conversation at any time from the AI Support page." },
+      { title: "Notifications", desc: "Turn off push notifications at any time in your device settings." },
+      { title: "Deletion", desc: "Ask for your account to be deleted by contacting us on Telegram or by email." }
+    ],
+    sec7Title: "Cookies and local storage",
+    sec7Text:
+      "BooyahDesk uses local browser storage and offline cache only to keep your signed-in state, language preference, and fast page loading.",
+    sec8Title: "Changes to this policy",
+    sec8Text:
+      "We may update this Privacy Policy from time to time. When we do, we change the \"Last updated\" date at the top of this page. For significant changes we also send a notification in the app. Using the platform after a change is posted means you accept the updated policy.",
+    sec9Title: "Contact us",
+    contactPrompt: "Questions or requests about this policy can be sent to:",
+    telegramUrl: "",
+    contactEmail: "support@booyahdesk.com",
+    supportPageLabel: "Support page",
     text:
-      "BooyahDesk-এ অংশগ্রহণকারী সকল প্লেয়ারের তথ্য সুরক্ষিত রাখা হয়। কোনো প্রকার হ্যাক, ফাইল ইউজ, এমুলেটর (অনুমোদিত না হলে) বা ফেক TrxID ব্যবহার করলে অ্যাকাউন্ট ব্যান ও ব্যালেন্স বাজেয়াপ্ত করা হবে। ম্যাচ শুরুর ১০ মিনিট আগে Room ID ও Password দেওয়া হয়।"
+      "This policy explains what information BooyahDesk collects when you use the app or the website, how it is used, who it is shared with, and the choices you have."
   },
   developerInfo: {
     title: "Developer Info",
@@ -348,7 +438,7 @@ const DEFAULT_APP_CONFIG = {
       subtitle: "Game rules and regulations",
       imageUrl: "./cat-br.jpg",
       rules:
-        "১. Solo, Duo বা Squad প্রতিটি ম্যাচে অবশ্যই নিজের নির্ধারিত স্লটে বসতে হবে।\n২. Solo ম্যাচে কোনোরকম টিমিং করা সম্পূর্ণ নিষিদ্ধ—প্রমাণিত হলে অ্যাকাউন্ট ব্যান ও পুরস্কার বাতিল হবে।\n৩. হ্যাক, ফাইল ইউজ, এমুলেটর (অনুমোদিত না হলে) বা বাগ অ্যাবিউজ করা যাবে না।\n৪. ম্যাচ শুরুর ১০ মিনিট আগে Room ID ও Password আনলক হয়; সময়মতো রুমে জয়েন করুন।\n৫. ম্যাচ শেষে সঠিক Free Fire IGN ম্যাচ অনুযায়ী কিল ও প্রাইজ যোগ হবে।"
+        "১. Solo, Duo বা Squad প্রতিটি ম্যাচে অবশ্যই নিজের নির্ধারিত স্লটে বসতে হবে।\n২. Solo ম্যাচে কোনোরকম টিমিং করা সম্পূর্ণ নিষিদ্ধ—প্রমাণিত হলে অ্যাকাউন্ট ব্যান ও পুরস্কার বাতিল হবে।\n৩. হ্যাক, ফাইল ইউজ, এমুলেটর (অনুমোদিত না হলে) বা বাগ অ্যাবিউজ করা যাবে না।\n৪. ম্যাচ শুরুর ১০ মিনিট আগে Room ID ও Password আনলক হয়; সময়মতো রুমে জয়েন করুন।\n৫. ম্যাচ শেষে সঠিক Free Fire ID Name ম্যাচ অনুযায়ী কিল ও প্রাইজ যোগ হবে।"
     },
     {
       id: "rule_clash_squad",
@@ -374,7 +464,13 @@ const DEFAULT_APP_CONFIG = {
       rules:
         "১. Create / তৈরী সেকশনের 1v1, 2v2 ও 4v4 চ্যালেঞ্জে ক্রিয়েটর এবং অপোনেন্ট দুই পক্ষকেই নির্দিষ্ট নিয়ম মেনে খেলতে হবে।\n২. ম্যাচ শেষ হওয়ার পর বিজয়ী প্লেয়ারকে অবশ্যই স্পষ্ট উইনিং স্ক্রিনশট/ভিডিও প্রুফ আপলোড করতে হবে।\n৩. ভুয়া স্ক্রিনশট বা মিথ্যা প্রুফ জমা দিলে অ্যাকাউন্ট স্থায়ীভাবে ব্যান করা হবে।"
     }
-  ]
+  ],
+  createMatchRules: {
+    title: "Create Match Rules",
+    subtitle: "1v1 / 2v2 / 4v4 কাস্টম চ্যালেঞ্জ নিয়মাবলী",
+    rules:
+      "১. Create / তৈরী সেকশনের 1v1, 2v2 ও 4v4 চ্যালেঞ্জে ক্রিয়েটর এবং অপোনেন্ট দুই পক্ষকেই নির্দিষ্ট নিয়ম মেনে খেলতে হবে।\n২. চ্যালেঞ্জ তৈরি করার সময় কাস্টম রুমের শর্ত (Limited Ammo, Gun, Character Skill ইত্যাদি) স্পষ্টভাবে উল্লেখ করতে হবে।\n৩. ম্যাচ শেষ হওয়ার পর বিজয়ী প্লেয়ারকে অবশ্যই স্পষ্ট উইনিং স্ক্রিনশট ও বিবরণ জমা দিতে হবে।\n৪. হ্যাক, বাগ অ্যাবিউজ, টিমিং বা ভুয়া স্ক্রিনশট জমা দিলে অ্যাকাউন্ট ব্যান ও পুরস্কার বাতিল করা হবে।"
+  }
 };
 
 const STARTER_CATEGORIES = [
@@ -400,6 +496,8 @@ const state = {
   adminPasscode: "2026",
   activeView: "home",
   rulesReturnView: "profile",
+  privacyReturnView: "home",
+  chatReturnView: "home",
   selectedMatchId: "",
   matchDetailsReturnView: "matches",
   activeCategory: null,
@@ -421,6 +519,7 @@ const state = {
   referTab: "info",
   referReturnView: "home",
   adminTab: "categories",
+  adminPageStack: [],
   adminMatchCategory: null,
   adminMatchFormOpen: false,
   adminContentAccordion: null,
@@ -458,6 +557,7 @@ const state = {
   popupDismissedThisSession: false,
   deferredInstallPrompt: null,
   chatUnsub: null,
+  challengeChatUnsub: null,
   unsubs: [],
   userUnsubs: [],
   adminUnsubs: []
@@ -486,12 +586,368 @@ function esc(val) {
     .replace(/'/g, "&#39;");
 }
 
+function extractFriendlyErrorCode(err) {
+  if (!err) return "";
+  let code = String(err?.code || "").trim().toLowerCase();
+  let msg = String(err?.message || (typeof err === "string" ? err : "") || "").trim();
+
+  if (msg.startsWith("{") && msg.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(msg);
+      if (parsed && parsed.error) {
+        msg = String(parsed.error);
+      }
+    } catch {
+      // Ignore non-JSON
+    }
+  }
+
+  if (!code) {
+    const parenMatch = msg.match(/\(((?:auth|firestore|storage|functions)\/[a-z0-9-]+)\)/i);
+    if (parenMatch) {
+      code = parenMatch[1].toLowerCase();
+    } else {
+      const inlineMatch = msg.match(/\b((?:auth|firestore|storage|functions)\/[a-z0-9-]+)\b/i);
+      if (inlineMatch) code = inlineMatch[1].toLowerCase();
+    }
+  }
+
+  const lowerMsg = msg.toLowerCase();
+  if (!code) {
+    if (lowerMsg.includes("missing or insufficient permissions") || lowerMsg.includes("permission_denied")) {
+      code = "permission-denied";
+    } else if (lowerMsg.includes("the client is offline") || lowerMsg.includes("could not reach cloud firestore") || lowerMsg.includes("network error") || lowerMsg.includes("failed to fetch")) {
+      code = "unavailable";
+    } else if (lowerMsg.includes("deadline exceeded") || lowerMsg.includes("timed out")) {
+      code = "deadline-exceeded";
+    }
+  }
+  return code;
+}
+
+const FRIENDLY_ERROR_MAP = {
+  "auth/too-many-requests": {
+    bn: "অনেকবার ভুল বা অতিরিক্ত চেষ্টা করা হয়েছে! নিরাপত্তার কারণে সাময়িকভাবে ব্লক করা হয়েছে—কিছুক্ষণ পর আবার চেষ্টা করুন।",
+    en: "Too many attempts in a short time. Please wait a few minutes and try again."
+  },
+  "auth/invalid-credential": {
+    bn: "ইমেইল অথবা পাসওয়ার্ড ভুল হয়েছে। অনুগ্রহ করে সঠিক তথ্য দিয়ে আবার চেষ্টা করুন।",
+    en: "Incorrect email or password. Please check your details and try again."
+  },
+  "auth/invalid-login-credentials": {
+    bn: "ইমেইল অথবা পাসওয়ার্ড ভুল হয়েছে। অনুগ্রহ করে সঠিক তথ্য দিয়ে আবার চেষ্টা করুন।",
+    en: "Incorrect email or password. Please check your details and try again."
+  },
+  "auth/wrong-password": {
+    bn: "পাসওয়ার্ডটি ভুল হয়েছে। সঠিক পাসওয়ার্ড দিয়ে আবার চেষ্টা করুন।",
+    en: "Incorrect password. Please check and try again."
+  },
+  "auth/user-not-found": {
+    bn: "এই ইমেইলে কোনো অ্যাকাউন্ট খুঁজে পাওয়া যায়নি। নতুন অ্যাকাউন্ট খুলুন।",
+    en: "No account found with this email address. Please create a new account."
+  },
+  "auth/email-already-in-use": {
+    bn: "এই ইমেইল দিয়ে আগেই অ্যাকাউন্ট খোলা আছে। অনুগ্রহ করে লগইন করুন।",
+    en: "This email is already registered. Please log in instead."
+  },
+  "auth/weak-password": {
+    bn: "পাসওয়ার্ডটি দুর্বল। কমপক্ষে ৬ অক্ষরের শক্তিশালী পাসওয়ার্ড দিন।",
+    en: "Password is too weak. Please use at least 6 characters."
+  },
+  "auth/invalid-email": {
+    bn: "ইমেইল ঠিকানাটি সঠিক নয়। অনুগ্রহ করে একটি সঠিক ইমেইল লিখুন।",
+    en: "Please enter a valid email address."
+  },
+  "auth/missing-password": {
+    bn: "অনুগ্রহ করে পাসওয়ার্ড লিখুন।",
+    en: "Please enter your password."
+  },
+  "auth/missing-email": {
+    bn: "অনুগ্রহ করে ইমেইল ঠিকানা লিখুন।",
+    en: "Please enter your email address."
+  },
+  "auth/network-request-failed": {
+    bn: "ইন্টারনেট সংযোগে সমস্যা হয়েছে। নেটওয়ার্ক চেক করে আবার চেষ্টা করুন।",
+    en: "Internet connection failed. Please check your network and try again."
+  },
+  "auth/popup-closed-by-user": {
+    bn: "সাইন-ইন সম্পন্ন হওয়ার আগেই উইন্ডোটি বন্ধ করা হয়েছে।",
+    en: "The sign-in window was closed before completion."
+  },
+  "auth/popup-blocked": {
+    bn: "ব্রাউজার সাইন-ইন পপ-আপ ব্লক করেছে। পপ-আপ অনুমতি দিয়ে আবার চেষ্টা করুন।",
+    en: "Sign-in popup was blocked by your browser. Please allow popups and try again."
+  },
+  "auth/cancelled-popup-request": {
+    bn: "পূর্ববর্তী সাইন-ইন অনুরোধ বাতিল হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।",
+    en: "Sign-in request was cancelled. Please try again."
+  },
+  "auth/requires-recent-login": {
+    bn: "নিরাপত্তার জন্য একবার লগআউট করে পুনরায় লগইন করুন, তারপর আবার চেষ্টা করুন।",
+    en: "For security, please log out and log back in before making this change."
+  },
+  "auth/user-disabled": {
+    bn: "এই অ্যাকাউন্টটি সাময়িকভাবে বন্ধ রয়েছে। সাপোর্টে যোগাযোগ করুন।",
+    en: "This account has been disabled. Please contact support."
+  },
+  "auth/operation-not-allowed": {
+    bn: "এই লগইন মাধ্যমটি বর্তমানে চালু নেই।",
+    en: "This sign-in method is currently unavailable."
+  },
+  "auth/account-exists-with-different-credential": {
+    bn: "এই ইমেইল দিয়ে অন্য একটি মাধ্যমে অ্যাকাউন্ট খোলা আছে। সেই মাধ্যম দিয়ে লগইন করুন।",
+    en: "An account already exists with this email via a different sign-in method."
+  },
+  "auth/expired-action-code": {
+    bn: "ভেরিফিকেশন বা রিসেট লিংকের মেয়াদ শেষ হয়ে গেছে। নতুন লিংক পাঠান।",
+    en: "This link has expired. Please request a new one."
+  },
+  "auth/invalid-action-code": {
+    bn: "লিংকটি সঠিক নয় বা ইতিমধ্যেই ব্যবহৃত হয়ে গেছে।",
+    en: "This link is invalid or has already been used."
+  },
+  "permission-denied": {
+    bn: "এই কাজটি করার অনুমতি নেই অথবা আপনার লগইন সেশন যাচাই হয়নি।",
+    en: "Permission denied. Please ensure you are logged into the right account."
+  },
+  "firestore/permission-denied": {
+    bn: "এই কাজটি করার অনুমতি নেই অথবা আপনার লগইন সেশন যাচাই হয়নি।",
+    en: "Permission denied. Please ensure you are logged into the right account."
+  },
+  "unavailable": {
+    bn: "সার্ভারের সাথে সংযোগ পাওয়া যাচ্ছে না। ইন্টারনেট চেক করে একটু পর আবার চেষ্টা করুন।",
+    en: "Connection unavailable. Please check your internet and try again."
+  },
+  "firestore/unavailable": {
+    bn: "সার্ভারের সাথে সংযোগ পাওয়া যাচ্ছে না। ইন্টারনেট চেক করে একটু পর আবার চেষ্টা করুন।",
+    en: "Connection unavailable. Please check your internet and try again."
+  },
+  "deadline-exceeded": {
+    bn: "সময় বেশি লেগে যাওয়ায় কাজটি সম্পন্ন হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।",
+    en: "Request timed out. Please try again."
+  },
+  "already-exists": {
+    bn: "এই তথ্যটি ইতিমধ্যেই ব্যবহৃত বা সংরক্ষিত আছে।",
+    en: "This record already exists."
+  },
+  "aborted": {
+    bn: "একসাথে একাধিক অনুরোধ আসায় কাজটি সম্পন্ন হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।",
+    en: "Too many simultaneous updates. Please try again."
+  },
+  "resource-exhausted": {
+    bn: "অতিরিক্ত অনুরোধের কারণে সাময়িকভাবে সীমা পূর্ণ হয়েছে। একটু পর চেষ্টা করুন।",
+    en: "Request limit reached temporarily. Please try again shortly."
+  }
+};
+
+function sanitizeTechnicalErrorText(rawText, fallbackMsg = "", lang = "bn") {
+  const txt = String(rawText || "").trim();
+  if (!txt) return fallbackMsg || (lang === "en" ? "Something went wrong. Please try again." : "কিছু একটা সমস্যা হয়েছে, আবার চেষ্টা করুন।");
+
+  const detectedCode = extractFriendlyErrorCode(txt);
+  if (detectedCode && FRIENDLY_ERROR_MAP[detectedCode]) {
+    return FRIENDLY_ERROR_MAP[detectedCode][lang] || FRIENDLY_ERROR_MAP[detectedCode].bn;
+  }
+
+  const lower = txt.toLowerCase();
+  const containsSdkLeak =
+    lower.includes("firebase") ||
+    /\((?:auth|firestore|storage|functions)\/[a-z0-9-]+\)/i.test(txt) ||
+    /\b(?:auth|firestore|storage|functions)\/[a-z0-9-]+\b/i.test(txt) ||
+    (txt.startsWith("{") && lower.includes("\"operationtype\""));
+
+  if (containsSdkLeak) {
+    let cleaned = txt
+      .replace(/FirebaseError:\s*/gi, "")
+      .replace(/Firebase:\s*Error\s*/gi, "")
+      .replace(/Firebase:\s*/gi, "")
+      .replace(/\s*\((?:auth|firestore|storage|functions)\/[a-z0-9-]+\)\.?/gi, "")
+      .replace(/\b(?:auth|firestore|storage|functions)\/[a-z0-9-]+\b/gi, "")
+      .replace(/[:\-–—]+\s*$/, "")
+      .trim();
+
+    if (
+      !cleaned ||
+      cleaned.length < 4 ||
+      /^error\.?$/i.test(cleaned) ||
+      cleaned.startsWith("{") ||
+      cleaned.toLowerCase().includes("firebase")
+    ) {
+      return fallbackMsg || (lang === "en" ? "Something went wrong. Please try again." : "কাজটি সম্পন্ন করা যায়নি, অনুগ্রহ করে আবার চেষ্টা করুন।");
+    }
+    return cleaned;
+  }
+
+  return txt;
+}
+
+function formatFriendlyError(err, fallbackMsg = "", lang = getAppLang()) {
+  const activeLang = lang === "en" ? "en" : "bn";
+  const code = extractFriendlyErrorCode(err);
+  if (code && FRIENDLY_ERROR_MAP[code]) {
+    return FRIENDLY_ERROR_MAP[code][activeLang] || FRIENDLY_ERROR_MAP[code].bn;
+  }
+  const rawMsg = String(err?.message || (typeof err === "string" ? err : "") || "").trim();
+  if (rawMsg === "USERNAME_TAKEN") {
+    return activeLang === "en"
+      ? "This username is already taken. Please choose another username."
+      : "এই ইউজারনেমটি ইতিমধ্যেই অন্য কেউ ব্যবহার করছে। অনুগ্রহ করে অন্য একটি ইউজারনেম দিন।";
+  }
+  if (!rawMsg) {
+    const baseFallback = fallbackMsg || (activeLang === "en" ? "Something went wrong. Please try again." : "সমস্যা হয়েছে, অনুগ্রহ করে আবার চেষ্টা করুন।");
+    return translateText(baseFallback, activeLang);
+  }
+  const clean = sanitizeTechnicalErrorText(rawMsg, fallbackMsg, activeLang);
+  return translateText(clean, activeLang);
+}
+
+const USERNAME_ALLOWED_REGEX = /^[a-zA-Z0-9_-]{3,32}$/;
+
+function normalizeUsernameInput(raw) {
+  const clean = String(raw || "").trim().replace(/^@+/, "");
+  if (!clean) {
+    return { valid: false, clean: "", lower: "", errorCode: "empty" };
+  }
+  if (clean.length < 3 || clean.length > 32) {
+    return { valid: false, clean, lower: clean.toLowerCase(), errorCode: "length" };
+  }
+  if (!USERNAME_ALLOWED_REGEX.test(clean)) {
+    return { valid: false, clean, lower: clean.toLowerCase(), errorCode: "chars" };
+  }
+  return { valid: true, clean, lower: clean.toLowerCase(), errorCode: "ok" };
+}
+
+function getUsernameFormatError(errorCode, lang = "bn") {
+  const msgs = {
+    empty: {
+      en: "Please enter a username.",
+      bn: "অনুগ্রহ করে একটি ইউজারনেম লিখুন।"
+    },
+    length: {
+      en: "Username must be 3 to 32 characters long.",
+      bn: "ইউজারনেম কমপক্ষে ৩ থেকে সর্বোচ্চ ৩২ অক্ষরের হতে হবে।"
+    },
+    chars: {
+      en: "Username can only use English letters (a-z), numbers (0-9), underscore (_), and hyphen (-).",
+      bn: "ইউজারনেমে শুধু ইংরেজি অক্ষর (a-z), সংখ্যা (0-9), আন্ডারস্কোর (_) এবং হাইফেন (-) ব্যবহার করা যাবে।"
+    }
+  };
+  const entry = msgs[errorCode] || msgs.chars;
+  return entry[lang] || entry.bn;
+}
+
+async function checkUsernameAvailability(rawOrClean, excludeUid = "") {
+  const norm = normalizeUsernameInput(rawOrClean);
+  if (!norm.valid) {
+    return { available: false, taken: false, errorCode: norm.errorCode, clean: norm.clean, lower: norm.lower };
+  }
+
+  // 1. Authoritative check against /usernames/{lower}
+  try {
+    const unameRef = doc(db, "usernames", norm.lower);
+    let snap = null;
+    try {
+      snap = await getDocFromServer(unameRef);
+    } catch {
+      snap = await getDoc(unameRef);
+    }
+    if (snap && snap.exists()) {
+      const ownerUid = String(snap.data()?.uid || "");
+      if (ownerUid && ownerUid !== excludeUid) {
+        return { available: false, taken: true, clean: norm.clean, lower: norm.lower };
+      }
+    }
+  } catch (err) {
+    // Only fail closed on unexpected hard errors? Keep checking leaderboard fallback if offline, otherwise let claim transaction decide.
+    if (!isOfflineFirestoreErr(err)) {
+      console.warn("Username lock read check warning:", err?.code || err?.message);
+    }
+  }
+
+  // 2. Legacy in-memory leaderboard cache check (case-insensitive)
+  const cachedEntries = [
+    ...(state.leaderboard || []),
+    ...(state.monthlyLeaderboard || []),
+    ...(state.referralLeaderboard || [])
+  ];
+  for (const entry of cachedEntries) {
+    const entryUid = String(entry?.uid || entry?.id || "");
+    if (excludeUid && entryUid === excludeUid) continue;
+    const entryUname = String(entry?.username || "").trim().replace(/^@+/, "").toLowerCase();
+    if (entryUname && entryUname === norm.lower) {
+      return { available: false, taken: true, clean: norm.clean, lower: norm.lower };
+    }
+  }
+
+  // 3. Direct Firestore leaderboard query fallback for older accounts outside top 200
+  try {
+    const variants = norm.clean === norm.lower ? [norm.clean] : [norm.clean, norm.lower];
+    const lbSnap = await getDocs(query(collection(db, "leaderboard"), where("username", "in", variants), limit(3)));
+    for (const d of lbSnap.docs) {
+      const data = d.data() || {};
+      const ownerUid = String(data.uid || d.id || "");
+      if (excludeUid && ownerUid === excludeUid) continue;
+      const foundLower = String(data.username || "").trim().replace(/^@+/, "").toLowerCase();
+      if (foundLower === norm.lower) {
+        return { available: false, taken: true, clean: norm.clean, lower: norm.lower };
+      }
+    }
+  } catch {
+    // Ignore if offline
+  }
+
+  return { available: true, taken: false, clean: norm.clean, lower: norm.lower };
+}
+
+async function claimUsernameLock(rawOrClean, uid, oldUsername = "") {
+  const norm = normalizeUsernameInput(rawOrClean);
+  if (!norm.valid || !uid) {
+    throw new Error("INVALID_USERNAME");
+  }
+  const newRef = doc(db, "usernames", norm.lower);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(newRef);
+    if (snap.exists()) {
+      const existingUid = String(snap.data()?.uid || "");
+      if (existingUid && existingUid !== uid) {
+        throw new Error("USERNAME_TAKEN");
+      }
+    }
+    tx.set(newRef, {
+      uid,
+      username: norm.clean,
+      updatedAtMs: Date.now()
+    });
+  });
+
+  const oldClean = String(oldUsername || "").trim().replace(/^@+/, "").toLowerCase();
+  if (oldClean && oldClean !== norm.lower && USERNAME_ALLOWED_REGEX.test(oldClean)) {
+    try {
+      const oldRef = doc(db, "usernames", oldClean);
+      const oldSnap = await getDoc(oldRef);
+      if (oldSnap.exists() && String(oldSnap.data()?.uid || "") === uid) {
+        await deleteDoc(oldRef);
+      }
+    } catch {
+      // Non-critical cleanup if previous lock doesn't exist
+    }
+  }
+
+  return { ok: true, username: norm.clean, lower: norm.lower };
+}
+
 function showToast(message, type = "info") {
   const container = document.getElementById("toastContainer");
   if (!container) return;
+  const lang = getAppLang();
+  const sanitized = sanitizeTechnicalErrorText(
+    message,
+    t("কাজটি সম্পন্ন করা যায়নি, আবার চেষ্টা করুন।", "Something went wrong. Please try again.", lang),
+    lang
+  );
   const el = document.createElement("div");
   el.className = `toast ${type}`;
-  el.textContent = message;
+  el.textContent = translateText(sanitized, lang);
   container.appendChild(el);
   setTimeout(() => {
     el.remove();
@@ -618,7 +1074,8 @@ function playUiSound(kind = "notify") {
   try {
     const nowMs = Date.now();
     const prevMs = Number(lastSoundPlayedAt.get(kind) || 0);
-    if (nowMs - prevMs < 900) return;
+    const cooldown = kind === "chat_send" ? 160 : 900;
+    if (nowMs - prevMs < cooldown) return;
     if (kind === "notify" && nowMs - Number(lastSoundPlayedAt.get("deposit") || 0) < 1600) {
       return;
     }
@@ -627,6 +1084,35 @@ function playUiSound(kind = "notify") {
     const ctx = ensureAudioContextUnlocked();
     if (!ctx) return;
     const now = ctx.currentTime;
+
+    if (kind === "chat_send") {
+      const osc1 = ctx.createOscillator();
+      const gain1 = ctx.createGain();
+      osc1.type = "sine";
+      osc1.frequency.setValueAtTime(480, now);
+      osc1.frequency.exponentialRampToValueAtTime(920, now + 0.075);
+      gain1.gain.setValueAtTime(0.001, now);
+      gain1.gain.exponentialRampToValueAtTime(0.16, now + 0.014);
+      gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+      osc1.connect(gain1);
+      gain1.connect(ctx.destination);
+      osc1.start(now);
+      osc1.stop(now + 0.11);
+
+      const osc2 = ctx.createOscillator();
+      const gain2 = ctx.createGain();
+      osc2.type = "triangle";
+      osc2.frequency.setValueAtTime(1174.66, now + 0.045);
+      gain2.gain.setValueAtTime(0.001, now + 0.045);
+      gain2.gain.exponentialRampToValueAtTime(0.09, now + 0.06);
+      gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+      osc2.connect(gain2);
+      gain2.connect(ctx.destination);
+      osc2.start(now + 0.045);
+      osc2.stop(now + 0.17);
+      return;
+    }
+
     const presets = {
       match_create: { freqs: [523.25, 659.25, 783.99, 1046.5], step: 0.085, dur: 0.22, vol: 0.16, type: "triangle" },
       join: { freqs: [587.33, 739.99, 880, 1174.66], step: 0.075, dur: 0.24, vol: 0.18, type: "triangle" },
@@ -886,23 +1372,65 @@ const VIEW_SEO_META = {
     title: "Refer & Earn — বন্ধুদের রেফার করুন | BooyahDesk",
     desc: "আপনার BooyahDesk রেফার কোড শেয়ার করে বন্ধুদের ইনভাইট করুন এবং প্রতিটি সফল রেফারে বোনাস ও লিডারবোর্ডে শীর্ষ স্থান অর্জন করুন।"
   },
+  "community-chat": {
+    title: "Community Chat | BooyahDesk",
+    desc: "BooyahDesk-এর সকল খেলোয়াড়দের সাথে লাইভ কমিউনিটি চ্যাট করুন।"
+  },
+  privacy: {
+    title: "Privacy Policy | BooyahDesk",
+    desc: "BooyahDesk Privacy Policy — how we collect, use, protect, and manage your account and tournament data."
+  },
   admin: {
     title: "অ্যাডমিন কন্ট্রোল প্যানেল | BooyahDesk",
     desc: "BooyahDesk ম্যাচ, ওয়ালেট, স্পিন এবং ইউজার ম্যানেজমেন্ট ড্যাশবোর্ড।"
   }
 };
 
+let activeChatRecorderCleanup = null;
+let activeChallengeChatRecorderCleanup = null;
+
+function cleanupCommunityChatResources() {
+  if (typeof activeChatRecorderCleanup === "function") {
+    activeChatRecorderCleanup();
+    activeChatRecorderCleanup = null;
+  }
+  if (typeof state.chatUnsub === "function") {
+    state.chatUnsub();
+    state.chatUnsub = null;
+  }
+}
+
+function cleanupChallengeChatResources() {
+  if (typeof activeChallengeChatRecorderCleanup === "function") {
+    activeChallengeChatRecorderCleanup();
+    activeChallengeChatRecorderCleanup = null;
+  }
+  if (typeof state.challengeChatUnsub === "function") {
+    state.challengeChatUnsub();
+    state.challengeChatUnsub = null;
+  }
+}
+
 function navigateTo(view) {
   if (view === "admin" && !state.isAdmin) {
     showToast("শুধুমাত্র অনুমোদিত অ্যাডমিন প্রবেশ করতে পারবেন।", "error");
     return;
   }
+  const prevView = state.activeView;
+  if (prevView === "community-chat" && view !== "community-chat") {
+    cleanupCommunityChatResources();
+  }
   state.activeView = view;
   document.body.dataset.view = view;
+  if (view !== "admin") {
+    closeAdminFullscreenTextEditor(false);
+    document.body.classList.remove("admin-fullscreen-active");
+  }
   const seo = VIEW_SEO_META[view] || VIEW_SEO_META.home;
-  document.title = seo.title;
+  const activeLang = getAppLang();
+  document.title = translateText(seo.title, activeLang);
   const descEl = document.querySelector('meta[name="description"]');
-  if (descEl) descEl.setAttribute("content", seo.desc);
+  if (descEl) descEl.setAttribute("content", translateText(seo.desc, activeLang));
 
   document.querySelectorAll(".view-section").forEach((sec) => {
     sec.classList.toggle("active", sec.id === `view-${view}`);
@@ -913,8 +1441,6 @@ function navigateTo(view) {
   window.scrollTo({ top: 0, behavior: "smooth" });
   renderAll();
 }
-
-let activeChatRecorderCleanup = null;
 
 function syncBodyModalOpenState() {
   const anyOpen = [...document.querySelectorAll(".modal-backdrop")].some(
@@ -935,14 +1461,7 @@ function closeModal(id) {
   syncBodyModalOpenState();
   if (id === "infoModal") {
     stopActiveSpinSound();
-    if (typeof activeChatRecorderCleanup === "function") {
-      activeChatRecorderCleanup();
-      activeChatRecorderCleanup = null;
-    }
-    if (typeof state.chatUnsub === "function") {
-      state.chatUnsub();
-      state.chatUnsub = null;
-    }
+    cleanupChallengeChatResources();
     const body = document.getElementById("infoModalBody");
     if (body) body.onclick = null;
     m?.querySelector(".modal-card")?.classList.remove("modal-lg");
@@ -958,7 +1477,16 @@ document.addEventListener("click", (e) => {
   }
 
   const navBtn = e.target.closest("[data-nav]");
-  if (navBtn) navigateTo(navBtn.dataset.nav);
+  if (navBtn) {
+    if (navBtn.dataset.nav === "matches") {
+      if (navBtn.classList.contains("bottom-nav-btn")) {
+        state.activeCategory = null;
+      }
+      state.matchTab = "ongoing";
+      state.matchStatusFilter = "upcoming";
+    }
+    navigateTo(navBtn.dataset.nav);
+  }
 
   const openAuthBtn = e.target.closest("[data-open-auth]");
   if (openAuthBtn) openAuthModal(openAuthBtn.dataset.openAuth || "login");
@@ -1298,9 +1826,19 @@ function setupPWA() {
   }
 
   const offlineBanner = document.getElementById("offlineBanner");
-  const syncOnline = () => offlineBanner?.classList.toggle("hidden", navigator.onLine);
+  const syncOnline = () => {
+    offlineBanner?.classList.toggle("hidden", navigator.onLine);
+    if (navigator.onLine) {
+      enableNetwork(db).catch(() => {});
+    }
+  };
   window.addEventListener("online", syncOnline);
   window.addEventListener("offline", syncOnline);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && navigator.onLine) {
+      enableNetwork(db).catch(() => {});
+    }
+  });
   syncOnline();
 
   const installBtn = document.getElementById("pwaInstallBtn");
@@ -1409,8 +1947,12 @@ function attachPublicListeners() {
             ...(raw.socialLinks || {})
           },
           privacyPolicy: {
-            ...DEFAULT_APP_CONFIG.privacyPolicy,
+            ...structuredClone(DEFAULT_APP_CONFIG.privacyPolicy),
             ...(raw.privacyPolicy || {}),
+            title:
+              !raw.privacyPolicy?.title || raw.privacyPolicy.title === "Privacy Policy & Fair Play Rules"
+                ? "Privacy Policy"
+                : raw.privacyPolicy.title,
             text:
               raw.privacyPolicy?.text ??
               raw.socialLinks?.privacyPolicyText ??
@@ -1419,6 +1961,10 @@ function attachPublicListeners() {
           developerInfo: {
             ...DEFAULT_APP_CONFIG.developerInfo,
             ...(raw.developerInfo || {})
+          },
+          createMatchRules: {
+            ...DEFAULT_APP_CONFIG.createMatchRules,
+            ...(raw.createMatchRules || {})
           }
         };
       } else {
@@ -1435,6 +1981,8 @@ function attachPublicListeners() {
       renderShopStore();
       renderChallengesView();
       renderRulesView();
+      renderPrivacyPolicyView();
+      renderAdminView(false);
       maybeShowAnnouncementPopup();
     },
     (err) => handleFirestoreError(err, "get", "app_config/public")
@@ -1627,11 +2175,53 @@ async function seedDefaultsIfAdmin(user) {
 // Authentication & User Profile Bootstrapping
 // ============================================================================
 const ensureProfileInFlight = new Map();
+let pendingRegistrationMeta = null;
 
-async function ensureUserProfile(user, extraName = "", pendingRefCode = "") {
-  if (!user || !user.uid) return;
+async function ensureUserProfile(user, extraMeta = null, pendingRefCode = "") {
+  if (!user || !user.uid) return null;
+
+  let resolvedMeta = null;
+  if (extraMeta && typeof extraMeta === "object") {
+    resolvedMeta = extraMeta;
+  } else if (typeof extraMeta === "string" && extraMeta.trim()) {
+    resolvedMeta = { name: extraMeta.trim() };
+  } else if (
+    pendingRegistrationMeta &&
+    Date.now() - Number(pendingRegistrationMeta.createdAtMs || 0) < 120000 &&
+    (!user.email || pendingRegistrationMeta.email === String(user.email || "").toLowerCase())
+  ) {
+    resolvedMeta = pendingRegistrationMeta;
+  }
+
   if (ensureProfileInFlight.has(user.uid)) {
-    return ensureProfileInFlight.get(user.uid);
+    const existingTask = await ensureProfileInFlight.get(user.uid);
+    if (resolvedMeta && state.profile && state.profile.uid === user.uid) {
+      const updates = {};
+      if (resolvedMeta.firstName && !state.profile.firstName) updates.firstName = resolvedMeta.firstName.slice(0, 40);
+      if (resolvedMeta.lastName && !state.profile.lastName) updates.lastName = resolvedMeta.lastName.slice(0, 40);
+      if (resolvedMeta.name && state.profile.name !== resolvedMeta.name) updates.name = resolvedMeta.name.slice(0, 80);
+      if (resolvedMeta.username && state.profile.username !== resolvedMeta.username) {
+        const normMetaU = normalizeUsernameInput(resolvedMeta.username);
+        if (normMetaU.valid) {
+          const claimed = await claimUsernameLock(normMetaU.clean, user.uid, state.profile.username).then(() => true).catch(() => false);
+          if (claimed) updates.username = normMetaU.clean;
+        }
+      }
+      if (Object.keys(updates).length) {
+        await updateDoc(doc(db, "users", user.uid), { ...updates, updatedAt: serverTimestamp() }).catch(() => {});
+        await setDoc(doc(db, "leaderboard", user.uid), {
+          name: updates.name || state.profile.name,
+          username: updates.username || state.profile.username
+        }, { merge: true }).catch(() => {});
+        state.profile = { ...state.profile, ...updates };
+        renderAll();
+      }
+      const refToApply = (pendingRefCode || resolvedMeta.refCode || "").trim().toUpperCase();
+      if (refToApply && !state.profile.referredBy) {
+        await applyReferralCode(refToApply, true).catch(() => {});
+      }
+    }
+    return existingTask;
   }
 
   const task = (async () => {
@@ -1648,7 +2238,26 @@ async function ensureUserProfile(user, extraName = "", pendingRefCode = "") {
       });
 
       const emailFallback = (user.email || "player@booyahdesk.com").split("@")[0];
-      const displayName = (extraName || user.displayName || emailFallback).slice(0, 80);
+      const metaFirst = String(resolvedMeta?.firstName || "").trim().slice(0, 40);
+      const metaLast = String(resolvedMeta?.lastName || "").trim().slice(0, 40);
+      const combinedName = [metaFirst, metaLast].filter(Boolean).join(" ").trim();
+      const displayName = (resolvedMeta?.name || combinedName || user.displayName || emailFallback).slice(0, 80);
+
+      const defaultHandle = `player_${numericId}`;
+      const requestedNorm = normalizeUsernameInput(resolvedMeta?.username || "");
+      let cleanUsername = requestedNorm.valid ? requestedNorm.clean : defaultHandle;
+      let assignedFallbackDueToRace = false;
+
+      try {
+        await claimUsernameLock(cleanUsername, user.uid);
+      } catch {
+        cleanUsername = defaultHandle;
+        assignedFallbackDueToRace = requestedNorm.valid;
+        await claimUsernameLock(defaultHandle, user.uid).catch(() => {});
+      }
+
+      const firstName = metaFirst || displayName.split(" ")[0] || "";
+      const lastName = metaLast || displayName.split(" ").slice(1).join(" ") || "";
       const referralCode = `BD${numericId}`;
       const newProfile = {
         uid: user.uid,
@@ -1656,9 +2265,9 @@ async function ensureUserProfile(user, extraName = "", pendingRefCode = "") {
         email: (user.email || "").slice(0, 160),
         emailVerified: Boolean(user.emailVerified),
         name: displayName,
-        firstName: displayName.split(" ")[0] || "",
-        lastName: displayName.split(" ").slice(1).join(" ") || "",
-        username: `player_${numericId}`,
+        firstName,
+        lastName,
+        username: cleanUsername,
         ign: "",
         gameUid: "",
         phone: "",
@@ -1687,7 +2296,7 @@ async function ensureUserProfile(user, extraName = "", pendingRefCode = "") {
         uid: user.uid,
         numericId,
         name: displayName,
-        username: `player_${numericId}`,
+        username: cleanUsername,
         ign: "",
         photoURL: String(user.photoURL || "").slice(0, 150000),
         referralCode,
@@ -1703,20 +2312,38 @@ async function ensureUserProfile(user, extraName = "", pendingRefCode = "") {
         monthlyMatches: 0
       });
 
-      const codeToApply = (pendingRefCode || localStorage.getItem("bd_pending_ref") || "").trim().toUpperCase();
+      state.user = auth.currentUser || user;
+      state.profile = newProfile;
+
+      if (assignedFallbackDueToRace) {
+        showToast("আপনার দেওয়া ইউজারনেমটি ঠিক একই মুহূর্তে অন্য কেউ নিয়ে নেওয়ায় অস্থায়ী ইউজারনেম সেট করা হয়েছে—প্রোফাইল থেকে পরিবর্তন করতে পারবেন।", "warning");
+      }
+
+      const codeToApply = (pendingRefCode || resolvedMeta?.refCode || localStorage.getItem("bd_pending_ref") || "").trim().toUpperCase();
       if (codeToApply) {
         localStorage.removeItem("bd_pending_ref");
-        state.profile = newProfile;
         await applyReferralCode(codeToApply, true);
       }
+      renderAll();
+      return newProfile;
     } else {
       const d = existing.data();
+      state.user = auth.currentUser || user;
+      state.profile = d;
+      if (d && d.username) {
+        const curNorm = normalizeUsernameInput(d.username);
+        if (curNorm.valid) {
+          claimUsernameLock(curNorm.clean, user.uid).catch(() => {});
+        }
+      }
       if (d && d.banned === false && d.emailVerified !== Boolean(user.emailVerified)) {
         await updateDoc(userRef, {
           emailVerified: Boolean(user.emailVerified),
           updatedAt: serverTimestamp()
         });
       }
+      renderAll();
+      return d;
     }
   })().finally(() => {
     ensureProfileInFlight.delete(user.uid);
@@ -1727,10 +2354,8 @@ async function ensureUserProfile(user, extraName = "", pendingRefCode = "") {
 }
 
 function detachUserListeners() {
-  if (typeof state.chatUnsub === "function") {
-    state.chatUnsub();
-    state.chatUnsub = null;
-  }
+  cleanupCommunityChatResources();
+  cleanupChallengeChatResources();
   state.userUnsubs.forEach((u) => u());
   state.userUnsubs = [];
   state.adminUnsubs.forEach((u) => u());
@@ -1752,10 +2377,16 @@ function detachUserListeners() {
   state.adminDisputes = [];
   state.adminUsers = [];
   state.adminUnlocked = false;
+  state.adminPageStack = [];
+  document.body.classList.remove("admin-fullscreen-active");
 }
 
 function attachUserListeners(user) {
+  const preservedProfile = state.profile && state.profile.uid === user.uid ? state.profile : null;
   detachUserListeners();
+  if (preservedProfile) {
+    state.profile = preservedProfile;
+  }
   let refListenerCode = "";
   let refUnsub = null;
   let lastKnownDepositBal = null;
@@ -2164,7 +2795,8 @@ function sweepExpiredSettledChallenges() {
 setInterval(() => {
   if (state.isAdmin) {
     sweepExpiredSettledChallenges();
-    if (state.activeView === "admin" && state.adminTab === "challenges" && state.adminUnlocked) {
+    const topAdmType = state.adminPageStack?.[state.adminPageStack.length - 1]?.type || "hub";
+    if (state.activeView === "admin" && topAdmType === "challenges" && state.adminUnlocked) {
       renderAdminView();
     }
   }
@@ -2173,37 +2805,123 @@ setInterval(() => {
 // ============================================================================
 // Auth Modal & Actions
 // ============================================================================
+const EYE_OPEN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
+const EYE_CLOSED_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 19c-6.5 0-10-7-10-7a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 5c6.5 0 10 7 10 7a18.5 18.5 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
+
+function syncPasswordEyeButton(btn, visible) {
+  if (!btn) return;
+  btn.innerHTML = visible ? EYE_CLOSED_SVG : EYE_OPEN_SVG;
+  btn.classList.toggle("is-visible", visible);
+  btn.setAttribute("aria-pressed", visible ? "true" : "false");
+  btn.setAttribute("aria-label", visible ? "Hide password" : "Show password");
+}
+
+function resetAuthPasswordVisibility() {
+  document.querySelectorAll("[data-toggle-pass]").forEach((btn) => {
+    const inputEl = document.getElementById(btn.dataset.togglePass);
+    if (inputEl) inputEl.type = "password";
+    syncPasswordEyeButton(btn, false);
+  });
+}
+
 function openAuthModal(mode = "login") {
   state.authMode = mode;
+  const isReg = mode === "register";
+  const isForgot = mode === "forgot";
+  const lang = getAppLang();
+  const isEn = lang === "en";
+
   document.querySelectorAll("[data-auth-mode]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.authMode === mode);
+    if (isEn) {
+      if (btn.dataset.authMode === "login") btn.textContent = "Login";
+      else if (btn.dataset.authMode === "register") btn.textContent = "Register";
+      else if (btn.dataset.authMode === "forgot") btn.textContent = "Reset Password";
+    } else {
+      if (btn.dataset.authMode === "login") btn.textContent = "লগইন";
+      else if (btn.dataset.authMode === "register") btn.textContent = "রেজিস্টার";
+      else if (btn.dataset.authMode === "forgot") btn.textContent = "পাসওয়ার্ড রিসেট";
+    }
   });
-  document.getElementById("authNameGroup").classList.toggle("hidden", mode !== "register");
-  document.getElementById("authReferGroup").classList.toggle("hidden", mode !== "register");
-  document.getElementById("authPasswordGroup").classList.toggle("hidden", mode === "forgot");
 
-  const titles = {
-    login: "BooyahDesk লগইন",
-    register: "নতুন অ্যাকাউন্ট তৈরি করুন",
-    forgot: "পাসওয়ার্ড রিসেট করুন"
-  };
-  const submitTexts = {
-    login: "লগইন করুন",
-    register: "রেজিস্টার করুন",
-    forgot: "রিসেট লিংক পাঠান"
-  };
-  document.getElementById("authModalTitle").textContent = titles[mode];
-  document.getElementById("authSubmitBtn").textContent = submitTexts[mode];
+  document.getElementById("authFirstLastGroup")?.classList.toggle("hidden", !isReg);
+  document.getElementById("authUsernameGroup")?.classList.toggle("hidden", !isReg);
+  document.getElementById("authPasswordGroup")?.classList.toggle("hidden", isForgot);
+  document.getElementById("authConfirmPasswordGroup")?.classList.toggle("hidden", !isReg);
+  document.getElementById("authReferGroup")?.classList.toggle("hidden", !isReg);
+
+  const fnInput = document.getElementById("authFirstNameInput");
+  const lnInput = document.getElementById("authLastNameInput");
+  const emInput = document.getElementById("authEmailInput");
+  const unInput = document.getElementById("authUsernameInput");
+  const pwInput = document.getElementById("authPasswordInput");
+  const cpwInput = document.getElementById("authConfirmPasswordInput");
+
+  if (fnInput) fnInput.required = isReg;
+  if (lnInput) lnInput.required = isReg;
+  if (unInput) unInput.required = isReg;
+  if (pwInput) {
+    pwInput.required = !isForgot;
+    pwInput.autocomplete = isReg ? "new-password" : "current-password";
+  }
+  if (cpwInput) cpwInput.required = isReg;
+
+  const googleTxtEl = document.getElementById("googleSignInBtnText");
+  const dividerTxtEl = document.getElementById("authDividerText");
+  const emailLblEl = document.getElementById("authEmailLabel");
+  const pwLblEl = document.getElementById("authPasswordLabel");
+
+  if (isEn) {
+    if (googleTxtEl) googleTxtEl.textContent = isReg ? "Continue with Google" : "Sign in with Google";
+    if (dividerTxtEl) dividerTxtEl.textContent = isReg ? "Or register with Email" : "Or continue with Email";
+    if (emailLblEl) emailLblEl.textContent = "Email";
+    if (emInput) emInput.placeholder = "Enter your email";
+    if (pwLblEl) pwLblEl.textContent = "Password";
+    if (pwInput) pwInput.placeholder = "At least 6 characters";
+  } else {
+    if (googleTxtEl) googleTxtEl.textContent = "Google দিয়ে সাইন-ইন করুন";
+    if (dividerTxtEl) dividerTxtEl.textContent = "অথবা Email দিয়ে";
+    if (emailLblEl) emailLblEl.textContent = "ইমেইল";
+    if (emInput) emInput.placeholder = "name@gmail.com";
+    if (pwLblEl) pwLblEl.textContent = "পাসওয়ার্ড";
+    if (pwInput) pwInput.placeholder = "কমপক্ষে ৬ অক্ষর";
+  }
+
+  const titles = isEn
+    ? { login: "BooyahDesk Login", register: "Create New Account", forgot: "Reset Password" }
+    : { login: "BooyahDesk লগইন", register: "নতুন অ্যাকাউন্ট খুলুন", forgot: "পাসওয়ার্ড রিসেট করুন" };
+  const submitTexts = isEn
+    ? { login: "Log In", register: "Create Account", forgot: "Send Reset Link" }
+    : { login: "লগইন করুন", register: "অ্যাকাউন্ট তৈরি করুন", forgot: "রিসেট লিংক পাঠান" };
+  document.getElementById("authModalTitle").textContent = titles[mode] || titles.login;
+  document.getElementById("authSubmitBtn").textContent = submitTexts[mode] || submitTexts.login;
+
+  resetAuthPasswordVisibility();
 
   const pendingRef = localStorage.getItem("bd_pending_ref");
-  if (pendingRef && mode === "register") {
-    document.getElementById("authReferInput").value = pendingRef;
+  if (pendingRef && isReg) {
+    const refInput = document.getElementById("authReferInput");
+    if (refInput) refInput.value = pendingRef;
   }
 
   openModal("authModal");
+  applyDomLanguage(document.getElementById("authModal"), lang);
 }
 
 function setupAuthHandlers() {
+  resetAuthPasswordVisibility();
+
+  document.querySelectorAll("[data-toggle-pass]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.togglePass;
+      const inputEl = document.getElementById(targetId);
+      if (!inputEl) return;
+      const show = inputEl.type === "password";
+      inputEl.type = show ? "text" : "password";
+      syncPasswordEyeButton(btn, show);
+    });
+  });
+
   document.querySelectorAll("[data-auth-mode]").forEach((btn) => {
     btn.addEventListener("click", () => openAuthModal(btn.dataset.authMode));
   });
@@ -2214,50 +2932,124 @@ function setupAuthHandlers() {
   });
 
   document.getElementById("googleSignInBtn").addEventListener("click", async () => {
+    const lang = getAppLang();
     try {
       const cred = await signInWithPopup(auth, googleProvider);
       await ensureUserProfile(cred.user);
       closeModal("authModal");
-      showToast("সফলভাবে Google দিয়ে সাইন-ইন হয়েছে!", "success");
+      showToast(t("সফলভাবে Google দিয়ে সাইন-ইন হয়েছে!", "Signed in with Google successfully!", lang), "success");
     } catch (err) {
-      showToast("Google সাইন-ইন ব্যর্থ হয়েছে: " + (err.message || ""), "error");
+      showToast(formatFriendlyError(err, t("Google সাইন-ইন সম্পন্ন করা যায়নি। আবার চেষ্টা করুন।", "Google sign-in failed. Please try again.", lang), lang), "error");
     }
   });
 
   document.getElementById("authEmailForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const email = document.getElementById("authEmailInput").value.trim();
-    const password = document.getElementById("authPasswordInput").value;
-    const name = document.getElementById("authNameInput").value.trim();
-    const refCode = document.getElementById("authReferInput").value.trim().toUpperCase();
+    const lang = getAppLang();
+    const email = (document.getElementById("authEmailInput")?.value || "").trim();
+    const password = document.getElementById("authPasswordInput")?.value || "";
+    const confirmPassword = document.getElementById("authConfirmPasswordInput")?.value || "";
+    const firstName = (document.getElementById("authFirstNameInput")?.value || "").trim().slice(0, 40);
+    const lastName = (document.getElementById("authLastNameInput")?.value || "").trim().slice(0, 40);
+    const rawUsername = (document.getElementById("authUsernameInput")?.value || "").trim();
+    const refCode = (document.getElementById("authReferInput")?.value || "").trim().toUpperCase();
+    const submitBtn = document.getElementById("authSubmitBtn");
 
     try {
       if (state.authMode === "login") {
+        if (submitBtn) submitBtn.disabled = true;
         await signInWithEmailAndPassword(auth, email, password);
         closeModal("authModal");
-        showToast("লগইন সফল হয়েছে!", "success");
+        showToast(t("লগইন সফল হয়েছে!", "Logged in successfully!", lang), "success");
       } else if (state.authMode === "register") {
-        if (!name) return showToast("আপনার নাম লিখুন।", "warning");
-        if (password.length < 6) return showToast("পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।", "warning");
+        if (!firstName) return showToast(t("অনুগ্রহ করে নামের প্রথম অংশ লিখুন।", "Please enter your first name.", lang), "warning");
+        if (!lastName) return showToast(t("অনুগ্রহ করে নামের শেষ অংশ লিখুন।", "Please enter your last name.", lang), "warning");
+        if (!email) return showToast(t("অনুগ্রহ করে ইমেইল ঠিকানা লিখুন।", "Please enter your email address.", lang), "warning");
+
+        const unameNorm = normalizeUsernameInput(rawUsername);
+        if (!unameNorm.valid) {
+          document.getElementById("authUsernameInput")?.focus();
+          return showToast(getUsernameFormatError(unameNorm.errorCode, lang), "warning");
+        }
+        if (password.length < 6) {
+          return showToast(t("পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।", "Password must be at least 6 characters long.", lang), "warning");
+        }
+        if (password !== confirmPassword) {
+          return showToast(t("পাসওয়ার্ড দুটি মেলেনি। কনফার্ম পাসওয়ার্ড চেক করুন।", "Passwords do not match. Please check Confirm Password.", lang), "warning");
+        }
+
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = t("ইউজারনেম যাচাই হচ্ছে...", "Checking username...", lang);
+        }
+
+        const avail = await checkUsernameAvailability(unameNorm.clean);
+        if (!avail.available) {
+          document.getElementById("authUsernameInput")?.focus();
+          showToast(t("এই ইউজারনেমটি ইতিমধ্যেই অন্য কেউ ব্যবহার করছে। অনুগ্রহ করে অন্য একটি ইউজারনেম দিন।", "This username is already taken. Please choose another username.", lang), "error");
+          return;
+        }
+
+        const fullName = `${firstName} ${lastName}`.trim().slice(0, 80);
+        pendingRegistrationMeta = {
+          email: email.toLowerCase(),
+          firstName,
+          lastName,
+          name: fullName,
+          username: unameNorm.clean,
+          refCode,
+          createdAtMs: Date.now()
+        };
+
+        if (submitBtn) {
+          submitBtn.textContent = t("অ্যাকাউন্ট তৈরি হচ্ছে...", "Creating Account...", lang);
+        }
+
         const cred = await createUserWithEmailAndPassword(auth, email, password);
-        await updateProfile(cred.user, { displayName: name });
-        await sendEmailVerification(cred.user).catch(() => {});
-        await ensureUserProfile(cred.user, name, refCode);
+        state.user = cred.user;
+        state.isAdmin = isStrictAdminUser(cred.user);
+        await updateProfile(cred.user, { displayName: fullName }).catch(() => {});
+        sendEmailVerification(cred.user).catch(() => {});
+        await ensureUserProfile(
+          cred.user,
+          { firstName, lastName, name: fullName, username: unameNorm.clean, refCode },
+          refCode
+        );
+        pendingRegistrationMeta = null;
+        document.getElementById("authEmailForm")?.reset();
+        resetAuthPasswordVisibility();
         closeModal("authModal");
-        showToast("অ্যাকাউন্ট তৈরি হয়েছে! ভেরিফিকেশন ইমেইল পাঠানো হয়েছে।", "success");
+        renderAll();
+        showToast(t("অ্যাকাউন্ট তৈরি হয়েছে! আপনি স্বয়ংক্রিয়ভাবে লগইন হয়ে গেছেন।", "Account created! You are now logged in automatically.", lang), "success");
       } else {
+        if (submitBtn) submitBtn.disabled = true;
         await sendPasswordResetEmail(auth, email);
-        showToast("পাসওয়ার্ড রিসেট লিংক আপনার ইমেইলে পাঠানো হয়েছে।", "success");
+        showToast(t("পাসওয়ার্ড রিসেট লিংক আপনার ইমেইলে পাঠানো হয়েছে।", "Password reset link sent to your email.", lang), "success");
         openAuthModal("login");
       }
     } catch (err) {
-      showToast(err.message || "অথেনটিকেশন সমস্যা হয়েছে।", "error");
+      pendingRegistrationMeta = null;
+      if (state.authMode === "register") {
+        showToast(formatFriendlyError(err, t("রেজিস্ট্রেশন সম্পন্ন করা যায়নি। আবার চেষ্টা করুন।", "Registration failed. Please try again.", lang), lang), "error");
+      } else if (state.authMode === "forgot") {
+        showToast(formatFriendlyError(err, t("পাসওয়ার্ড রিসেট লিংক পাঠানো যায়নি। ইমেইল চেক করে আবার চেষ্টা করুন।", "Could not send password reset link. Check your email and try again.", lang), lang), "error");
+      } else {
+        showToast(formatFriendlyError(err, t("লগইন করা যায়নি। ইমেইল ও পাসওয়ার্ড চেক করে আবার চেষ্টা করুন।", "Login failed. Check your email and password and try again.", lang), lang), "error");
+      }
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        const submitTexts = lang === "en"
+          ? { login: "Log In", register: "Create Account", forgot: "Send Reset Link" }
+          : { login: "লগইন করুন", register: "অ্যাকাউন্ট তৈরি করুন", forgot: "রিসেট লিংক পাঠান" };
+        submitBtn.textContent = submitTexts[state.authMode] || submitTexts.login;
+      }
     }
   });
 
   document.getElementById("logoutBtn")?.addEventListener("click", async () => {
     await signOut(auth);
-    showToast("লগআউট সম্পন্ন হয়েছে।", "info");
+    showToast(t("লগআউট সম্পন্ন হয়েছে।", "Logged out successfully."), "info");
     navigateTo("home");
   });
 }
@@ -2895,33 +3687,228 @@ function renderHomeFaqs() {
 }
 
 // ============================================================================
-// Live Social Proof Ticker & Daily / Weekly Quests
+// Live Social Proof Ticker (24h Recency + One-Time Per-User Playback Queue)
 // ============================================================================
-function renderLiveSocialTicker() {
-  const feed = state.liveFeed || [];
-  const targets = [
-    { wrap: document.getElementById("liveSocialTicker"), track: document.getElementById("liveSocialTickerTrack") },
-    { wrap: document.getElementById("walletSocialTicker"), track: document.getElementById("walletSocialTickerTrack") }
-  ];
+const LIVE_TICKER_RECENCY_MS = 24 * 60 * 60 * 1000;
+const LIVE_TICKER_PRUNE_MS = 48 * 60 * 60 * 1000;
+const LIVE_TICKER_MAX_SEEN = 150;
 
-  targets.forEach(({ wrap, track }) => {
-    if (!wrap || !track) return;
-    if (!feed.length) {
-      wrap.classList.add("hidden");
-      track.innerHTML = "";
-      return;
+const liveTickerCtrl = {
+  uid: "__init__",
+  seenMap: new Map(),
+  queue: [],
+  activeItemId: "",
+  passTimerId: null,
+  animEndHandler: null,
+  boundTrack: null,
+  isHoverPaused: false,
+  startedAtMs: 0,
+  durationMs: 11000,
+  remainingMs: 11000
+};
+
+function getLiveTickerStorageKey(uid) {
+  return `bd_seen_live_feed_${uid || "guest"}`;
+}
+
+function pruneAndSaveSeenLiveMap(uid, map) {
+  const now = Date.now();
+  const kept = [];
+  for (const [id, seenAt] of map.entries()) {
+    const ts = Number(seenAt || 0);
+    if (id && ts > 0 && now - ts <= LIVE_TICKER_PRUNE_MS) {
+      kept.push([id, ts]);
     }
-    wrap.classList.remove("hidden");
-    const itemsHtml = feed
-      .slice(0, 12)
-      .map((item) => {
-        const amt = Number(item.amount || 0);
-        const icon = item.type === "withdraw" ? "💸" : item.type === "challenge" ? "⚔️" : "🏆";
-        return `<span class="live-ticker-item">${icon} ${esc(item.text || "")} ${amt > 0 ? `<strong>৳${amt}</strong>` : ""}</span>`;
-      })
-      .join("");
-    track.innerHTML = itemsHtml + itemsHtml;
-  });
+  }
+  kept.sort((a, b) => b[1] - a[1]);
+  const sliced = kept.slice(0, LIVE_TICKER_MAX_SEEN);
+  const pruned = new Map(sliced);
+  try {
+    localStorage.setItem(getLiveTickerStorageKey(uid), JSON.stringify(sliced));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return pruned;
+}
+
+function loadSeenLiveTickerMap(uid) {
+  const map = new Map();
+  try {
+    const raw = localStorage.getItem(getLiveTickerStorageKey(uid));
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        parsed.forEach((entry) => {
+          if (Array.isArray(entry) && entry[0]) {
+            map.set(String(entry[0]), Number(entry[1] || 0));
+          } else if (typeof entry === "string") {
+            map.set(entry, Date.now());
+          }
+        });
+      }
+    }
+  } catch {
+    // Ignore corrupt localStorage entries
+  }
+  return pruneAndSaveSeenLiveMap(uid, map);
+}
+
+function clearActiveLiveTickerTimerAndTrack() {
+  if (liveTickerCtrl.passTimerId) {
+    clearTimeout(liveTickerCtrl.passTimerId);
+    liveTickerCtrl.passTimerId = null;
+  }
+  if (liveTickerCtrl.boundTrack && liveTickerCtrl.animEndHandler) {
+    liveTickerCtrl.boundTrack.removeEventListener("animationend", liveTickerCtrl.animEndHandler);
+  }
+  liveTickerCtrl.animEndHandler = null;
+  liveTickerCtrl.activeItemId = "";
+  liveTickerCtrl.isHoverPaused = false;
+}
+
+function syncLiveTickerAuthScope(nextUid) {
+  const scopedUid = String(nextUid || "").trim() || "guest";
+  if (liveTickerCtrl.uid === scopedUid) return;
+  clearActiveLiveTickerTimerAndTrack();
+  liveTickerCtrl.uid = scopedUid;
+  liveTickerCtrl.queue = [];
+  liveTickerCtrl.seenMap = loadSeenLiveTickerMap(scopedUid);
+  const wrap = document.getElementById("liveSocialTicker");
+  const track = document.getElementById("liveSocialTickerTrack");
+  if (wrap) wrap.classList.add("hidden");
+  if (track) {
+    track.classList.remove("single-pass");
+    track.style.animationDuration = "";
+    track.innerHTML = "";
+  }
+}
+
+function bindLiveTickerHoverPauseOnce(track) {
+  if (!track || track.dataset.tickerHoverBound === "1") return;
+  track.dataset.tickerHoverBound = "1";
+
+  const onPause = () => {
+    if (!liveTickerCtrl.activeItemId || liveTickerCtrl.isHoverPaused) return;
+    liveTickerCtrl.isHoverPaused = true;
+    const elapsed = Math.max(0, Date.now() - liveTickerCtrl.startedAtMs);
+    liveTickerCtrl.remainingMs = Math.max(400, liveTickerCtrl.remainingMs - elapsed);
+    if (liveTickerCtrl.passTimerId) {
+      clearTimeout(liveTickerCtrl.passTimerId);
+      liveTickerCtrl.passTimerId = null;
+    }
+  };
+
+  const onResume = () => {
+    if (!liveTickerCtrl.activeItemId || !liveTickerCtrl.isHoverPaused) return;
+    liveTickerCtrl.isHoverPaused = false;
+    liveTickerCtrl.startedAtMs = Date.now();
+    if (liveTickerCtrl.passTimerId) clearTimeout(liveTickerCtrl.passTimerId);
+    liveTickerCtrl.passTimerId = setTimeout(() => {
+      finishActiveLiveTickerItem();
+    }, liveTickerCtrl.remainingMs + 700);
+  };
+
+  track.addEventListener("mouseenter", onPause);
+  track.addEventListener("mouseleave", onResume);
+  track.addEventListener("pointerdown", onPause, { passive: true });
+  track.addEventListener("pointerup", onResume, { passive: true });
+  track.addEventListener("pointercancel", onResume, { passive: true });
+}
+
+function finishActiveLiveTickerItem() {
+  clearActiveLiveTickerTimerAndTrack();
+  playNextLiveTickerItem();
+}
+
+function playNextLiveTickerItem() {
+  const wrap = document.getElementById("liveSocialTicker");
+  const track = document.getElementById("liveSocialTickerTrack");
+  if (!wrap || !track) return;
+
+  if (!liveTickerCtrl.queue.length) {
+    wrap.classList.add("hidden");
+    track.classList.remove("single-pass");
+    track.style.animationDuration = "";
+    track.innerHTML = "";
+    return;
+  }
+
+  const item = liveTickerCtrl.queue.shift();
+  if (!item || !item.id) {
+    playNextLiveTickerItem();
+    return;
+  }
+
+  liveTickerCtrl.seenMap.set(item.id, Date.now());
+  liveTickerCtrl.seenMap = pruneAndSaveSeenLiveMap(liveTickerCtrl.uid, liveTickerCtrl.seenMap);
+  liveTickerCtrl.activeItemId = item.id;
+  liveTickerCtrl.boundTrack = track;
+  liveTickerCtrl.isHoverPaused = false;
+
+  bindLiveTickerHoverPauseOnce(track);
+
+  const amt = Number(item.amount || 0);
+  const icon = item.type === "withdraw" ? "💸" : item.type === "challenge" ? "⚔️" : "🏆";
+  const singleItemHtml = `<span class="live-ticker-item">${icon} ${esc(item.text || "")} ${amt > 0 ? `<strong>৳${amt}</strong>` : ""}</span>`;
+
+  const charLen = String(item.text || "").length + (amt > 0 ? 8 : 0);
+  const durationSec = Math.max(9, Math.min(18, Math.round((8.5 + charLen * 0.095) * 10) / 10));
+  const durationMs = Math.round(durationSec * 1000);
+  liveTickerCtrl.durationMs = durationMs;
+  liveTickerCtrl.remainingMs = durationMs;
+  liveTickerCtrl.startedAtMs = Date.now();
+
+  wrap.classList.remove("hidden");
+  track.classList.remove("single-pass");
+  track.innerHTML = singleItemHtml;
+  track.style.animationDuration = `${durationSec}s`;
+  void track.offsetWidth;
+  track.classList.add("single-pass");
+
+  const onAnimEnd = (ev) => {
+    if (ev && ev.animationName && ev.animationName !== "liveSingleNotice") return;
+    finishActiveLiveTickerItem();
+  };
+  liveTickerCtrl.animEndHandler = onAnimEnd;
+  track.addEventListener("animationend", onAnimEnd, { once: true });
+
+  liveTickerCtrl.passTimerId = setTimeout(() => {
+    finishActiveLiveTickerItem();
+  }, durationMs + 700);
+}
+
+function renderLiveSocialTicker() {
+  const scopedUid = String(state.user?.uid || "").trim() || "guest";
+  syncLiveTickerAuthScope(scopedUid);
+
+  const wrap = document.getElementById("liveSocialTicker");
+  const track = document.getElementById("liveSocialTickerTrack");
+  if (!wrap || !track) return;
+
+  const now = Date.now();
+  const queuedIds = new Set(liveTickerCtrl.queue.map((q) => q.id));
+
+  const freshRecentItems = (state.liveFeed || [])
+    .filter((item) => {
+      if (!item || !item.id) return false;
+      const itemMs = getDocTimeMs(item);
+      if (!itemMs) return false;
+      const ageMs = now - itemMs;
+      if (ageMs < -5 * 60 * 1000 || ageMs > LIVE_TICKER_RECENCY_MS) return false;
+      if (liveTickerCtrl.seenMap.has(item.id)) return false;
+      if (liveTickerCtrl.activeItemId === item.id || queuedIds.has(item.id)) return false;
+      return true;
+    })
+    .sort((a, b) => getDocTimeMs(a) - getDocTimeMs(b));
+
+  if (freshRecentItems.length) {
+    liveTickerCtrl.queue.push(...freshRecentItems);
+  }
+
+  // Active-pass guard: never interrupt or restart an in-flight scrolling item on periodic renderAll()
+  if (liveTickerCtrl.activeItemId) return;
+
+  playNextLiveTickerItem();
 }
 
 function getDocTimeMs(docObj) {
@@ -3159,6 +4146,14 @@ async function autoSyncExpiredMatchesToLive() {
 function renderMatchesView() {
   const container = document.getElementById("matchesListContainer");
   if (!container) return;
+
+  document.querySelectorAll("[data-match-tab]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.matchTab === state.matchTab);
+  });
+  document.getElementById("matchStatusFilterRow")?.classList.toggle("hidden", state.matchTab !== "ongoing");
+  document.querySelectorAll("[data-status-filter]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.statusFilter === state.matchStatusFilter);
+  });
 
   const backBtn = document.getElementById("matchesBackBtn");
   const titleEl = document.getElementById("matchesPageTitle");
@@ -3523,7 +4518,7 @@ function buildSlotPlayerEntries(match, slotNum, { isMySlot = false, myReg = null
         photoURL: String(src?.photoURL || mb?.photoURL || "").trim(),
         avatarId: String(src?.avatarId || mb?.avatarId || "initial").trim(),
         ign: ign || name,
-        roleLabel: modeCount === 1 ? "Free Fire IGN" : `Player ${idx + 1}`,
+        roleLabel: modeCount === 1 ? "Free Fire ID Name" : `Player ${idx + 1}`,
         isWaiting: false,
         isSelf
       };
@@ -3630,7 +4625,7 @@ function buildSlotPlayerEntries(match, slotNum, { isMySlot = false, myReg = null
     photoURL: ownerPhoto,
     avatarId: ownerAvatarId,
     ign,
-    roleLabel: modeCount === 1 ? "Free Fire IGN" : `Player ${idx + 1}`,
+    roleLabel: modeCount === 1 ? "Free Fire ID Name" : `Player ${idx + 1}`,
     isWaiting: false,
     isSelf: Boolean(isMySlot || (resolvedUid && state.user?.uid === resolvedUid))
   }));
@@ -3708,8 +4703,10 @@ async function fetchMissingParticipantProfiles(uids = []) {
   } finally {
     pendingParticipantFetch = false;
   }
-  if (updated && state.activeView === "match-details") {
-    renderMatchDetailsView();
+  if (updated) {
+    if (state.activeView === "match-details") renderMatchDetailsView();
+    else if (state.activeView === "challenges") renderChallengesView();
+    else if (state.activeView === "admin") renderAdminView();
   }
 }
 
@@ -4180,7 +5177,7 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
 
   const hasSavedSquad = Boolean(
     state.profile.permanentSquad &&
-      (state.profile.permanentSquad.members || []).some((mb) => mb.ign)
+      (state.profile.permanentSquad.members || []).some((mb) => String(mb?.ign || "").trim())
   );
 
   let slotSelectionSectionHtml = "";
@@ -4342,14 +5339,22 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
 
   document.getElementById("autoFillSquadBtn")?.addEventListener("click", () => {
     const sq = state.profile?.permanentSquad || {};
-    const ignEls = [...document.querySelectorAll(".join-ign-input")];
-    if (ignEls[0] && !ignEls[0].value.trim() && state.profile?.ign) {
-      ignEls[0].value = state.profile.ign;
-    }
     const members = sq.members || [];
-    for (let idx = 1; idx < ignEls.length; idx++) {
-      const m = members[idx - 1];
-      if (m && m.ign) ignEls[idx].value = m.ign;
+    const ignEls = [...document.querySelectorAll(".join-ign-input")];
+    const isFourSlotFormat = Number(sq.version || 0) >= 4 || members.length >= 4;
+    if (isFourSlotFormat) {
+      for (let idx = 0; idx < ignEls.length; idx++) {
+        const val = String(members[idx]?.ign || (idx === 0 ? state.profile?.ign || "" : "")).trim();
+        if (val) ignEls[idx].value = val;
+      }
+    } else {
+      if (ignEls[0] && !ignEls[0].value.trim() && state.profile?.ign) {
+        ignEls[0].value = state.profile.ign;
+      }
+      for (let idx = 1; idx < ignEls.length; idx++) {
+        const m = members[idx - 1];
+        if (m && m.ign) ignEls[idx].value = m.ign;
+      }
     }
     showToast("স্থায়ী স্কোয়াড তথ্য Auto-Fill হয়েছে!", "success");
   });
@@ -5135,7 +6140,7 @@ function renderWalletHistory() {
     }));
   } else if (state.historyFilter === "withdrawals") {
     items = state.withdrawals.map((w) => ({
-      title: `উইথড্র (${w.method.toUpperCase()} - ${w.accountType})`,
+      title: w.accountType ? `উইথড্র (${w.method.toUpperCase()} - ${w.accountType})` : `উইথড্র (${w.method.toUpperCase()})`,
       sub: `${w.phone}${w.rejectReason ? ` · কারণ: ${w.rejectReason}` : ""}`,
       amount: `-৳${w.amount}`,
       status: w.status
@@ -5732,7 +6737,6 @@ function setupWalletForms() {
     if (!elig.allowed) {
       return showToast(elig.blockReason || "এই মুহূর্তে উইথড্র চালু নেই।", "warning");
     }
-    const accountType = document.getElementById("wdAccountType").value;
     const phone = document.getElementById("wdPhone").value.trim();
     const amount = Number(document.getElementById("wdAmount").value);
     const { minWithdraw, maxWithdraw } = state.appConfig.limits;
@@ -5767,7 +6771,6 @@ function setupWalletForms() {
           userName: state.profile.name,
           userEmail: state.profile.email,
           method: state.withdrawMethod,
-          accountType,
           phone,
           amount,
           status: "pending",
@@ -5782,7 +6785,7 @@ function setupWalletForms() {
           type: "withdraw",
           amount: -amount,
           title: `উইথড্র রিকোয়েস্ট (${state.withdrawMethod.toUpperCase()})`,
-          description: `${phone} (${accountType})`,
+          description: `${phone}`,
           balanceType: "winning",
           createdAtMs: Date.now(),
           createdAt: serverTimestamp()
@@ -6378,12 +7381,13 @@ function openEditInfoModal(initialTab = "info") {
           </div>
           <div class="form-group">
             <label for="profUsername">Username (@)</label>
-            <input id="profUsername" type="text" maxlength="40" value="${esc(p.username || "")}" placeholder="username" />
+            <input id="profUsername" type="text" required minlength="3" maxlength="32" value="${esc(p.username || "")}" placeholder="e.g. bd_sniper99" />
+            <small class="row-sub" style="display:block;margin-top:4px;font-size:11px;">শুধু ইংরেজি অক্ষর, সংখ্যা, _ এবং - ব্যবহার করা যাবে (ইউজারনেম ইউনিক হতে হবে)।</small>
           </div>
         </div>
         <div class="form-grid-2">
           <div class="form-group">
-            <label for="profIgn">Free Fire IGN</label>
+            <label for="profIgn">Free Fire ID Name</label>
             <input id="profIgn" type="text" maxlength="40" value="${esc(p.ign || "")}" placeholder="যেমন: BD_KING_FF" />
           </div>
           <div class="form-group">
@@ -6395,24 +7399,28 @@ function openEditInfoModal(initialTab = "info") {
           <label for="profPhone">মোবাইল নম্বর (১১ ডিজিট BD)</label>
           <input id="profPhone" type="tel" maxlength="11" value="${esc(p.phone || "")}" placeholder="017XXXXXXXX" />
         </div>
-        <button type="submit" class="btn btn-primary btn-full">তথ্য সেভ করুন</button>
+        <button type="submit" id="profSaveBtn" class="btn btn-primary btn-full">তথ্য সেভ করুন</button>
       </form>
     </div>
 
     <div data-edit-panel="squad" class="${activeTab === "squad" ? "" : "hidden"}">
-      <p class="row-sub" style="margin-bottom:10px;">একবার টিমমেটদের Free Fire গেম আইডির নাম (IGN) সেভ করলে Duo বা Squad ম্যাচে ১-ক্লিকে Auto-Fill করতে পারবেন। প্লেয়ার ১ হিসেবে আপনার নিজের প্রোফাইল IGN অটো বসবে।</p>
+      <p class="row-sub" style="margin-bottom:10px;">স্থায়ী স্কোয়াডের ৪ জন প্লেয়ারের Free Fire ID Name সেভ করে রাখলে Duo বা Squad ম্যাচে ১-ক্লিকে Auto-Fill করতে পারবেন।</p>
       <form id="permanentSquadForm" class="stack-form">
         <div class="form-group">
-          <label for="sqIgn2">টিমমেট ২ গেম আইডির নাম (IGN)</label>
-          <input id="sqIgn2" type="text" maxlength="40" value="${esc(members[0]?.ign || "")}" placeholder="টিমমেট ২-এর Free Fire নাম লিখুন" />
+          <label for="sqIgn1">প্লেয়ার ১ Free Fire ID Name</label>
+          <input id="sqIgn1" type="text" maxlength="40" value="${esc(Number(sq.version || 0) >= 4 || members.length >= 4 ? members[0]?.ign || p.ign || "" : p.ign || "")}" placeholder="প্লেয়ার ১-এর Free Fire ID Name লিখুন" />
         </div>
         <div class="form-group">
-          <label for="sqIgn3">টিমমেট ৩ গেম আইডির নাম (IGN)</label>
-          <input id="sqIgn3" type="text" maxlength="40" value="${esc(members[1]?.ign || "")}" placeholder="টিমমেট ৩-এর Free Fire নাম লিখুন" />
+          <label for="sqIgn2">প্লেয়ার ২ Free Fire ID Name</label>
+          <input id="sqIgn2" type="text" maxlength="40" value="${esc(Number(sq.version || 0) >= 4 || members.length >= 4 ? members[1]?.ign || "" : members[0]?.ign || "")}" placeholder="প্লেয়ার ২-এর Free Fire ID Name লিখুন" />
         </div>
         <div class="form-group">
-          <label for="sqIgn4">টিমমেট ৪ গেম আইডির নাম (IGN)</label>
-          <input id="sqIgn4" type="text" maxlength="40" value="${esc(members[2]?.ign || "")}" placeholder="টিমমেট ৪-এর Free Fire নাম লিখুন" />
+          <label for="sqIgn3">প্লেয়ার ৩ Free Fire ID Name</label>
+          <input id="sqIgn3" type="text" maxlength="40" value="${esc(Number(sq.version || 0) >= 4 || members.length >= 4 ? members[2]?.ign || "" : members[1]?.ign || "")}" placeholder="প্লেয়ার ৩-এর Free Fire ID Name লিখুন" />
+        </div>
+        <div class="form-group">
+          <label for="sqIgn4">প্লেয়ার ৪ Free Fire ID Name</label>
+          <input id="sqIgn4" type="text" maxlength="40" value="${esc(Number(sq.version || 0) >= 4 || members.length >= 4 ? members[3]?.ign || "" : members[2]?.ign || "")}" placeholder="প্লেয়ার ৪-এর Free Fire ID Name লিখুন" />
         </div>
         <button type="submit" class="btn btn-primary btn-full">স্কোয়াড সেভ করুন</button>
       </form>
@@ -6434,18 +7442,41 @@ function openEditInfoModal(initialTab = "info") {
     if (phone && !BD_PHONE_REGEX.test(phone)) {
       return showToast("সঠিক ১১ ডিজিটের BD মোবাইল নম্বর দিন (013–019...)।", "error");
     }
-    const cleanUsername = document.getElementById("profUsername").value.trim().replace(/^@+/, "").slice(0, 40);
-    const payload = {
-      firstName: document.getElementById("profFirstName").value.trim().slice(0, 40),
-      lastName: document.getElementById("profLastName").value.trim().slice(0, 40),
-      name: document.getElementById("profName").value.trim().slice(0, 80) || "Player",
-      username: cleanUsername || `player_${p.numericId}`,
-      ign: document.getElementById("profIgn").value.trim().slice(0, 40),
-      gameUid: document.getElementById("profGameUid").value.trim().slice(0, 30),
-      phone,
-      updatedAt: serverTimestamp()
-    };
+
+    const unameInputEl = document.getElementById("profUsername");
+    const unameNorm = normalizeUsernameInput(unameInputEl?.value || "");
+    if (!unameNorm.valid) {
+      unameInputEl?.focus();
+      return showToast(getUsernameFormatError(unameNorm.errorCode, "bn"), "warning");
+    }
+
+    const saveBtn = document.getElementById("profSaveBtn");
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = "যাচাই ও সেভ হচ্ছে...";
+    }
+
     try {
+      const avail = await checkUsernameAvailability(unameNorm.clean, state.user.uid);
+      if (!avail.available) {
+        unameInputEl?.focus();
+        showToast("এই ইউজারনেমটি ইতিমধ্যেই অন্য কেউ ব্যবহার করছে। অনুগ্রহ করে অন্য একটি ইউজারনেম দিন।", "error");
+        return;
+      }
+
+      await claimUsernameLock(unameNorm.clean, state.user.uid, p.username || "");
+
+      const payload = {
+        firstName: document.getElementById("profFirstName").value.trim().slice(0, 40),
+        lastName: document.getElementById("profLastName").value.trim().slice(0, 40),
+        name: document.getElementById("profName").value.trim().slice(0, 80) || "Player",
+        username: unameNorm.clean,
+        ign: document.getElementById("profIgn").value.trim().slice(0, 40),
+        gameUid: document.getElementById("profGameUid").value.trim().slice(0, 30),
+        phone,
+        updatedAt: serverTimestamp()
+      };
+
       await updateDoc(doc(db, "users", state.user.uid), payload);
       await setDoc(
         doc(db, "leaderboard", state.user.uid),
@@ -6462,15 +7493,22 @@ function openEditInfoModal(initialTab = "info") {
       showToast("প্রোফাইল সফলভাবে আপডেট হয়েছে!", "success");
       closeModal("infoModal");
     } catch (err) {
-      showToast("প্রোফাইল সেভ করতে সমস্যা: " + (err.message || ""), "error");
+      showToast(formatFriendlyError(err, "প্রোফাইল সেভ করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।", "bn"), "error");
+    } finally {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = "তথ্য সেভ করুন";
+      }
     }
   });
 
   document.getElementById("permanentSquadForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const permanentSquad = {
+      version: 4,
       teamName: "",
       members: [
+        { ign: document.getElementById("sqIgn1").value.trim().slice(0, 40), uid: "" },
         { ign: document.getElementById("sqIgn2").value.trim().slice(0, 40), uid: "" },
         { ign: document.getElementById("sqIgn3").value.trim().slice(0, 40), uid: "" },
         { ign: document.getElementById("sqIgn4").value.trim().slice(0, 40), uid: "" }
@@ -6478,10 +7516,10 @@ function openEditInfoModal(initialTab = "info") {
     };
     try {
       await updateDoc(doc(db, "users", state.user.uid), { permanentSquad, updatedAt: serverTimestamp() });
-      showToast("স্থায়ী স্কোয়াড তথ্য সেভ হয়েছে!", "success");
+      showToast("৪ জন প্লেয়ারের স্থায়ী স্কোয়াড তথ্য সেভ হয়েছে!", "success");
       closeModal("infoModal");
     } catch (err) {
-      showToast("স্কোয়াড সেভ করতে সমস্যা: " + (err.message || ""), "error");
+      showToast(formatFriendlyError(err, "স্কোয়াড সেভ করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।", "bn"), "error");
     }
   });
 }
@@ -6794,7 +7832,7 @@ function openChangePasswordModal() {
       await sendEmailVerification(state.user);
       showToast("ভেরিফিকেশন ইমেইল পাঠানো হয়েছে! ইনবক্স বা Spam চেক করুন।", "success");
     } catch (err) {
-      showToast("ইমেইল পাঠাতে সমস্যা: " + (err.message || ""), "error");
+      showToast(formatFriendlyError(err, "ভেরিফিকেশন ইমেইল পাঠানো যায়নি। কিছুক্ষণ পর আবার চেষ্টা করুন।", "bn"), "error");
     }
   });
 
@@ -6819,26 +7857,25 @@ function openChangePasswordModal() {
       showToast("পাসওয়ার্ড সফলভাবে আপডেট হয়েছে!", "success");
       closeModal("infoModal");
     } catch (err) {
-      showToast("পাসওয়ার্ড আপডেট ব্যর্থ: " + (err.message || "বর্তমান পাসওয়ার্ড ভুল।"), "error");
+      showToast(formatFriendlyError(err, "বর্তমান পাসওয়ার্ড ভুল হয়েছে। অনুগ্রহ করে সঠিক পাসওয়ার্ড দিন।", "bn"), "error");
     }
   });
 }
 
-function openCommunityChatModal() {
+function openCommunityChatPage() {
   if (!state.user || !state.profile) return openAuthModal("login");
-  if (typeof activeChatRecorderCleanup === "function") {
-    activeChatRecorderCleanup();
-    activeChatRecorderCleanup = null;
-  }
-  if (typeof state.chatUnsub === "function") {
-    state.chatUnsub();
-    state.chatUnsub = null;
-  }
+  cleanupCommunityChatResources();
 
-  document.getElementById("infoModalTitle").textContent = "Community Chat (লাইভ প্লেয়ার চ্যাট)";
-  document.getElementById("infoModalBody").innerHTML = `
+  if (state.activeView && state.activeView !== "community-chat") {
+    state.chatReturnView = state.activeView;
+  }
+  navigateTo("community-chat");
+
+  const hostEl = document.getElementById("communityChatPageHost");
+  if (!hostEl) return;
+
+  hostEl.innerHTML = `
     <div class="chat-modal-wrap">
-      <p class="row-sub">টেক্সট, ছবি বা ভয়েস মেসেজে খেলোয়াড়দের সাথে ভদ্রভাবে কথা বলুন। স্প্যাম বা গালাগালি করলে অ্যাকাউন্ট ব্যান হবে।</p>
       <div id="communityChatFeed" class="chat-modal-feed">
         <div class="empty-state">চ্যাট লোড হচ্ছে...</div>
       </div>
@@ -6856,7 +7893,6 @@ function openCommunityChatModal() {
       </form>
     </div>
   `;
-  openModal("infoModal");
 
   const feedEl = document.getElementById("communityChatFeed");
   const pendingBarEl = document.getElementById("chatPendingMediaBar");
@@ -6910,7 +7946,10 @@ function openCommunityChatModal() {
           <button type="button" id="chatRecCancelBtn" class="btn btn-outline btn-xs">বাতিল</button>
         </div>
       `;
-      document.getElementById("chatRecSendBtn")?.addEventListener("click", () => stopRecordingResources(false));
+      document.getElementById("chatRecSendBtn")?.addEventListener("click", () => {
+        ensureAudioContextUnlocked();
+        stopRecordingResources(false);
+      });
       document.getElementById("chatRecCancelBtn")?.addEventListener("click", () => {
         stopRecordingResources(true);
         renderPendingBar();
@@ -7045,6 +8084,7 @@ function openCommunityChatModal() {
   });
 
   voiceBtnEl?.addEventListener("click", async () => {
+    ensureAudioContextUnlocked();
     if (state.profile.banned) {
       return showToast("ব্যান করা অ্যাকাউন্ট থেকে ভয়েস পাঠানো যাবে না।", "error");
     }
@@ -7114,6 +8154,7 @@ function openCommunityChatModal() {
               createdAtMs: nowMs,
               createdAt: serverTimestamp()
             });
+            playUiSound("chat_send");
           } catch (err) {
             showToast("ভয়েস পাঠানো যায়নি: " + (err.message || ""), "error");
           } finally {
@@ -7153,6 +8194,7 @@ function openCommunityChatModal() {
 
   document.getElementById("communityChatForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    ensureAudioContextUnlocked();
     if (mediaRecorder && mediaRecorder.state === "recording") {
       stopRecordingResources(false);
       return;
@@ -7183,6 +8225,7 @@ function openCommunityChatModal() {
     if (sendBtnEl) sendBtnEl.disabled = true;
     try {
       await setDoc(doc(db, "community_chat", msgId), payload);
+      playUiSound("chat_send");
       if (textInputEl) textInputEl.value = "";
       pendingImageDataUrl = "";
       renderPendingBar();
@@ -7192,6 +8235,10 @@ function openCommunityChatModal() {
       if (sendBtnEl) sendBtnEl.disabled = false;
     }
   });
+}
+
+function openCommunityChatModal() {
+  openCommunityChatPage();
 }
 
 function resolveAiSupportReply(queryText) {
@@ -7408,16 +8455,449 @@ function openGameRulesModal() {
   navigateTo("rules");
 }
 
+function getPrivacyPolicyConfig() {
+  const def = DEFAULT_APP_CONFIG.privacyPolicy;
+  const raw = state.appConfig?.privacyPolicy || {};
+  const sl = state.appConfig?.socialLinks || {};
+  const dev = state.appConfig?.developerInfo || {};
+
+  const normalizeLines = (val, fallback) => {
+    if (Array.isArray(val)) return val.map((s) => String(s || "").trim()).filter(Boolean);
+    if (typeof val === "string") return val.split("\n").map((s) => s.trim()).filter(Boolean);
+    return fallback;
+  };
+
+  const sec1Groups = Array.isArray(raw.sec1Groups) && raw.sec1Groups.length
+    ? raw.sec1Groups.map((g, i) => ({
+        heading: String(g?.heading || def.sec1Groups[i]?.heading || "Details").trim(),
+        items: normalizeLines(g?.items, def.sec1Groups[i]?.items || [])
+      }))
+    : structuredClone(def.sec1Groups);
+
+  const sec2Rows = Array.isArray(raw.sec2Rows) && raw.sec2Rows.length
+    ? raw.sec2Rows
+        .map((r) => ({
+          purpose: String(r?.purpose || "").trim(),
+          infoUsed: String(r?.infoUsed || "").trim()
+        }))
+        .filter((r) => r.purpose || r.infoUsed)
+    : structuredClone(def.sec2Rows);
+
+  const sec6Cards = Array.isArray(raw.sec6Cards) && raw.sec6Cards.length
+    ? raw.sec6Cards
+        .map((c) => ({
+          title: String(c?.title || "").trim(),
+          desc: String(c?.desc || "").trim()
+        }))
+        .filter((c) => c.title || c.desc)
+    : structuredClone(def.sec6Cards);
+
+  const resolvedTitle =
+    !raw.title || String(raw.title).trim() === "Privacy Policy & Fair Play Rules"
+      ? "Privacy Policy"
+      : String(raw.title).trim();
+
+  return {
+    title: resolvedTitle,
+    lastUpdated: String(raw.lastUpdated || def.lastUpdated).trim(),
+    brandName: String(raw.brandName || BRAND_CONFIG.brandName || def.brandName).trim(),
+    tagline: String(raw.tagline || def.tagline).trim(),
+    introText: String(raw.introText || def.introText).trim(),
+    sec1Title: String(raw.sec1Title || def.sec1Title).trim(),
+    sec1Groups,
+    sec2Title: String(raw.sec2Title || def.sec2Title).trim(),
+    sec2Rows,
+    sec3Title: String(raw.sec3Title || def.sec3Title).trim(),
+    sec3Items: normalizeLines(raw.sec3Items, def.sec3Items),
+    sec4Title: String(raw.sec4Title || def.sec4Title).trim(),
+    sec4Items: normalizeLines(raw.sec4Items, def.sec4Items),
+    sec4Alert: String(raw.sec4Alert ?? def.sec4Alert).trim(),
+    sec5Title: String(raw.sec5Title || def.sec5Title).trim(),
+    sec5Items: normalizeLines(raw.sec5Items, def.sec5Items),
+    sec6Title: String(raw.sec6Title || def.sec6Title).trim(),
+    sec6Cards,
+    sec7Title: String(raw.sec7Title || def.sec7Title).trim(),
+    sec7Text: String(raw.sec7Text ?? def.sec7Text).trim(),
+    sec8Title: String(raw.sec8Title || def.sec8Title).trim(),
+    sec8Text: String(raw.sec8Text ?? def.sec8Text).trim(),
+    sec9Title: String(raw.sec9Title || def.sec9Title).trim(),
+    contactPrompt: String(raw.contactPrompt || def.contactPrompt).trim(),
+    telegramUrl: sanitizeSafeUrl(raw.telegramUrl || sl.telegram || "https://t.me") || "https://t.me",
+    contactEmail: String(raw.contactEmail || dev.contactEmail || def.contactEmail).trim(),
+    supportPageLabel: String(raw.supportPageLabel || def.supportPageLabel).trim()
+  };
+}
+
+function renderPrivacyPolicyView() {
+  const host = document.getElementById("privacyPageHost");
+  if (!host) return;
+  const pp = getPrivacyPolicyConfig();
+  const sl = state.appConfig?.socialLinks || {};
+
+  const tocSections = [
+    { id: "pp-sec-1", num: "1.", title: pp.sec1Title },
+    { id: "pp-sec-2", num: "2.", title: pp.sec2Title },
+    pp.sec3Items.length ? { id: "pp-sec-3", num: "3.", title: pp.sec3Title } : null,
+    { id: "pp-sec-4", num: "4.", title: pp.sec4Title },
+    pp.sec5Items.length ? { id: "pp-sec-5", num: "5.", title: pp.sec5Title } : null,
+    pp.sec6Cards.length ? { id: "pp-sec-6", num: "6.", title: pp.sec6Title } : null,
+    pp.sec7Text ? { id: "pp-sec-7", num: "7.", title: pp.sec7Title } : null,
+    pp.sec8Text ? { id: "pp-sec-8", num: "8.", title: pp.sec8Title } : null,
+    { id: "pp-sec-9", num: "9.", title: pp.sec9Title }
+  ].filter(Boolean);
+
+  const tgLink = pp.telegramUrl || sanitizeSafeUrl(sl.telegram) || "https://t.me";
+  const ytLink = sanitizeSafeUrl(sl.youtube);
+  const fbLink = sanitizeSafeUrl(sl.facebook);
+  const waLink = sanitizeSafeUrl(sl.whatsapp);
+
+  const socialIconsHtml = [
+    tgLink
+      ? `<a class="pp-footer-social-btn" href="${esc(tgLink)}" target="_blank" rel="noopener noreferrer" aria-label="Telegram"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path stroke-linecap="round" stroke-linejoin="round" d="M21 4L3 11.2l6.3 2.3L18 7.5l-6.6 7.5v5l3.5-3.4 4 2.9L21 4z"/></svg></a>`
+      : "",
+    ytLink
+      ? `<a class="pp-footer-social-btn" href="${esc(ytLink)}" target="_blank" rel="noopener noreferrer" aria-label="YouTube"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="6" width="18" height="12" rx="3.5"/><polygon points="10,9.5 15.5,12 10,14.5" fill="currentColor" stroke="none"/></svg></a>`
+      : "",
+    fbLink
+      ? `<a class="pp-footer-social-btn" href="${esc(fbLink)}" target="_blank" rel="noopener noreferrer" aria-label="Facebook"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path stroke-linecap="round" stroke-linejoin="round" d="M14 8h3V4h-3a4 4 0 00-4 4v3H7v4h3v6h4v-6h3l1-4h-4V8a1 1 0 011-1z"/></svg></a>`
+      : "",
+    waLink
+      ? `<a class="pp-footer-social-btn" href="${esc(waLink)}" target="_blank" rel="noopener noreferrer" aria-label="WhatsApp"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path stroke-linecap="round" stroke-linejoin="round" d="M20 11.5a8.5 8.5 0 01-12.6 7.4L4 20l1.1-3.3A8.5 8.5 0 1120 11.5z"/></svg></a>`
+      : ""
+  ]
+    .filter(Boolean)
+    .join("");
+
+  const cleanEmail = pp.contactEmail || "support@booyahdesk.com";
+
+  host.innerHTML = `
+    <header class="pp-topbar">
+      <div class="pp-topbar-inner">
+        <div class="pp-topbar-left">
+          <button type="button" id="ppBackBtn" class="pp-back-btn" aria-label="Back">&#10094;</button>
+          <button type="button" id="ppBrandBackBtn" class="pp-brand-btn">
+            <img src="./icon.svg" alt="${esc(pp.brandName)}" class="pp-brand-logo" />
+            <span class="pp-brand-name">${esc(pp.brandName)}</span>
+          </button>
+        </div>
+        <button type="button" id="ppMenuBtn" class="pp-menu-btn" aria-label="Quick Menu" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/>
+            <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/>
+            <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/>
+            <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/>
+          </svg>
+        </button>
+        <div id="ppQuickMenu" class="pp-quick-menu hidden">
+          <button type="button" class="pp-quick-menu-item" data-pp-nav="back">&#8592; Back</button>
+          <button type="button" class="pp-quick-menu-item" data-pp-nav="home">Home</button>
+          <button type="button" class="pp-quick-menu-item" data-pp-nav="matches">Matches &amp; Results</button>
+          <button type="button" class="pp-quick-menu-item" data-pp-nav="support">Support Page</button>
+          <button type="button" class="pp-quick-menu-item" data-pp-nav="account">${state.user ? "Profile" : "Login / Register"}</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="pp-container">
+      <h1 class="pp-main-title">${esc(pp.title)}</h1>
+      <p class="pp-updated">Last updated: ${esc(pp.lastUpdated)}</p>
+      <p class="pp-intro">${esc(pp.introText)}</p>
+
+      <hr class="pp-divider" />
+
+      <div id="ppContentsBox" class="pp-contents-box">
+        <button type="button" id="ppContentsToggle" class="pp-contents-toggle" aria-expanded="false">
+          <span>Contents</span>
+          <svg class="pp-contents-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6" />
+          </svg>
+        </button>
+        <div class="pp-contents-list">
+          ${tocSections
+            .map(
+              (sec) => `
+            <button type="button" class="pp-contents-link" data-pp-jump="${esc(sec.id)}">
+              <span class="pp-sec-num">${esc(sec.num)}</span>
+              <span>${esc(sec.title)}</span>
+            </button>`
+            )
+            .join("")}
+        </div>
+      </div>
+
+      <section id="pp-sec-1" class="pp-section">
+        <h2 class="pp-sec-heading"><span class="pp-sec-num">1.</span><span>${esc(pp.sec1Title)}</span></h2>
+        ${pp.sec1Groups
+          .map(
+            (g) => `
+          <h3 class="pp-sub-heading">${esc(g.heading)}</h3>
+          <ul class="pp-bullet-list">
+            ${g.items.map((item) => `<li>${esc(item)}</li>`).join("")}
+          </ul>`
+          )
+          .join("")}
+      </section>
+
+      <hr class="pp-divider" />
+
+      <section id="pp-sec-2" class="pp-section">
+        <h2 class="pp-sec-heading"><span class="pp-sec-num">2.</span><span>${esc(pp.sec2Title)}</span></h2>
+        <div class="pp-table-card">
+          <table class="pp-table">
+            <thead>
+              <tr>
+                <th>Purpose</th>
+                <th>Information used</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${pp.sec2Rows
+                .map(
+                  (r) => `
+                <tr>
+                  <td class="pp-table-purpose">${esc(r.purpose)}</td>
+                  <td class="pp-table-info">${esc(r.infoUsed)}</td>
+                </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      ${
+        pp.sec3Items.length
+          ? `
+      <hr class="pp-divider" />
+      <section id="pp-sec-3" class="pp-section">
+        <h2 class="pp-sec-heading"><span class="pp-sec-num">3.</span><span>${esc(pp.sec3Title)}</span></h2>
+        <ul class="pp-bullet-list">
+          ${pp.sec3Items.map((item) => `<li>${esc(item)}</li>`).join("")}
+        </ul>
+      </section>`
+          : ""
+      }
+
+      <hr class="pp-divider" />
+
+      <section id="pp-sec-4" class="pp-section">
+        <h2 class="pp-sec-heading"><span class="pp-sec-num">4.</span><span>${esc(pp.sec4Title)}</span></h2>
+        <ul class="pp-bullet-list">
+          ${pp.sec4Items.map((item) => `<li>${esc(item)}</li>`).join("")}
+        </ul>
+        ${pp.sec4Alert ? `<div class="pp-alert-box">${esc(pp.sec4Alert)}</div>` : ""}
+      </section>
+
+      ${
+        pp.sec5Items.length
+          ? `
+      <hr class="pp-divider" />
+      <section id="pp-sec-5" class="pp-section">
+        <h2 class="pp-sec-heading"><span class="pp-sec-num">5.</span><span>${esc(pp.sec5Title)}</span></h2>
+        <ul class="pp-bullet-list">
+          ${pp.sec5Items.map((item) => `<li>${esc(item)}</li>`).join("")}
+        </ul>
+      </section>`
+          : ""
+      }
+
+      ${
+        pp.sec6Cards.length
+          ? `
+      <hr class="pp-divider" />
+      <section id="pp-sec-6" class="pp-section">
+        <h2 class="pp-sec-heading"><span class="pp-sec-num">6.</span><span>${esc(pp.sec6Title)}</span></h2>
+        <div class="pp-rights-stack">
+          ${pp.sec6Cards
+            .map(
+              (c) => `
+            <div class="pp-right-card">
+              <strong>${esc(c.title)}</strong>
+              <p>${esc(c.desc)}</p>
+            </div>`
+            )
+            .join("")}
+        </div>
+      </section>`
+          : ""
+      }
+
+      ${
+        pp.sec7Text
+          ? `
+      <hr class="pp-divider" />
+      <section id="pp-sec-7" class="pp-section">
+        <h2 class="pp-sec-heading"><span class="pp-sec-num">7.</span><span>${esc(pp.sec7Title)}</span></h2>
+        <p class="pp-paragraph">${esc(pp.sec7Text)}</p>
+      </section>`
+          : ""
+      }
+
+      ${
+        pp.sec8Text
+          ? `
+      <hr class="pp-divider" />
+      <section id="pp-sec-8" class="pp-section">
+        <h2 class="pp-sec-heading"><span class="pp-sec-num">8.</span><span>${esc(pp.sec8Title)}</span></h2>
+        <p class="pp-paragraph">${esc(pp.sec8Text)}</p>
+      </section>`
+          : ""
+      }
+
+      <hr class="pp-divider" />
+
+      <section id="pp-sec-9" class="pp-section">
+        <h2 class="pp-sec-heading"><span class="pp-sec-num">9.</span><span>${esc(pp.sec9Title)}</span></h2>
+        <p class="pp-paragraph">${esc(pp.contactPrompt)}</p>
+        <div class="pp-contact-stack">
+          <a href="${esc(tgLink)}" target="_blank" rel="noopener noreferrer" class="pp-contact-btn primary">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M21 4L3 11.2l6.3 2.3L18 7.5l-6.6 7.5v5l3.5-3.4 4 2.9L21 4z"/>
+            </svg>
+            <span>Telegram Support</span>
+          </a>
+          <a href="mailto:${esc(cleanEmail)}" class="pp-contact-btn outline" id="ppEmailBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="5" width="18" height="14" rx="2.5"/>
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3.5 7l8.5 6 8.5-6"/>
+            </svg>
+            <span>${esc(cleanEmail)}</span>
+          </a>
+          <button type="button" id="ppSupportPageBtn" class="pp-contact-btn outline">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 13a8 8 0 0116 0v3a2 2 0 01-2 2h-1.5v-5H20M4 13v3a2 2 0 002 2h1.5v-5H4m7.5 6.5h2"/>
+            </svg>
+            <span>${esc(pp.supportPageLabel || "Support page")}</span>
+          </button>
+        </div>
+      </section>
+
+      <footer class="pp-footer">
+        <div class="pp-footer-brand">
+          <img src="./icon.svg" alt="${esc(pp.brandName)}" />
+          <strong>${esc(pp.brandName)}</strong>
+        </div>
+        <p class="pp-footer-tagline">${esc(pp.tagline)}</p>
+        ${socialIconsHtml ? `<div class="pp-footer-socials">${socialIconsHtml}</div>` : ""}
+
+        <div class="pp-footer-groups">
+          <div>
+            <h4 class="pp-footer-group-title">PLATFORM</h4>
+            <div class="pp-footer-links">
+              <button type="button" class="pp-footer-link" data-pp-footer="home">Web Application</button>
+              <button type="button" class="pp-footer-link" data-pp-footer="download">Download App</button>
+              <button type="button" class="pp-footer-link" data-pp-footer="results">Match Results</button>
+            </div>
+          </div>
+          <div>
+            <h4 class="pp-footer-group-title">ACCOUNT</h4>
+            <div class="pp-footer-links">
+              <button type="button" class="pp-footer-link" data-pp-footer="login">Login</button>
+              <button type="button" class="pp-footer-link" data-pp-footer="register">Register</button>
+            </div>
+          </div>
+          <div>
+            <h4 class="pp-footer-group-title">HELP</h4>
+            <div class="pp-footer-links">
+              <button type="button" class="pp-footer-link is-active" data-pp-footer="top">Privacy Policy</button>
+              <a class="pp-footer-link" href="${esc(tgLink)}" target="_blank" rel="noopener noreferrer">Telegram</a>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </div>
+  `;
+
+  const goReturn = () => navigateTo(state.privacyReturnView || "home");
+  document.getElementById("ppBackBtn")?.addEventListener("click", goReturn);
+  document.getElementById("ppBrandBackBtn")?.addEventListener("click", goReturn);
+
+  const menuBtn = document.getElementById("ppMenuBtn");
+  const quickMenu = document.getElementById("ppQuickMenu");
+  menuBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const isHidden = quickMenu?.classList.toggle("hidden");
+    menuBtn.setAttribute("aria-expanded", isHidden ? "false" : "true");
+  });
+
+  quickMenu?.addEventListener("click", (e) => {
+    const item = e.target.closest("[data-pp-nav]");
+    if (!item) return;
+    quickMenu.classList.add("hidden");
+    menuBtn?.setAttribute("aria-expanded", "false");
+    const target = item.dataset.ppNav;
+    if (target === "back") goReturn();
+    else if (target === "home") navigateTo("home");
+    else if (target === "matches") navigateTo("matches");
+    else if (target === "support") openDirectSupportModal();
+    else if (target === "account") {
+      if (state.user) navigateTo("profile");
+      else openAuthModal("login");
+    }
+  });
+
+  host.onclick = (e) => {
+    if (
+      quickMenu &&
+      !quickMenu.classList.contains("hidden") &&
+      !e.target.closest("#ppQuickMenu") &&
+      !e.target.closest("#ppMenuBtn")
+    ) {
+      quickMenu.classList.add("hidden");
+      menuBtn?.setAttribute("aria-expanded", "false");
+    }
+  };
+
+  const contentsBox = document.getElementById("ppContentsBox");
+  const contentsToggle = document.getElementById("ppContentsToggle");
+  contentsToggle?.addEventListener("click", () => {
+    const isOpen = contentsBox?.classList.toggle("is-open");
+    contentsToggle.setAttribute("aria-expanded", isOpen ? "true" : "false");
+  });
+
+  contentsBox?.addEventListener("click", (e) => {
+    const jumpBtn = e.target.closest("[data-pp-jump]");
+    if (!jumpBtn) return;
+    const sec = document.getElementById(jumpBtn.dataset.ppJump);
+    if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
+  document.getElementById("ppEmailBtn")?.addEventListener("click", () => {
+    if (navigator.clipboard && cleanEmail) {
+      navigator.clipboard.writeText(cleanEmail).catch(() => {});
+    }
+  });
+
+  document.getElementById("ppSupportPageBtn")?.addEventListener("click", () => {
+    openDirectSupportModal();
+  });
+
+  host.querySelectorAll("[data-pp-footer]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const act = btn.dataset.ppFooter;
+      if (act === "home") navigateTo("home");
+      else if (act === "download") document.getElementById("pwaInstallBtn")?.click();
+      else if (act === "results") {
+        state.matchTab = "results";
+        navigateTo("matches");
+        document.querySelector('[data-match-tab="results"]')?.click();
+      } else if (act === "login") {
+        if (state.user) navigateTo("profile");
+        else openAuthModal("login");
+      } else if (act === "register") {
+        if (state.user) navigateTo("profile");
+        else openAuthModal("register");
+      } else if (act === "top") {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    });
+  });
+}
+
 function openPrivacyPolicyModal() {
-  const pp = state.appConfig.privacyPolicy || {};
-  const title = pp.title || "Privacy Policy & Fair Play Rules";
-  const text =
-    pp.text ??
-    state.appConfig.socialLinks?.privacyPolicyText ??
-    DEFAULT_APP_CONFIG.socialLinks.privacyPolicyText;
-  document.getElementById("infoModalTitle").textContent = title;
-  document.getElementById("infoModalBody").innerHTML = `<p style="white-space:pre-line;line-height:1.65;">${esc(text)}</p>`;
-  openModal("infoModal");
+  state.privacyReturnView =
+    state.activeView && state.activeView !== "privacy" ? state.activeView : "home";
+  navigateTo("privacy");
 }
 
 function openDeveloperInfoModal() {
@@ -7546,6 +9026,87 @@ function updateChallengePrizePreview() {
   poolEl.textContent = `৳${pool}`;
 }
 
+function resolveChallengePlayerInfo(uid, fallbackNumericId = 0, fallbackName = "", fallbackIgn = "") {
+  const cleanUid = String(uid || "").trim();
+  const lookup = cleanUid ? findParticipantLookupUser(cleanUid, state.adminUsers) : null;
+  const numericId = Number(fallbackNumericId || lookup?.numericId || 0);
+  const rawHandle = String(lookup?.username || (numericId ? `player_${numericId}` : "")).replace(/^@+/, "").trim();
+  const displayName = String(lookup?.name || fallbackName || fallbackIgn || "Player").trim();
+  return {
+    uid: cleanUid,
+    numericId,
+    username: rawHandle,
+    avatarUser: {
+      name: displayName,
+      photoURL: String(lookup?.photoURL || "").trim(),
+      avatarId: String(lookup?.avatarId || "initial").trim()
+    }
+  };
+}
+
+function renderChallengePlayerRowHtml({
+  roleLabel,
+  ign,
+  gameUid = "",
+  numericId = 0,
+  username = "",
+  avatarUser = null,
+  uidTagPrefix = "UID",
+  waiting = false
+}) {
+  const safeId = Number(numericId || 0) > 0 ? `#${Number(numericId)}` : "";
+  return `
+    <div class="ch-player-row${waiting ? " is-waiting" : ""}">
+      <div class="ch-player-avatar-col">
+        <div class="ch-player-avatar">${waiting ? "?" : buildAvatarInnerHtml(avatarUser || { name: ign || "P" })}</div>
+        <span class="ch-player-username" ${!waiting && username ? 'data-i18n-skip="true"' : ""}>${waiting ? "—" : username ? `@${esc(username)}` : "—"}</span>
+      </div>
+      <div class="ch-player-main">
+        <div class="ch-player-line">
+          <span>${esc(roleLabel)}: <strong ${!waiting ? 'data-i18n-skip="true"' : ""}>${esc(ign)}</strong></span>
+          ${gameUid ? `<span class="ch-uid-tag" data-i18n-skip="true">${esc(uidTagPrefix)}: ${esc(gameUid)}</span>` : ""}
+        </div>
+      </div>
+      ${safeId ? `<div class="ch-player-idcode"><span class="ch-player-numid tabular" data-i18n-skip="true">${esc(safeId)}</span></div>` : ""}
+    </div>
+  `;
+}
+
+function getCreateMatchRulesConfig() {
+  const saved = state.appConfig?.createMatchRules;
+  if (saved && String(saved.rules || "").trim()) {
+    return {
+      title: String(saved.title || "Create Match Rules").trim(),
+      subtitle: String(saved.subtitle || "1v1 / 2v2 / 4v4 কাস্টম চ্যালেঞ্জ নিয়মাবলী").trim(),
+      rules: String(saved.rules).trim()
+    };
+  }
+  const list = Array.isArray(state.appConfig?.gameRules) && state.appConfig.gameRules.length
+    ? state.appConfig.gameRules
+    : DEFAULT_APP_CONFIG.gameRules;
+  const matched = list.find((r) => r.id === "rule_create_match" || r.id === "rule_custom_challenge");
+  if (matched && String(matched.rules || "").trim()) {
+    return {
+      title: String(matched.name || "Create Match Rules").trim(),
+      subtitle: String(matched.subtitle || "1v1 / 2v2 / 4v4 কাস্টম চ্যালেঞ্জ নিয়মাবলী").trim(),
+      rules: String(matched.rules).trim()
+    };
+  }
+  return { ...DEFAULT_APP_CONFIG.createMatchRules };
+}
+
+function openChallengeRulesModal() {
+  const cfg = getCreateMatchRulesConfig();
+  document.getElementById("infoModalTitle").textContent = cfg.title || "Create Match Rules";
+  document.getElementById("infoModalBody").innerHTML = `
+    <div class="ch-rules-modal-box">
+      ${cfg.subtitle ? `<p class="ch-rules-modal-sub">${esc(cfg.subtitle)}</p>` : ""}
+      <div class="ch-rules-modal-body">${esc(cfg.rules || "")}</div>
+    </div>
+  `;
+  openModal("infoModal");
+}
+
 function renderChallengeCardHTML(c) {
   const uid = state.user?.uid || "";
   const isCreator = Boolean(uid && c.creatorUid === uid);
@@ -7567,23 +9128,55 @@ function renderChallengeCardHTML(c) {
   let actionsHtml = "";
   if (c.status === "open") {
     if (isCreator) {
-      actionsHtml = `<button type="button" class="btn btn-danger-outline btn-xs" data-cancel-challenge="${esc(c.id)}">বাতিল ও রিফান্ড (৳${fee})</button>`;
+      actionsHtml = `
+        <button type="button" class="btn btn-danger-outline btn-xs" data-cancel-challenge="${esc(c.id)}">বাতিল ও রিফান্ড (৳${fee})</button>
+        <div class="ch-actions-right">
+          <button type="button" class="btn btn-amber-outline btn-xs" data-challenge-rules="${esc(c.id)}">📜 রুলস</button>
+        </div>
+      `;
     } else if (state.user) {
-      actionsHtml = `<button type="button" class="btn btn-primary btn-full" data-accept-challenge="${esc(c.id)}">একসেপ্ট করুন (এন্ট্রি ফি ৳${fee})</button>`;
+      actionsHtml = `
+        <button type="button" class="btn btn-primary btn-xs" style="flex:1;" data-accept-challenge="${esc(c.id)}">একসেপ্ট করুন (এন্ট্রি ফি ৳${fee})</button>
+        <button type="button" class="btn btn-amber-outline btn-xs" data-challenge-rules="${esc(c.id)}">📜 রুলস</button>
+      `;
     } else {
-      actionsHtml = `<button type="button" class="btn btn-sky btn-full" data-open-auth="login">লগইন করে একসেপ্ট করুন</button>`;
+      actionsHtml = `
+        <button type="button" class="btn btn-sky btn-xs" style="flex:1;" data-open-auth="login">লগইন করে একসেপ্ট করুন</button>
+        <button type="button" class="btn btn-amber-outline btn-xs" data-challenge-rules="${esc(c.id)}">📜 রুলস</button>
+      `;
     }
   } else if (c.status === "accepted" && (isCreator || isOpponent)) {
     actionsHtml = `
       <button type="button" class="btn btn-sky btn-xs" data-challenge-room="${esc(c.id)}">${isCreator ? "Room ID / Pass দিন" : "Room ID / Pass দেখুন"}</button>
-      <button type="button" class="btn btn-emerald btn-xs" data-challenge-proof="${esc(c.id)}">ফলাফল / সমস্যা ও স্ক্রিনশট দিন</button>
+      <button type="button" class="btn btn-amber-outline btn-xs ch-rules-mid-btn" data-challenge-rules="${esc(c.id)}">📜 রুলস</button>
+      <div class="ch-actions-right">
+        <button type="button" class="btn btn-indigo btn-xs" data-challenge-chat="${esc(c.id)}">💬 চ্যাট</button>
+        <button type="button" class="btn btn-emerald btn-xs" data-challenge-proof="${esc(c.id)}">ফলাফল / প্রমাণ দিন</button>
+      </div>
     `;
   } else if (c.status === "proof_submitted" && (isCreator || isOpponent)) {
     actionsHtml = `
       <button type="button" class="btn btn-sky btn-xs" data-challenge-room="${esc(c.id)}">Room ID / Pass</button>
-      <button type="button" class="btn btn-outline btn-xs" data-challenge-proof="${esc(c.id)}">প্রমাণ / বিবরণ আপডেট</button>
+      <button type="button" class="btn btn-amber-outline btn-xs ch-rules-mid-btn" data-challenge-rules="${esc(c.id)}">📜 রুলস</button>
+      <div class="ch-actions-right">
+        <button type="button" class="btn btn-indigo btn-xs" data-challenge-chat="${esc(c.id)}">💬 চ্যাট</button>
+        <button type="button" class="btn btn-outline btn-xs" data-challenge-proof="${esc(c.id)}">প্রমাণ আপডেট</button>
+      </div>
+    `;
+  } else if ((c.status === "completed" || c.status === "cancelled") && c.opponentUid && (isCreator || isOpponent)) {
+    actionsHtml = `
+      <button type="button" class="btn btn-amber-outline btn-xs" data-challenge-rules="${esc(c.id)}">📜 রুলস</button>
+      <div class="ch-actions-right">
+        <button type="button" class="btn btn-outline btn-xs" data-challenge-chat="${esc(c.id)}">💬 চ্যাট হিস্ট্রি</button>
+      </div>
     `;
   }
+
+  const creatorInfo = resolveChallengePlayerInfo(c.creatorUid, c.creatorNumericId, c.creatorName, c.creatorIgn);
+  const hasOpp = Boolean(c.opponentUid || c.opponentIgn);
+  const oppInfo = hasOpp
+    ? resolveChallengePlayerInfo(c.opponentUid, c.opponentNumericId, c.opponentName, c.opponentIgn)
+    : null;
 
   return `
   <article class="challenge-card">
@@ -7602,8 +9195,25 @@ function renderChallengeCardHTML(c) {
     </div>
 
     <div class="challenge-players-row">
-      <span>তৈরি করেছেন: <strong>${esc(c.creatorIgn)}</strong> ${c.creatorGameUid ? `<span class="ch-uid-tag">UID: ${esc(c.creatorGameUid)}</span>` : ""}</span>
-      <span>প্রতিপক্ষ: <strong>${c.opponentIgn ? esc(c.opponentIgn) : "অপেক্ষমাণ..."}</strong> ${c.opponentGameUid ? `<span class="ch-uid-tag">UID: ${esc(c.opponentGameUid)}</span>` : ""}</span>
+      ${renderChallengePlayerRowHtml({
+        roleLabel: "তৈরি করেছেন",
+        ign: c.creatorIgn || c.creatorName || "Player",
+        gameUid: c.creatorGameUid || "",
+        numericId: creatorInfo.numericId,
+        username: creatorInfo.username,
+        avatarUser: creatorInfo.avatarUser,
+        uidTagPrefix: "UID"
+      })}
+      ${renderChallengePlayerRowHtml({
+        roleLabel: "প্রতিপক্ষ",
+        ign: hasOpp ? (c.opponentIgn || c.opponentName || "Player") : "অপেক্ষমাণ...",
+        gameUid: hasOpp ? (c.opponentGameUid || "") : "",
+        numericId: oppInfo?.numericId || 0,
+        username: oppInfo?.username || "",
+        avatarUser: oppInfo?.avatarUser || null,
+        uidTagPrefix: "UID",
+        waiting: !hasOpp
+      })}
     </div>
 
     <p class="row-sub" style="white-space:pre-line;color:var(--text-primary);">${esc(c.rules || "")}</p>
@@ -7619,7 +9229,7 @@ function renderChallengeCardHTML(c) {
         : ""
     }
 
-    ${actionsHtml ? `<div class="admin-btn-row" style="margin-top:2px;">${actionsHtml}</div>` : ""}
+    ${actionsHtml ? `<div class="challenge-actions-row">${actionsHtml}</div>` : ""}
   </article>`;
 }
 
@@ -7735,6 +9345,15 @@ function renderChallengesView() {
         ? targetList.map((c) => renderChallengeCardHTML(c)).join("")
         : `<div class="empty-state">${myEmptyText}</div>`;
     }
+  }
+
+  const chUidsToResolve = [];
+  [...filtered, ...createdList, ...joinedList].forEach((ch) => {
+    if (ch?.creatorUid) chUidsToResolve.push(ch.creatorUid);
+    if (ch?.opponentUid) chUidsToResolve.push(ch.opponentUid);
+  });
+  if (chUidsToResolve.length) {
+    fetchMissingParticipantProfiles(chUidsToResolve);
   }
 }
 
@@ -7999,10 +9618,6 @@ function openChallengeProofModal(cid) {
         <img id="chProofPreview" class="proof-thumb-preview ${uploadedDataUrl ? "" : "hidden"}" src="${esc(uploadedDataUrl)}" alt="Proof preview" />
       </div>
       <div class="form-group">
-        <label for="chProofUrl">অথবা ছবির লিংক (URL - ঐচ্ছিক)</label>
-        <input id="chProofUrl" type="url" value="${uploadedDataUrl && !uploadedDataUrl.startsWith("data:") ? esc(uploadedDataUrl) : ""}" placeholder="https://..." />
-      </div>
-      <div class="form-group">
         <label for="chProofNote">বিস্তারিত বর্ণনা (কে জিতেছে / কোনো সমস্যা হলে লিখুন)</label>
         <textarea id="chProofNote" required maxlength="500" placeholder="যেমন: আমি ৭-৩ রাউন্ডে জিতেছি, অথবা প্রতিপক্ষ নিয়ম ভঙ্গ করেছে...">${esc(existingProof?.note || "")}</textarea>
       </div>
@@ -8030,13 +9645,8 @@ function openChallengeProofModal(cid) {
   document.getElementById("challengeProofForm").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const submitBtn = ev.target.querySelector('button[type="submit"]');
-    const urlInputRaw = document.getElementById("chProofUrl").value.trim();
-    const cleanUrlInput = urlInputRaw ? normalizeBannerUrl(urlInputRaw) : "";
-    if (urlInputRaw && !cleanUrlInput) {
-      return showToast("সঠিক ছবির URL দিন (https://...)।", "warning");
-    }
     const note = document.getElementById("chProofNote").value.trim().slice(0, 500);
-    const finalImg = sanitizeSafeUrl((cleanUrlInput || uploadedDataUrl || "").slice(0, 320000), true);
+    const finalImg = sanitizeSafeUrl((uploadedDataUrl || "").slice(0, 320000), true);
     if (!finalImg && !note) {
       return showToast("কমপক্ষে স্ক্রিনশট অথবা বিস্তারিত লিখুন।", "warning");
     }
@@ -8062,6 +9672,348 @@ function openChallengeProofModal(cid) {
       showToast("প্রমাণ পাঠাতে সমস্যা হয়েছে: " + err.message, "error");
     } finally {
       if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
+
+function openChallengeChatModal(cid) {
+  if (!state.user || !state.profile) return openAuthModal("login");
+  const c = state.customChallenges.find((x) => x.id === cid);
+  if (!c) return;
+
+  const isCreator = c.creatorUid === state.user.uid;
+  const isOpponent = Boolean(c.opponentUid && c.opponentUid === state.user.uid);
+  if (!isCreator && !isOpponent) {
+    return showToast("এই প্রাইভেট চ্যাটে শুধু ম্যাচের দুজন প্লেয়ার প্রবেশ করতে পারবেন।", "error");
+  }
+
+  cleanupChallengeChatResources();
+
+  const otherIgn = String(
+    isCreator ? (c.opponentIgn || c.opponentName || "Opponent") : (c.creatorIgn || c.creatorName || "Creator")
+  ).trim();
+  const canSend = c.status === "accepted" || c.status === "proof_submitted";
+
+  const modalCard = document.querySelector("#infoModal .modal-card");
+  modalCard?.classList.add("modal-lg");
+  document.getElementById("infoModalTitle").textContent = `💬 ${c.title} — প্রাইভেট চ্যাট`;
+  document.getElementById("infoModalBody").innerHTML = `
+    <div class="chat-modal-wrap">
+      <div class="ch-chat-privacy-banner">
+        🔒 শুধুমাত্র আপনি এবং <strong data-i18n-skip="true">${esc(otherIgn)}</strong> এই চ্যাট দেখতে পারবেন। এখানে শুধু টেক্সট ও ভয়েস মেসেজ পাঠানো যাবে (ছবি বা ফাইল শেয়ার বন্ধ)।
+      </div>
+      <div id="chChatFeed" class="chat-modal-feed">
+        <div class="empty-state">চ্যাট লোড হচ্ছে...</div>
+      </div>
+      <div id="chChatPendingBar" class="chat-pending-bar hidden"></div>
+      ${
+        canSend
+          ? `<form id="chChatForm" class="chat-compose-form">
+               <button type="button" id="chChatVoiceBtn" class="chat-tool-btn" title="ভয়েস মেসেজ রেকর্ড করুন" aria-label="ভয়েস মেসেজ রেকর্ড করুন">
+                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+               </button>
+               <input id="chChatInput" type="text" maxlength="400" placeholder="টেক্সট লিখুন বা ভয়েস রেকর্ড করুন..." autocomplete="off" />
+               <button type="submit" id="chChatSendBtn" class="btn btn-primary btn-sm">পাঠান</button>
+             </form>`
+          : `<p class="hint-text" style="text-align:center;">ম্যাচটি শেষ হয়েছে — চ্যাট হিস্ট্রি শুধু দেখা যাবে।</p>`
+      }
+    </div>
+  `;
+  openModal("infoModal");
+
+  const feedEl = document.getElementById("chChatFeed");
+  const pendingBarEl = document.getElementById("chChatPendingBar");
+  const voiceBtnEl = document.getElementById("chChatVoiceBtn");
+  const textInputEl = document.getElementById("chChatInput");
+  const sendBtnEl = document.getElementById("chChatSendBtn");
+
+  let mediaRecorder = null;
+  let audioStream = null;
+  let recTimerInterval = null;
+  let recStartMs = 0;
+  let recCancelRequested = false;
+
+  const stopRecordingResources = (cancel = true) => {
+    recCancelRequested = cancel;
+    if (recTimerInterval) {
+      clearInterval(recTimerInterval);
+      recTimerInterval = null;
+    }
+    voiceBtnEl?.classList.remove("recording");
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+      try {
+        mediaRecorder.stop();
+      } catch {}
+    } else if (audioStream) {
+      audioStream.getTracks().forEach((t) => t.stop());
+      audioStream = null;
+    }
+  };
+
+  activeChallengeChatRecorderCleanup = () => {
+    stopRecordingResources(true);
+  };
+
+  const renderPendingBar = () => {
+    if (!pendingBarEl) return;
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      const elapsedSec = Math.min(25, Math.floor((Date.now() - recStartMs) / 1000));
+      const mm = Math.floor(elapsedSec / 60);
+      const ss = String(elapsedSec % 60).padStart(2, "0");
+      pendingBarEl.classList.remove("hidden");
+      pendingBarEl.innerHTML = `
+        <div class="chat-pending-left">
+          <span class="chat-rec-dot"></span>
+          <span>ভয়েস রেকর্ড হচ্ছে... <strong id="chChatRecTimer" class="tabular">${mm}:${ss}</strong> / 0:25</span>
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0;">
+          <button type="button" id="chChatRecSendBtn" class="btn btn-primary btn-xs">পাঠান</button>
+          <button type="button" id="chChatRecCancelBtn" class="btn btn-outline btn-xs">বাতিল</button>
+        </div>
+      `;
+      document.getElementById("chChatRecSendBtn")?.addEventListener("click", () => {
+        ensureAudioContextUnlocked();
+        stopRecordingResources(false);
+      });
+      document.getElementById("chChatRecCancelBtn")?.addEventListener("click", () => {
+        stopRecordingResources(true);
+        renderPendingBar();
+      });
+      return;
+    }
+    pendingBarEl.classList.add("hidden");
+    pendingBarEl.innerHTML = "";
+  };
+
+  const qChChat = query(
+    collection(db, "custom_challenges", cid, "chat"),
+    orderBy("createdAtMs", "desc"),
+    limit(80)
+  );
+  state.challengeChatUnsub = onSnapshot(
+    qChChat,
+    (snap) => {
+      const msgs = snap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => Number(a.createdAtMs || 0) - Number(b.createdAtMs || 0));
+
+      if (!feedEl) return;
+      if (!msgs.length) {
+        feedEl.innerHTML = `<div class="empty-state">এখনো কোনো মেসেজ নেই। প্রতিপক্ষের সাথে কথা বলতে মেসেজ বা ভয়েস পাঠান!</div>`;
+        return;
+      }
+
+      feedEl.innerHTML = msgs
+        .map((m) => {
+          const mine = m.uid === state.user?.uid;
+          const timeTxt = m.createdAtMs
+            ? new Date(Number(m.createdAtMs)).toLocaleTimeString("bn-BD", { hour: "2-digit", minute: "2-digit" })
+            : "";
+          const senderTag = esc(m.senderName || "Player");
+          const avatarHtml = buildAvatarInnerHtml({
+            name: m.senderName,
+            avatarId: m.avatarId || "initial",
+            photoURL: m.photoURL || ""
+          });
+          const safeVoice = sanitizeSafeAudioDataUrl(m.voiceUrl || "");
+          const durSec = Math.max(0, Math.round(Number(m.voiceDuration || 0)));
+          const durTag = durSec > 0 ? ` (${durSec} সেকেন্ড)` : "";
+
+          return `
+            <div class="chat-msg-row ${mine ? "is-mine" : ""}">
+              <div class="chat-msg-avatar">${avatarHtml}</div>
+              <div class="chat-msg-bubble">
+                <div class="chat-msg-head">
+                  <span class="chat-msg-sender" data-i18n-skip="true">${senderTag}</span>
+                  <span class="chat-msg-time">${esc(timeTxt)}</span>
+                  ${mine ? `<button type="button" class="chat-del-btn" data-del-ch-chat-msg="${esc(m.id)}">ডিলিট</button>` : ""}
+                </div>
+                ${m.msgType === "text" && m.text ? `<div class="chat-msg-text" data-i18n-skip="true">${esc(m.text)}</div>` : ""}
+                ${
+                  m.msgType === "voice" && safeVoice
+                    ? `<div class="chat-msg-audio-wrap">
+                         <span class="chat-msg-audio-meta">ভয়েস মেসেজ${esc(durTag)}</span>
+                         <audio controls preload="metadata" class="chat-msg-audio" src="${esc(safeVoice)}"></audio>
+                       </div>`
+                    : ""
+                }
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+      feedEl.scrollTop = feedEl.scrollHeight;
+    },
+    (err) => {
+      if (feedEl) {
+        feedEl.innerHTML = `<div class="empty-state">চ্যাট লোড করতে সমস্যা হয়েছে।</div>`;
+      }
+      handleFirestoreError(err, "list", `custom_challenges/${cid}/chat`);
+    }
+  );
+
+  feedEl?.addEventListener("click", async (e) => {
+    const delBtn = e.target.closest("[data-del-ch-chat-msg]");
+    if (!delBtn) return;
+    const msgId = delBtn.dataset.delChChatMsg;
+    if (!msgId) return;
+    try {
+      await deleteDoc(doc(db, "custom_challenges", cid, "chat", msgId));
+    } catch (err) {
+      showToast("মেসেজ ডিলিট ব্যর্থ: " + (err.message || ""), "error");
+    }
+  });
+
+  if (!canSend) return;
+
+  voiceBtnEl?.addEventListener("click", async () => {
+    ensureAudioContextUnlocked();
+    if (state.profile?.banned) {
+      return showToast("ব্যান করা অ্যাকাউন্ট থেকে ভয়েস পাঠানো যাবে না।", "error");
+    }
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      stopRecordingResources(false);
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof window.MediaRecorder === "undefined") {
+      return showToast("আপনার ব্রাউজারে ভয়েস মেসেজ রেকর্ড সাপোর্ট নেই।", "warning");
+    }
+
+    try {
+      audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+      const supportedMime = candidates.find((m) => typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported(m)) || "";
+      const options = supportedMime ? { mimeType: supportedMime, audioBitsPerSecond: 16000 } : { audioBitsPerSecond: 16000 };
+      const chunks = [];
+      recCancelRequested = false;
+      mediaRecorder = new MediaRecorder(audioStream, options);
+
+      mediaRecorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+
+      mediaRecorder.onstop = () => {
+        const wasCancelled = recCancelRequested;
+        const durationSec = Math.min(60, Math.max(1, Math.round((Date.now() - recStartMs) / 1000)));
+        const usedMime = mediaRecorder?.mimeType || supportedMime || "audio/webm";
+        if (audioStream) {
+          audioStream.getTracks().forEach((t) => t.stop());
+          audioStream = null;
+        }
+        if (recTimerInterval) {
+          clearInterval(recTimerInterval);
+          recTimerInterval = null;
+        }
+        voiceBtnEl?.classList.remove("recording");
+        mediaRecorder = null;
+        renderPendingBar();
+
+        if (wasCancelled || !chunks.length) return;
+
+        const blob = new Blob(chunks, { type: usedMime });
+        const reader = new FileReader();
+        reader.onerror = () => showToast("ভয়েস মেসেজ প্রসেস করতে সমস্যা হয়েছে।", "error");
+        reader.onload = async () => {
+          const dataUrl = sanitizeSafeAudioDataUrl(String(reader.result || ""));
+          if (!dataUrl || dataUrl.length > 250000) {
+            return showToast("ভয়েস মেসেজটি একটু বেশি বড় হয়ে গেছে (সর্বোচ্চ ২৫ সেকেন্ড পাঠান)।", "warning");
+          }
+          const nowMs = Date.now();
+          const msgId = `chmsg_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+          if (sendBtnEl) sendBtnEl.disabled = true;
+          try {
+            await setDoc(doc(db, "custom_challenges", cid, "chat", msgId), {
+              id: msgId,
+              uid: state.user.uid,
+              numericId: Number(state.profile.numericId || 100001),
+              senderName: String(
+                (isCreator ? c.creatorIgn : c.opponentIgn) || state.profile.name || "Player"
+              ).slice(0, 80),
+              senderUsername: String(state.profile.username || "").slice(0, 40),
+              avatarId: String(state.profile.avatarId || "initial").slice(0, 24),
+              photoURL: String(state.profile.photoURL || "").slice(0, 150000),
+              msgType: "voice",
+              voiceUrl: dataUrl,
+              voiceDuration: durationSec,
+              createdAtMs: nowMs,
+              createdAt: serverTimestamp()
+            });
+            playUiSound("chat_send");
+          } catch (err) {
+            showToast("ভয়েস পাঠানো যায়নি: " + (err.message || ""), "error");
+          } finally {
+            if (sendBtnEl) sendBtnEl.disabled = false;
+          }
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      recStartMs = Date.now();
+      mediaRecorder.start(250);
+      voiceBtnEl.classList.add("recording");
+      renderPendingBar();
+
+      recTimerInterval = setInterval(() => {
+        const elapsed = Math.floor((Date.now() - recStartMs) / 1000);
+        const timerEl = document.getElementById("chChatRecTimer");
+        if (timerEl) {
+          const mm = Math.floor(elapsed / 60);
+          const ss = String(elapsed % 60).padStart(2, "0");
+          timerEl.textContent = `${mm}:${ss}`;
+        }
+        if (elapsed >= 25) {
+          stopRecordingResources(false);
+        }
+      }, 250);
+    } catch {
+      if (audioStream) {
+        audioStream.getTracks().forEach((t) => t.stop());
+        audioStream = null;
+      }
+      mediaRecorder = null;
+      showToast("মাইক্রোফোন পারমিশন পাওয়া যায়নি বা চালু করা যায়নি।", "warning");
+    }
+  });
+
+  document.getElementById("chChatForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    ensureAudioContextUnlocked();
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      stopRecordingResources(false);
+      return;
+    }
+    const text = (textInputEl?.value || "").trim().slice(0, 400);
+    if (!text) return;
+    if (state.profile?.banned) {
+      return showToast("ব্যান করা অ্যাকাউন্ট থেকে মেসেজ পাঠানো যাবে না।", "error");
+    }
+
+    const nowMs = Date.now();
+    const msgId = `chmsg_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+    if (sendBtnEl) sendBtnEl.disabled = true;
+    try {
+      await setDoc(doc(db, "custom_challenges", cid, "chat", msgId), {
+        id: msgId,
+        uid: state.user.uid,
+        numericId: Number(state.profile.numericId || 100001),
+        senderName: String(
+          (isCreator ? c.creatorIgn : c.opponentIgn) || state.profile.name || "Player"
+        ).slice(0, 80),
+        senderUsername: String(state.profile.username || "").slice(0, 40),
+        avatarId: String(state.profile.avatarId || "initial").slice(0, 24),
+        photoURL: String(state.profile.photoURL || "").slice(0, 150000),
+        msgType: "text",
+        text,
+        createdAtMs: nowMs,
+        createdAt: serverTimestamp()
+      });
+      playUiSound("chat_send");
+      if (textInputEl) textInputEl.value = "";
+    } catch (err) {
+      showToast("মেসেজ পাঠানো যায়নি: " + (err.message || ""), "error");
+    } finally {
+      if (sendBtnEl) sendBtnEl.disabled = false;
     }
   });
 }
@@ -8124,7 +10076,7 @@ function setupChallengeHandlers() {
     const commPct = Math.min(50, Math.max(0, Number(state.appConfig.limits?.customChallengeCommissionPercent ?? 10)));
 
     if (title.length < 2) return showToast("সঠিক চ্যালেঞ্জের নাম দিন।", "warning");
-    if (!creatorIgn) return showToast("আপনার Free Fire IGN দিন।", "warning");
+    if (!creatorIgn) return showToast("আপনার Free Fire ID Name দিন।", "warning");
     if (creatorGameUid.length < 4) return showToast("সঠিক Free Fire UID দিন।", "warning");
     if (!Number.isFinite(entryFee) || entryFee < 10 || entryFee > 50000) {
       return showToast("এন্ট্রি ফি ৳১০ থেকে ৳৫০,০০০-এর মধ্যে হতে হবে।", "warning");
@@ -8222,8 +10174,12 @@ function setupChallengeHandlers() {
     if (accBtn) return openAcceptChallengeModal(accBtn.dataset.acceptChallenge);
     const canBtn = e.target.closest("[data-cancel-challenge]");
     if (canBtn) return cancelOpenChallenge(canBtn.dataset.cancelChallenge);
+    const rulesBtn = e.target.closest("[data-challenge-rules]");
+    if (rulesBtn) return openChallengeRulesModal();
     const roomBtn = e.target.closest("[data-challenge-room]");
     if (roomBtn) return openChallengeRoomModal(roomBtn.dataset.challengeRoom, false);
+    const chatBtn = e.target.closest("[data-challenge-chat]");
+    if (chatBtn) return openChallengeChatModal(chatBtn.dataset.challengeChat);
     const proofBtn = e.target.closest("[data-challenge-proof]");
     if (proofBtn) return openChallengeProofModal(proofBtn.dataset.challengeProof);
   };
@@ -8235,29 +10191,245 @@ function setupChallengeHandlers() {
 // ============================================================================
 // Admin Panel (Strictly Locked to Verified rakib.hassan.425326@gmail.com)
 // ============================================================================
-function renderAdminView(force = false) {
-  if (state.activeView !== "admin") return;
+const ADMIN_LIVE_REFRESH_PAGES = new Set([
+  "hub",
+  "deposits",
+  "withdrawals",
+  "topups",
+  "disputes",
+  "challenges",
+  "categories",
+  "matches",
+  "matches_cat",
+  "users",
+  "rules",
+  "content",
+  "settings",
+  "topup_settings"
+]);
 
-  const deniedBox = document.getElementById("adminDeniedBox");
-  const gateBox = document.getElementById("adminPasscodeGate");
-  const workspace = document.getElementById("adminWorkspace");
+function pushAdminPage(page) {
+  if (!page || !page.type) return;
+  closeAdminFullscreenTextEditor(false);
+  if (!Array.isArray(state.adminPageStack)) state.adminPageStack = [];
+  state.adminPageStack.push(page);
+  renderAdminView(true);
+  window.scrollTo({ top: 0, behavior: "instant" });
+}
 
-  if (!state.isAdmin) {
-    deniedBox.classList.remove("hidden");
-    gateBox.classList.add("hidden");
-    workspace.classList.add("hidden");
-    return;
+function popAdminPage() {
+  closeAdminFullscreenTextEditor(false);
+  if (!Array.isArray(state.adminPageStack) || state.adminPageStack.length === 0) return;
+  state.adminPageStack.pop();
+  renderAdminView(true);
+  window.scrollTo({ top: 0, behavior: "instant" });
+}
+
+function resetAdminPages() {
+  closeAdminFullscreenTextEditor(false);
+  state.adminPageStack = [];
+  renderAdminView(true);
+  window.scrollTo({ top: 0, behavior: "instant" });
+}
+
+const adminTextEditorSession = {
+  targetEl: null,
+  initialValue: "",
+  lastClosedAtMap: new WeakMap()
+};
+
+function isAdminTextEditorOpen() {
+  const overlay = document.getElementById("adminTextEditorOverlay");
+  return Boolean(overlay && !overlay.classList.contains("hidden"));
+}
+
+function updateAdminTextEditorFooterUI() {
+  const input = document.getElementById("admFullTextInput");
+  const counterEl = document.getElementById("admFullTextCounter");
+  const resetBtn = document.getElementById("admFullTextResetBtn");
+  if (!input) return;
+
+  const val = input.value || "";
+  const len = val.length;
+  const maxLen = Number(input.getAttribute("maxlength") || 0);
+  const lang = getAppLang();
+  const unitLabel = lang === "en" ? "chars" : "অক্ষর";
+  if (counterEl) {
+    counterEl.textContent = maxLen > 0 ? `${len} / ${maxLen} ${unitLabel}` : `${len} ${unitLabel}`;
+  }
+  if (resetBtn) {
+    resetBtn.classList.toggle("hidden", val === adminTextEditorSession.initialValue);
+  }
+}
+
+function resolveAdminTextareaMeta(textareaEl) {
+  if (!textareaEl) return { title: "বিস্তারিত লিখুন", sub: "" };
+  const group = textareaEl.closest(".form-group");
+  const idAttr = textareaEl.id;
+  let labelEl = idAttr ? document.querySelector(`label[for="${CSS.escape(idAttr)}"]`) : null;
+  if (!labelEl && group) labelEl = group.querySelector("label");
+  const rawLabel = (textareaEl.dataset.editorTitle || labelEl?.textContent || "").trim();
+
+  const subParts = [];
+  const itemCard = textareaEl.closest(".admin-item-card");
+  if (itemCard) {
+    const itemHeading = itemCard.querySelector(":scope > div strong.row-sub")?.textContent?.trim();
+    if (itemHeading) subParts.push(itemHeading);
+    const titleInp = itemCard.querySelector(".adm-faq-q, .adm-guide-title");
+    const titleVal = titleInp?.value?.trim();
+    if (titleVal) subParts.push(titleVal.slice(0, 48) + (titleVal.length > 48 ? "..." : ""));
+  }
+  const pageTitle = document.getElementById("adminSubPageTitle")?.textContent?.trim();
+  if (pageTitle && subParts.length === 0) subParts.push(pageTitle);
+
+  return {
+    title: rawLabel || pageTitle || "বিস্তারিত লিখুন",
+    sub: subParts.join(" · ")
+  };
+}
+
+function openAdminFullscreenTextEditor(textareaEl) {
+  if (!textareaEl || textareaEl.disabled || textareaEl.readOnly) return;
+  const recentAt = adminTextEditorSession.lastClosedAtMap.get(textareaEl) || 0;
+  if (Date.now() - recentAt < 450) return;
+
+  const overlay = document.getElementById("adminTextEditorOverlay");
+  const input = document.getElementById("admFullTextInput");
+  const titleEl = document.getElementById("admFullTextTitle");
+  const subEl = document.getElementById("admFullTextSub");
+  if (!overlay || !input) return;
+
+  adminTextEditorSession.targetEl = textareaEl;
+  adminTextEditorSession.initialValue = textareaEl.value || "";
+
+  const meta = resolveAdminTextareaMeta(textareaEl);
+  if (titleEl) titleEl.textContent = translateText(meta.title, getAppLang());
+  if (subEl) {
+    subEl.textContent = meta.sub ? translateText(meta.sub, getAppLang()) : "";
+    subEl.classList.toggle("hidden", !meta.sub);
   }
 
-  deniedBox.classList.add("hidden");
-  if (!state.adminUnlocked) {
-    gateBox.classList.remove("hidden");
-    workspace.classList.add("hidden");
-    return;
-  }
+  const maxAttr = textareaEl.getAttribute("maxlength");
+  if (maxAttr) input.setAttribute("maxlength", maxAttr);
+  else input.removeAttribute("maxlength");
+  input.placeholder = textareaEl.getAttribute("placeholder") || translateText("এখানে বিস্তারিত লিখুন...", getAppLang());
+  input.value = textareaEl.value || "";
 
-  gateBox.classList.add("hidden");
-  workspace.classList.remove("hidden");
+  try {
+    textareaEl.blur();
+  } catch {}
+
+  overlay.classList.remove("hidden");
+  updateAdminTextEditorFooterUI();
+  requestAnimationFrame(() => {
+    input.focus({ preventScroll: true });
+    const endPos = input.value.length;
+    try {
+      input.setSelectionRange(endPos, endPos);
+    } catch {}
+  });
+}
+
+function closeAdminFullscreenTextEditor(syncChanges = true) {
+  const overlay = document.getElementById("adminTextEditorOverlay");
+  const input = document.getElementById("admFullTextInput");
+  const targetEl = adminTextEditorSession.targetEl;
+
+  if (syncChanges && targetEl && input) {
+    if (targetEl.value !== input.value) {
+      targetEl.value = input.value;
+      targetEl.dispatchEvent(new Event("input", { bubbles: true }));
+      targetEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  }
+  if (targetEl) {
+    adminTextEditorSession.lastClosedAtMap.set(targetEl, Date.now());
+  }
+  adminTextEditorSession.targetEl = null;
+  adminTextEditorSession.initialValue = "";
+  if (overlay) overlay.classList.add("hidden");
+}
+
+function getAdminSubPageMeta(page) {
+  const t = page?.type || "overview";
+  const metaMap = {
+    overview: { title: "ড্যাশবোর্ড ও ব্রডকাস্ট", sub: "লাইভ আয়-ব্যয় ও সকল প্লেয়ারকে নোটিফিকেশন" },
+    categories: { title: "ক্যাটাগরি", sub: "টুর্নামেন্টের গেম ক্যাটাগরি যোগ, এডিট ও সাজান" },
+    category_form: {
+      title: page?.catId === "new" ? "নতুন ক্যাটাগরি যোগ করুন" : "ক্যাটাগরি এডিট করুন",
+      sub: "ক্যাটাগরির নাম, ছবি, অর্ডার ও স্ট্যাটাস"
+    },
+    matches: { title: "ম্যাচ ও রেজাল্ট", sub: "যেকোনো ক্যাটাগরি বেছে নিয়ে ম্যাচ ম্যানেজ করুন" },
+    matches_cat: {
+      title: page?.categoryId === "all" ? "সব ক্যাটাগরির ম্যাচ (ALL)" : (state.categories.find((c) => c.id === page?.categoryId)?.name || "ম্যাচ তালিকা"),
+      sub: "রুম আইডি, রেজাল্ট, প্রাইজ ও স্লট কন্ট্রোল করুন"
+    },
+    match_form: {
+      title: page?.matchId ? "ম্যাচ এডিট করুন" : "নতুন ম্যাচ তৈরি করুন",
+      sub: "সব তথ্য পূরণ করে ম্যাচ পাবলিশ বা আপডেট করুন"
+    },
+    match_room: { title: "Room ID ও Password", sub: "জয়েন করা প্লেয়ারদের রুম আইডি ও পাসওয়ার্ড সেট করুন" },
+    match_result: { title: "রেজাল্ট ও প্রাইজ বণ্টন", sub: "প্রতিটি স্লটের Kill, Rank ও Prize হিসাব করুন" },
+    match_preview: { title: "স্লট প্রিভিউ", sub: "কোন স্লটে কোন প্লেয়ার জয়েন করেছে দেখুন" },
+    match_roster: { title: "প্লেয়ার তালিকা ও রিফান্ড", sub: "একক প্লেয়ার বা পুরো ম্যাচ রিফান্ড ও ক্যানসেল করুন" },
+    challenges: { title: "কাস্টম চ্যালেঞ্জ", sub: "1v1 / 2v2 / 4v4 চ্যালেঞ্জ, প্রুফ রিভিউ ও পেমেন্ট" },
+    challenge_room: { title: "কাস্টম চ্যালেঞ্জ Room ID/Pass", sub: "অ্যাডমিন ভিউ (রিড-অনলি)" },
+    challenge_ban_refund: { title: "Ban & Refund অপশন", sub: "প্লেয়ার ব্যান ও এন্ট্রি ফি রিফান্ড কন্ট্রোল" },
+    deposits: { title: "ডিপোজিট রিকোয়েস্ট", sub: "প্রোফাইল ছবিতে চাপ দিলে প্লেয়ারের বিস্তারিত দেখাবে" },
+    deposit_reject: { title: "ডিপোজিট রিজেক্ট কারণ", sub: "বাতিলের কারণ লিখে কনফার্ম করুন" },
+    withdrawals: { title: "উইথড্র রিকোয়েস্ট", sub: "প্রোফাইল ছবিতে চাপ দিলে প্লেয়ারের বিস্তারিত দেখাবে" },
+    topups: { title: "টপ-আপ ও শপ অর্ডার", sub: "ডায়মন্ড টপ-আপ ও শপ অর্ডার ডেলিভারি" },
+    topup_settings: { title: "টপ-আপ ও শপ সেটিং", sub: "চালু/বন্ধ এবং অফার ম্যানেজমেন্ট পেজ" },
+    topup_packages: { title: "ডায়মন্ড অফার ম্যানেজমেন্ট", sub: "সব ডায়মন্ড প্যাকেজের দাম ও তথ্য এডিট করুন" },
+    topup_package_add: { title: "নতুন ডায়মন্ড অফার", sub: "স্টোরে নতুন ডায়মন্ড প্যাক যোগ করুন" },
+    shop_products: { title: "শপ প্রোডাক্ট ম্যানেজমেন্ট", sub: "গেমিং শপের সব প্রোডাক্ট ও দাম এডিট করুন" },
+    shop_product_add: { title: "নতুন শপ প্রোডাক্ট", sub: "শপে নতুন প্রোডাক্ট যুক্ত করুন" },
+    create_settings: { title: "Create / তৈরী সেটিং", sub: "কাস্টম চ্যালেঞ্জ সিস্টেম চালু বা বন্ধ করুন" },
+    community_chat: { title: "কমিউনিটি চ্যাট লোগো", sub: "হোম স্ক্রিন আইকন ক্রপ ও আপডেট করুন" },
+    disputes: { title: "ডিসপিউট ও রিপোর্ট", sub: "প্লেয়ারদের চিটিং ও নিয়ম ভঙ্গের অভিযোগ" },
+    content: { title: "স্লাইডার ও নোটিশ", sub: "হোম ব্যানার, মারকিউ নোটিশ ও পপআপ ঘোষণা সেট করুন" },
+    content_notice: { title: "স্ক্রলিং মারকিউ নোটিশ বার", sub: "হোম স্ক্রিনের টপ নোটিশ আপডেট করুন" },
+    content_popup: { title: "ইন-অ্যাপ পপআপ বার্তা", sub: "ঘোষণা স্লাইড ম্যানেজ করুন" },
+    content_popup_form: { title: "পপআপ স্লাইড এডিটর", sub: "ছবি, শিরোনাম, লিংক ও বিস্তারিত বার্তা সেট করুন" },
+    content_banner: { title: "হিরো স্লাইডার ব্যানার", sub: "হোম ব্যানার স্লাইডার ম্যানেজ করুন" },
+    content_banner_form: { title: "ব্যানার এডিটর", sub: "হিরো ব্যানারের ছবি, শিরোনাম ও লিংক সেট করুন" },
+    settings: { title: "সেটিংস ও প্রোমো", sub: "রেফার বোনাস, লাকি স্পিন, প্রোমো ও পাসকোড কন্ট্রোল" },
+    settings_general: { title: "রেফার, কমিশন ও মেইনটেন্যান্স", sub: "সাধারণ অ্যাপ লিমিট ও মেইনটেন্যান্স কন্ট্রোল" },
+    settings_daily_bonus: { title: "ডেইলি বোনাস কন্ট্রোল", sub: "প্রতিদিনের বোনাসের পরিমাণ ও সময়সীমা" },
+    settings_spin: { title: "লাকি স্পিন বোর্ড ও গোপন %", sub: "স্পিন ঘরের পুরস্কার ও উইনিং চান্স" },
+    settings_promo: { title: "প্রোমো কোড ম্যানেজমেন্ট", sub: "নতুন প্রোমো কোড তৈরি ও ডিলিট করুন" },
+    settings_passcode: { title: "অ্যাডমিন পাসকোড পরিবর্তন", sub: "নিরাপত্তার জন্য নতুন পাসকোড সেট করুন" },
+    users: { title: "ইউজার ম্যানেজমেন্ট", sub: "সকল ইউজার খোঁজা, ব্যালেন্স যোগ ও ব্যান/আনব্যান" },
+    user_inspect: { title: "ইউজারের তথ্য", sub: "আইডি কোড, ইউজারনেম, জিমেইল ও ব্যালেন্স" },
+    user_add_balance: { title: "ব্যালেন্স যোগ করুন", sub: "প্লেয়ারের Deposit বা Winning ব্যালেন্সে টাকা যোগ করুন" },
+    quests: { title: "মিশন ও টাস্ক", sub: "ডেইলি ও সাপ্তাহিক মিশন ম্যানেজমেন্ট" },
+    quest_add: { title: "নতুন মিশন যোগ করুন", sub: "টার্গেট ও বোনাস পুরস্কার নির্ধারণ করুন" },
+    faqs: { title: "প্রশ্ন ও উত্তর (FAQ)", sub: "হোম স্ক্রিন FAQ প্রশ্নোত্তর সাজান" },
+    faq_add: { title: "নতুন প্রশ্ন ও উত্তর", sub: "হোম স্ক্রিনে নতুন FAQ যোগ করুন" },
+    guides: { title: "FULL GUIDE ম্যানেজমেন্ট", sub: "টিউটোরিয়াল ও গাইড তালিকা" },
+    guide_add: { title: "নতুন গাইড যোগ করুন", sub: "FULL GUIDE-এ নতুন নির্দেশনা যোগ করুন" },
+    rules: { title: "Rules কন্ট্রোল", sub: "Create Match ও সব গেমের নিয়মাবলী ম্যানেজ করুন" },
+    rule_create_match: { title: "Create Match Rules", sub: "Create / তৈরী ম্যাচের কার্ডের 📜 রুলস এখান থেকে পরিবর্তন করুন" },
+    rule_form: {
+      title: Number(page?.ruleIdx) >= 0 ? "গেম Rules এডিট করুন" : "নতুন গেম Rules যোগ করুন",
+      sub: "গেমের নাম, ছবি ও বিস্তারিত নিয়মাবলী"
+    },
+    support: { title: "Support ও সোশ্যাল লিংক", sub: "অফিসিয়াল সাপোর্ট চ্যানেল ও লিংক সেট করুন" },
+    privacy_policy: { title: "Privacy Policy", sub: "Privacy Policy পেজের সব সেকশন ও লেখা কাস্টমাইজ করুন" },
+    developer_info: { title: "Developer Info", sub: "অ্যাপের ABOUT → Developer Info কাস্টমাইজ করুন" },
+    payment: { title: "Payment ও লিমিট সেটিংস", sub: "bKash, Nagad, Rocket নম্বর ও ডিপোজিট/উইথড্র সময়" },
+    image_preview: { title: page?.title || "ছবির প্রিভিউ", sub: "সম্পূর্ণ স্ক্রিনে ছবি দেখুন" },
+    text_preview: { title: page?.title || "প্রিভিউ", sub: "ইউজাররা যেভাবে দেখতে পাবে" },
+    dev_preview: { title: page?.data?.title || "Developer Info প্রিভিউ", sub: "ইউজাররা যেভাবে দেখতে পাবে" }
+  };
+  return metaMap[t] || { title: "BooyahDesk Admin", sub: "" };
+}
+
+function renderAdminHub(container) {
+  const cfg = state.appConfig || DEFAULT_APP_CONFIG;
+  const isMaint = Boolean(cfg.maintenanceMode);
+  const isDailyOn = cfg.limits?.dailyBonusEnabled !== false;
+  const dailyAmt = Number(cfg.limits?.dailyBonusAmount ?? 5);
 
   const pendingDepCount = state.adminDeposits.filter((d) => d.status === "pending").length;
   const pendingWdCount = state.adminWithdrawals.filter((w) => w.status === "pending").length;
@@ -8266,56 +10438,281 @@ function renderAdminView(force = false) {
     (c) => c.status === "proof_submitted" && c.adminSeen !== true
   ).length;
   const openDisputeCount = state.adminDisputes.filter((d) => d.status === "open").length;
-  const depBadge = document.getElementById("admPendingDepBadge");
-  if (depBadge) depBadge.textContent = pendingDepCount;
-  const wdBadge = document.getElementById("admPendingWdBadge");
-  if (wdBadge) wdBadge.textContent = pendingWdCount;
-  const topupBadge = document.getElementById("admPendingTopupBadge");
-  if (topupBadge) topupBadge.textContent = pendingTopupCount;
-  const chBadge = document.getElementById("admPendingChallengeBadge");
-  if (chBadge) chBadge.textContent = unseenCompletedCount;
-  const dispBadge = document.getElementById("admOpenDisputeBadge");
-  if (dispBadge) dispBadge.textContent = openDisputeCount;
-  document.querySelectorAll("[data-admin-tab]").forEach((b) => b.classList.toggle("active", b.dataset.adminTab === state.adminTab));
 
+  const totalDep = state.adminDeposits.filter((d) => d.status === "approved").reduce((s, d) => s + Number(d.amount || 0), 0);
+  const totalWd = state.adminWithdrawals.filter((w) => w.status === "paid").reduce((s, w) => s + Number(w.amount || 0), 0);
+  const activeMatches = state.matches.filter((m) => {
+    const st = getEffectiveMatchStatus(m);
+    return st === "upcoming" || st === "live";
+  }).length;
+
+  const renderHubCard = (type, icon, title, sub, badgeCount = 0) => `
+    <button type="button" class="adm-hub-card" data-adm-hub-open="${esc(type)}">
+      <div class="adm-hub-card-top">
+        <span class="adm-hub-card-icon" aria-hidden="true">${icon}</span>
+        ${badgeCount > 0 ? `<span class="adm-hub-badge">${badgeCount}</span>` : `<span class="adm-hub-card-arrow" aria-hidden="true">&#8250;</span>`}
+      </div>
+      <div>
+        <strong class="adm-hub-card-title">${esc(title)}</strong>
+        <span class="adm-hub-card-sub">${esc(sub)}</span>
+      </div>
+    </button>
+  `;
+
+  container.innerHTML = `
+    <div class="adm-hub-kpi-strip">
+      <div class="adm-hub-kpi-item"><span>মোট Approved ডিপোজিট</span><strong class="tabular">৳${totalDep}</strong></div>
+      <div class="adm-hub-kpi-item"><span>মোট Paid উইথড্র</span><strong class="tabular">৳${totalWd}</strong></div>
+      <div class="adm-hub-kpi-item"><span>মোট ইউজার</span><strong class="tabular">${state.adminUsers.length} জন</strong></div>
+      <div class="adm-hub-kpi-item"><span>সক্রিয় ম্যাচ</span><strong class="tabular">${activeMatches} টি</strong></div>
+    </div>
+
+    <div class="card-surface" style="margin-bottom:16px;">
+      <h3 class="card-title" style="margin-bottom:10px;">দ্রুত কন্ট্রোল ও সুইচ</h3>
+      <div class="adm-quick-toggle-list">
+        <div class="adm-quick-toggle-row">
+          <div class="adm-quick-toggle-info">
+            <strong>মেইনটেন্যান্স মোড</strong>
+            <span>${isMaint ? "অ্যাপ বর্তমানে মেইনটেন্যান্সে আছে" : "অ্যাপ স্বাভাবিকভাবে চালু আছে"}</span>
+          </div>
+          <button type="button" id="admHubToggleMaintBtn" class="btn ${isMaint ? "btn-danger" : "btn-emerald"} btn-xs">${isMaint ? "চালু (বন্ধ করুন)" : "বন্ধ (চালু করুন)"}</button>
+        </div>
+        <div class="adm-quick-toggle-row">
+          <div class="adm-quick-toggle-info">
+            <strong>ডেইলি বোনাস (৳${dailyAmt})</strong>
+            <span>${isDailyOn ? "ইউজাররা প্রতিদিন বোনাস ক্লেইম করতে পারবে" : "ডেইলি বোনাস সাময়িক বন্ধ"}</span>
+          </div>
+          <button type="button" id="admHubToggleDailyBtn" class="btn ${isDailyOn ? "btn-emerald" : "btn-secondary"} btn-xs">${isDailyOn ? "চালু" : "বন্ধ"}</button>
+        </div>
+        <div class="adm-quick-toggle-row">
+          <div class="adm-quick-toggle-info">
+            <strong>ডিপোজিট ও অ্যালার্ট সাউন্ড</strong>
+            <span>টাকা অ্যাড হলে অটোমেটিক সাউন্ড বাজবে</span>
+          </div>
+          <button type="button" id="admHubTestSoundBtn" class="btn btn-sky btn-xs">সাউন্ড টেস্ট</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="adm-hub-group">
+      <h3 class="adm-hub-group-title">টুর্নামেন্ট ও ম্যাচ কন্ট্রোল</h3>
+      <div class="adm-hub-grid">
+        ${renderHubCard("categories", "🗂️", "ক্যাটাগরি", `${state.categories.length}টি ক্যাটাগরি`)}
+        ${renderHubCard("matches", "🎮", "ম্যাচ ও রেজাল্ট", `${state.matches.length}টি ম্যাচ`)}
+        ${renderHubCard("challenges", "⚔️", "কাস্টম চ্যালেঞ্জ", "1v1 / 2v2 / 4v4", unseenCompletedCount)}
+        ${renderHubCard("disputes", "🚨", "ডিসপিউট ও রিপোর্ট", "অভিযোগ পর্যালোচনা", openDisputeCount)}
+        ${renderHubCard("rules", "📜", "Rules কন্ট্রোল", "Create Match ও গেম রুলস")}
+        ${renderHubCard("create_settings", "⚡", "Create / তৈরী সেটিং", "কাস্টম চ্যালেঞ্জ On/Off")}
+      </div>
+    </div>
+
+    <div class="adm-hub-group">
+      <h3 class="adm-hub-group-title">ওয়ালেট, পেমেন্ট ও অর্ডার</h3>
+      <div class="adm-hub-grid">
+        ${renderHubCard("deposits", "💳", "ডিপোজিট", "রিকোয়েস্ট অনুমোদন", pendingDepCount)}
+        ${renderHubCard("withdrawals", "💸", "উইথড্র", "পেমেন্ট ও রিফান্ড", pendingWdCount)}
+        ${renderHubCard("topups", "💎", "টপ-আপ ও শপ অর্ডার", "ডেলিভারি ম্যানেজ", pendingTopupCount)}
+        ${renderHubCard("payment", "🏦", "পেমেন্ট ও লিমিট", "bKash / Nagad / সময়")}
+        ${renderHubCard("topup_settings", "🛍️", "টপ-আপ ও শপ সেটিং", "অফার ও মূল্য নিয়ন্ত্রণ")}
+        ${renderHubCard("users", "👥", "ইউজার", `${state.adminUsers.length} জন নিবন্ধিত`)}
+      </div>
+    </div>
+
+    <div class="adm-hub-group">
+      <h3 class="adm-hub-group-title">অ্যাপ কনটেন্ট, সেটিংস ও তথ্য</h3>
+      <div class="adm-hub-grid">
+        ${renderHubCard("overview", "📊", "ড্যাশবোর্ড ও ব্রডকাস্ট", "আয়-ব্যয় ও নোটিফিকেশন")}
+        ${renderHubCard("content", "🖼️", "স্লাইডার ও নোটিশ", "নোটিশ, পপআপ, ব্যানার")}
+        ${renderHubCard("settings", "⚙️", "সেটিংস ও প্রোমো", "রেফার, স্পিন, প্রোমো, পাসকোড")}
+        ${renderHubCard("community_chat", "💬", "কমিউনিটি চ্যাট", "হোম চ্যাট লোগো ক্রপ")}
+        ${renderHubCard("quests", "🎯", "মিশন ও টাস্ক", "ডেইলি ও সাপ্তাহিক মিশন")}
+        ${renderHubCard("faqs", "❓", "প্রশ্ন ও উত্তর (FAQ)", "হোম FAQ তালিকা")}
+        ${renderHubCard("guides", "📘", "FULL GUIDE", "টিউটোরিয়াল ও গাইড")}
+        ${renderHubCard("support", "🎧", "Support ও সোশ্যাল", "অফিসিয়াল সাপোর্ট লিংক")}
+        ${renderHubCard("privacy_policy", "🔒", "Privacy Policy", "নীতিমালা এডিটর")}
+        ${renderHubCard("developer_info", "💻", "Developer Info", "ABOUT পেজ তথ্য")}
+      </div>
+    </div>
+  `;
+
+  document.getElementById("admHubToggleMaintBtn")?.addEventListener("click", async (ev) => {
+    const b = ev.currentTarget;
+    b.disabled = true;
+    try {
+      const nextVal = !Boolean(state.appConfig?.maintenanceMode);
+      await setDoc(doc(db, "app_config", "public"), { maintenanceMode: nextVal }, { merge: true });
+      showToast(nextVal ? "মেইনটেন্যান্স মোড চালু হয়েছে।" : "মেইনটেন্যান্স মোড বন্ধ হয়েছে।", "success");
+      renderAdminView(true);
+    } catch (err) {
+      b.disabled = false;
+      showToast("আপডেট ব্যর্থ: " + (err.message || ""), "error");
+    }
+  });
+
+  document.getElementById("admHubToggleDailyBtn")?.addEventListener("click", async (ev) => {
+    const b = ev.currentTarget;
+    b.disabled = true;
+    try {
+      const nextVal = state.appConfig?.limits?.dailyBonusEnabled === false;
+      await setDoc(
+        doc(db, "app_config", "public"),
+        { limits: { ...state.appConfig.limits, dailyBonusEnabled: nextVal } },
+        { merge: true }
+      );
+      showToast(nextVal ? "ডেইলি বোনাস চালু হয়েছে।" : "ডেইলি বোনাস বন্ধ করা হয়েছে।", "success");
+      renderAdminView(true);
+    } catch (err) {
+      b.disabled = false;
+      showToast("আপডেট ব্যর্থ: " + (err.message || ""), "error");
+    }
+  });
+
+  document.getElementById("admHubTestSoundBtn")?.addEventListener("click", () => {
+    playUiSound("deposit");
+    showToast("ডিপোজিট ক্রেডিট সাউন্ড বাজানো হয়েছে!", "success");
+  });
+}
+
+function renderAdminView(force = false) {
+  if (state.activeView !== "admin") return;
+
+  const gateHeader = document.getElementById("adminGateHeader");
+  const deniedBox = document.getElementById("adminDeniedBox");
+  const gateBox = document.getElementById("adminPasscodeGate");
+  const workspace = document.getElementById("adminWorkspace");
+
+  if (!state.isAdmin) {
+    closeAdminFullscreenTextEditor(false);
+    document.body.classList.remove("admin-fullscreen-active");
+    gateHeader?.classList.remove("hidden");
+    deniedBox.classList.remove("hidden");
+    gateBox.classList.add("hidden");
+    workspace.classList.add("hidden");
+    return;
+  }
+
+  deniedBox.classList.add("hidden");
+  if (!state.adminUnlocked) {
+    closeAdminFullscreenTextEditor(false);
+    document.body.classList.remove("admin-fullscreen-active");
+    gateHeader?.classList.remove("hidden");
+    gateBox.classList.remove("hidden");
+    workspace.classList.add("hidden");
+    return;
+  }
+
+  document.body.classList.add("admin-fullscreen-active");
+  gateHeader?.classList.add("hidden");
+  gateBox.classList.add("hidden");
+  workspace.classList.remove("hidden");
+
+  const stack = Array.isArray(state.adminPageStack) ? state.adminPageStack : [];
+  const hubView = document.getElementById("adminHubView");
+  const subPageView = document.getElementById("adminSubPageView");
+  const hubBody = document.getElementById("adminHubBody");
   const content = document.getElementById("adminTabContent");
+
+  if (stack.length === 0) {
+    closeAdminFullscreenTextEditor(false);
+    hubView?.classList.remove("hidden");
+    subPageView?.classList.add("hidden");
+    state.adminTab = "hub";
+    if (hubBody) renderAdminHub(hubBody);
+    return;
+  }
+
+  hubView?.classList.add("hidden");
+  subPageView?.classList.remove("hidden");
+
+  const topPage = stack[stack.length - 1];
+  state.adminTab = topPage.type;
+  const meta = getAdminSubPageMeta(topPage);
+  const titleEl = document.getElementById("adminSubPageTitle");
+  const subEl = document.getElementById("adminSubPageSub");
+  const actionEl = document.getElementById("adminSubPageAction");
+  if (titleEl) titleEl.textContent = meta.title;
+  if (subEl) subEl.textContent = meta.sub;
+  if (actionEl) {
+    if (topPage.type === "matches_cat") {
+      actionEl.innerHTML = `<button type="button" class="btn btn-primary btn-xs" data-adm-open-match-form="${esc(topPage.categoryId)}">+ নতুন ম্যাচ</button>`;
+    } else if (topPage.type === "rules") {
+      actionEl.innerHTML = `<button type="button" class="btn btn-emerald btn-xs" data-adm-open-rule-form="new">+ নতুন Rules</button>`;
+    } else {
+      actionEl.innerHTML = `<button type="button" class="btn btn-outline btn-xs" data-adm-go-hub="1">হোম হাব</button>`;
+    }
+  }
+
+  if (!force && isAdminTextEditorOpen()) return;
+
   if (!force && content && content.children.length > 0) {
+    if (!ADMIN_LIVE_REFRESH_PAGES.has(topPage.type)) return;
     const active = document.activeElement;
     const isTypingInAdmin =
       active &&
       content.contains(active) &&
       ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName);
-    const hasActiveEdit = ["admMatchEditId", "admCatEditId", "admPopEditIdx", "admBanEditIdx", "admRuleEditIdx"].some(
-      (id) => Boolean(document.getElementById(id)?.value)
-    );
-    const isMatchFormOpen = state.adminTab === "matches" && state.adminMatchFormOpen;
-    if (isTypingInAdmin || hasActiveEdit || isMatchFormOpen) return;
+    if (isTypingInAdmin) return;
+    if (topPage.type === "users" && document.getElementById("admUserSearch")?.value.trim()) return;
   }
 
-  const tab = state.adminTab;
-
-  if (tab === "overview") renderAdminOverview(content);
-  else if (tab === "deposits") renderAdminDeposits(content);
-  else if (tab === "withdrawals") renderAdminWithdrawals(content);
-  else if (tab === "topups") renderAdminTopups(content);
-  else if (tab === "topup_settings") renderAdminTopupSettings(content);
-  else if (tab === "create_settings") renderAdminCreateSettings(content);
-  else if (tab === "community_chat") renderAdminCommunityChatSettings(content);
-  else if (tab === "matches") renderAdminMatches(content);
-  else if (tab === "challenges") renderAdminChallenges(content);
-  else if (tab === "disputes") renderAdminDisputes(content);
-  else if (tab === "categories") renderAdminCategories(content);
-  else if (tab === "content") renderAdminContent(content);
-  else if (tab === "settings") renderAdminSettings(content);
-  else if (tab === "users") renderAdminUsers(content);
-  else if (tab === "quests") renderAdminQuests(content);
-  else if (tab === "faqs") renderAdminFaqs(content);
-  else if (tab === "guides") renderAdminGuides(content);
-  else if (tab === "rules") renderAdminRules(content);
-  else if (tab === "support") renderAdminSupport(content);
-  else if (tab === "privacy_policy") renderAdminPrivacyPolicy(content);
-  else if (tab === "developer_info") renderAdminDeveloperInfo(content);
-  else if (tab === "payment") renderAdminPaymentSettings(content);
+  const t = topPage.type;
+  if (t === "overview") renderAdminOverview(content);
+  else if (t === "deposits") renderAdminDeposits(content);
+  else if (t === "deposit_reject") renderAdminDepositRejectPage(content, topPage.depositId);
+  else if (t === "withdrawals") renderAdminWithdrawals(content);
+  else if (t === "topups") renderAdminTopups(content);
+  else if (t === "topup_settings") renderAdminTopupSettings(content);
+  else if (t === "topup_packages") renderAdminTopupPackagesPage(content);
+  else if (t === "topup_package_add") renderAdminTopupPackageAddPage(content);
+  else if (t === "shop_products") renderAdminShopProductsPage(content);
+  else if (t === "shop_product_add") renderAdminShopProductAddPage(content);
+  else if (t === "create_settings") renderAdminCreateSettings(content);
+  else if (t === "community_chat") renderAdminCommunityChatSettings(content);
+  else if (t === "matches") renderAdminMatches(content);
+  else if (t === "matches_cat") renderAdminMatchesCatPage(content, topPage.categoryId);
+  else if (t === "match_form") renderAdminMatchFormPage(content, topPage.categoryId, topPage.matchId || "");
+  else if (t === "match_room") renderAdminMatchRoomPage(content, topPage.matchId);
+  else if (t === "match_result") renderAdminMatchResultPage(content, topPage.matchId);
+  else if (t === "match_preview") renderAdminMatchPreviewPage(content, topPage.matchId);
+  else if (t === "match_roster") renderAdminMatchRosterPage(content, topPage.matchId);
+  else if (t === "challenges") renderAdminChallenges(content);
+  else if (t === "challenge_room") renderAdminChallengeRoomPage(content, topPage.cid);
+  else if (t === "challenge_ban_refund") renderAdminChallengeBanRefundPage(content, topPage.cid, topPage.targetUid);
+  else if (t === "disputes") renderAdminDisputes(content);
+  else if (t === "categories") renderAdminCategories(content);
+  else if (t === "category_form") renderAdminCategoryFormPage(content, topPage.catId);
+  else if (t === "content") renderAdminContent(content);
+  else if (t === "content_notice") renderAdminContentNoticePage(content);
+  else if (t === "content_popup") renderAdminContentPopupPage(content);
+  else if (t === "content_popup_form") renderAdminContentPopupFormPage(content, topPage.editIdx);
+  else if (t === "content_banner") renderAdminContentBannerPage(content);
+  else if (t === "content_banner_form") renderAdminContentBannerFormPage(content, topPage.editIdx);
+  else if (t === "settings") renderAdminSettings(content);
+  else if (t === "settings_general") renderAdminSettingsGeneralPage(content);
+  else if (t === "settings_daily_bonus") renderAdminSettingsDailyBonusPage(content);
+  else if (t === "settings_spin") renderAdminSettingsSpinPage(content);
+  else if (t === "settings_promo") renderAdminSettingsPromoPage(content);
+  else if (t === "settings_passcode") renderAdminSettingsPasscodePage(content);
+  else if (t === "users") renderAdminUsers(content);
+  else if (t === "user_inspect") renderAdminUserInspectPage(content, topPage.uid, topPage.fallbackName, topPage.fallbackNumId);
+  else if (t === "user_add_balance") renderAdminUserAddBalancePage(content, topPage.uid);
+  else if (t === "quests") renderAdminQuests(content);
+  else if (t === "quest_add") renderAdminQuestAddPage(content);
+  else if (t === "faqs") renderAdminFaqs(content);
+  else if (t === "faq_add") renderAdminFaqAddPage(content);
+  else if (t === "guides") renderAdminGuides(content);
+  else if (t === "guide_add") renderAdminGuideAddPage(content);
+  else if (t === "rules") renderAdminRules(content);
+  else if (t === "rule_create_match") renderAdminCreateMatchRulePage(content);
+  else if (t === "rule_form") renderAdminRuleFormPage(content, topPage.ruleIdx);
+  else if (t === "support") renderAdminSupport(content);
+  else if (t === "privacy_policy") renderAdminPrivacyPolicy(content);
+  else if (t === "developer_info") renderAdminDeveloperInfo(content);
+  else if (t === "payment") renderAdminPaymentSettings(content);
+  else if (t === "image_preview") renderAdminImagePreviewPage(content, topPage.src, topPage.title);
+  else if (t === "text_preview") renderAdminTextPreviewPage(content, topPage.title, topPage.body);
+  else if (t === "dev_preview") renderAdminDevPreviewPage(content, topPage.data);
+  else renderAdminOverview(content);
 }
 
 function renderAdminOverview(container) {
@@ -8375,19 +10772,42 @@ function renderAdminOverview(container) {
   });
 }
 
+function resolveAdminRequestAvatarUser(item) {
+  const uid = String(item?.uid || "").trim();
+  const cached = uid ? findParticipantLookupUser(uid, state.adminUsers) : null;
+  return {
+    name: String(cached?.name || item?.userName || "Player").trim(),
+    photoURL: String(cached?.photoURL || item?.photoURL || "").trim(),
+    avatarId: String(cached?.avatarId || item?.avatarId || "initial").trim()
+  };
+}
+
 function renderAdminDeposits(container) {
   if (!state.adminDeposits.length) {
     container.innerHTML = `<div class="empty-state">কোনো ডিপোজিট রিকোয়েস্ট নেই।</div>`;
     return;
   }
   container.innerHTML = state.adminDeposits
-    .map(
-      (d) => `
+    .map((d) => {
+      const avatarUser = resolveAdminRequestAvatarUser(d);
+      const displayName = d.userName || avatarUser.name;
+      return `
       <div class="admin-item-card">
-        <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-          <div>
-            <strong>${esc(d.userName)} (#${d.userNumericId}) · ৳${d.amount}</strong>
-            <p class="row-sub">${esc(d.method.toUpperCase())} · নম্বর: ${esc(d.senderPhone)} · TrxID: <code>${esc(d.trxId)}</code></p>
+        <div class="adm-req-top">
+          <div class="adm-req-user-row">
+            <button
+              type="button"
+              class="adm-req-avatar-btn"
+              data-adm-inspect-user="${esc(d.uid || "")}"
+              data-fallback-name="${esc(displayName)}"
+              data-fallback-numid="${esc(d.userNumericId || "")}"
+              title="ইউজারের তথ্য দেখুন"
+              aria-label="ইউজারের তথ্য দেখুন"
+            >${buildAvatarInnerHtml(avatarUser)}</button>
+            <div class="adm-req-user-meta">
+              <strong class="adm-req-title" data-i18n-skip="true">${esc(displayName)} (#${esc(d.userNumericId || "—")}) · ৳${Number(d.amount || 0)}</strong>
+              <p class="row-sub">${esc(String(d.method || "").toUpperCase())} · নম্বর: <span data-i18n-skip="true">${esc(d.senderPhone || "—")}</span> · TrxID: <code>${esc(d.trxId || "—")}</code></p>
+            </div>
           </div>
           <span class="status-label status-${esc(d.status)}">${esc(d.status)}</span>
         </div>
@@ -8399,9 +10819,77 @@ function renderAdminDeposits(container) {
               </div>`
             : ""
         }
-      </div>`
-    )
+      </div>`;
+    })
     .join("");
+}
+
+function renderAdminDepositRejectPage(container, depositId) {
+  const d = state.adminDeposits.find((x) => x.id === depositId);
+  if (!d) {
+    container.innerHTML = `
+      <div class="empty-state">এই ডিপোজিট রিকোয়েস্টটি পাওয়া যায়নি।</div>
+      <button type="button" class="btn btn-outline btn-full" id="admDepRejBackBtn" style="margin-top:12px;">ফিরে যান</button>
+    `;
+    document.getElementById("admDepRejBackBtn")?.addEventListener("click", () => popAdminPage());
+    return;
+  }
+
+  container.innerHTML = `
+    <div class="card-surface" style="margin-bottom:14px;">
+      <h3 class="card-title">রিকোয়েস্ট তথ্য</h3>
+      <p class="row-sub"><strong>${esc(d.userName || "Player")}</strong> (#${esc(d.userNumericId || "—")}) · ৳${Number(d.amount || 0)}</p>
+      <p class="row-sub">${esc(String(d.method || "").toUpperCase())} · নম্বর: ${esc(d.senderPhone || "—")} · TrxID: <code>${esc(d.trxId || "—")}</code></p>
+    </div>
+    <div class="card-surface">
+      <h3 class="card-title">ডিপোজিট রিজেক্ট কারণ লিখুন</h3>
+      <form id="rejectDepForm" class="stack-form">
+        <div class="form-group">
+          <label for="rejDepReason">বাতিলের কারণ</label>
+          <input id="rejDepReason" required value="TrxID বা পরিমাণ সঠিক নয়" />
+        </div>
+        <div class="admin-btn-row">
+          <button type="submit" class="btn btn-danger" style="flex:1;">রিজেক্ট কনফার্ম করুন</button>
+          <button type="button" id="admDepRejCancelBtn" class="btn btn-outline">বাতিল</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  document.getElementById("admDepRejCancelBtn")?.addEventListener("click", () => popAdminPage());
+  document.getElementById("rejectDepForm")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const submitBtn = ev.target.querySelector('button[type="submit"]');
+    const reason = document.getElementById("rejDepReason").value.trim();
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await runTransaction(db, async (tx) => {
+        const depRef = doc(db, "deposits", d.id);
+        const depSnap = await tx.get(depRef);
+        if (!depSnap.exists() || depSnap.data().status !== "pending") {
+          throw new Error("এই ডিপোজিটটি ইতিমধ্যে প্রসেস করা হয়েছে।");
+        }
+        tx.update(depRef, { status: "rejected", rejectReason: reason, processedAt: serverTimestamp() });
+        const nid = `notif_rej_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+        tx.set(doc(db, "notifications", nid), {
+          id: nid,
+          uid: d.uid,
+          title: "ডিপোজিট বাতিল হয়েছে",
+          message: `৳${d.amount} ডিপোজিট বাতিল হয়েছে। কারণ: ${reason}`,
+          type: "warning",
+          read: false,
+          createdAtMs: Date.now(),
+          createdAt: serverTimestamp()
+        });
+      });
+      showToast("ডিপোজিট রিজেক্ট করা হয়েছে।", "info");
+      popAdminPage();
+    } catch (err) {
+      showToast(err.message || "ডিপোজিট রিজেক্ট ব্যর্থ হয়েছে।", "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
 }
 
 function renderAdminWithdrawals(container) {
@@ -8410,13 +10898,26 @@ function renderAdminWithdrawals(container) {
     return;
   }
   container.innerHTML = state.adminWithdrawals
-    .map(
-      (w) => `
+    .map((w) => {
+      const avatarUser = resolveAdminRequestAvatarUser(w);
+      const displayName = w.userName || avatarUser.name;
+      return `
       <div class="admin-item-card">
-        <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-          <div>
-            <strong>${esc(w.userName)} (#${w.userNumericId}) · ৳${w.amount}</strong>
-            <p class="row-sub">${esc(w.method.toUpperCase())} (${esc(w.accountType)}) · নম্বর: ${esc(w.phone)}</p>
+        <div class="adm-req-top">
+          <div class="adm-req-user-row">
+            <button
+              type="button"
+              class="adm-req-avatar-btn"
+              data-adm-inspect-user="${esc(w.uid || "")}"
+              data-fallback-name="${esc(displayName)}"
+              data-fallback-numid="${esc(w.userNumericId || "")}"
+              title="ইউজারের তথ্য দেখুন"
+              aria-label="ইউজারের তথ্য দেখুন"
+            >${buildAvatarInnerHtml(avatarUser)}</button>
+            <div class="adm-req-user-meta">
+              <strong class="adm-req-title" data-i18n-skip="true">${esc(displayName)} (#${esc(w.userNumericId || "—")}) · ৳${Number(w.amount || 0)}</strong>
+              <p class="row-sub">${esc(String(w.method || "").toUpperCase())}${w.accountType ? ` (${esc(w.accountType)})` : ""} · নম্বর: <span data-i18n-skip="true">${esc(w.phone || "—")}</span></p>
+            </div>
           </div>
           <span class="status-label status-${esc(w.status)}">${esc(w.status)}</span>
         </div>
@@ -8428,8 +10929,8 @@ function renderAdminWithdrawals(container) {
               </div>`
             : ""
         }
-      </div>`
-    )
+      </div>`;
+    })
     .join("");
 }
 
@@ -8440,88 +10941,62 @@ function sortMatchesSoonestFirst(a, b) {
 }
 
 function renderAdminMatches(container) {
-  const selectedCatId = state.adminMatchCategory;
+  const totalMatches = state.matches.length;
+  const totalActive = state.matches.filter((m) => {
+    const st = getEffectiveMatchStatus(m);
+    return st === "upcoming" || st === "live";
+  }).length;
 
-  // 1) Category Selection Grid (ALL first + all categories)
-  if (!selectedCatId) {
-    const totalMatches = state.matches.length;
-    const totalActive = state.matches.filter((m) => {
-      const st = getEffectiveMatchStatus(m);
-      return st === "upcoming" || st === "live";
-    }).length;
+  container.innerHTML = `
+    <p class="row-sub" style="margin-bottom:10px;">ক্যাটাগরি অনুযায়ী সব ম্যাচের রুম আইডি, স্লট ও ফলাফল পরিচালনা করুন।</p>
+    <div class="category-grid adm-cat-grid">
+      <button type="button" class="category-card adm-cat-card-item adm-match-all-card" data-adm-match-cat="all">
+        <div class="adm-match-all-thumb" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+            <rect x="14" y="14" width="7" height="7" rx="1.5"/>
+          </svg>
+          <span>ALL MATCHES</span>
+        </div>
+        <h3 class="category-name">ALL</h3>
+        <p class="category-count tabular">${totalMatches} টি ম্যাচ (${totalActive} সক্রিয়)</p>
+      </button>
+      ${state.categories
+        .map((c) => {
+          const catMatches = state.matches.filter((m) => m.categoryId === c.id);
+          const activeCount = catMatches.filter((m) => {
+            const st = getEffectiveMatchStatus(m);
+            return st === "upcoming" || st === "live";
+          }).length;
+          const isHidden = c.active === false;
+          return `
+          <button type="button" class="category-card adm-cat-card-item ${isHidden ? "is-hidden-cat" : ""}" data-adm-match-cat="${esc(c.id)}">
+            ${isHidden ? `<span class="adm-cat-hidden-tag">Hidden</span>` : ""}
+            <div class="category-thumb-wrap">
+              <img src="${esc(c.imageUrl || "./cat-br.jpg")}" alt="${esc(c.name)}" referrerpolicy="no-referrer" />
+            </div>
+            <h3 class="category-name">${esc(c.name)}</h3>
+            <p class="category-count tabular">${catMatches.length} টি ম্যাচ${activeCount > 0 ? ` (${activeCount} সক্রিয়)` : ""}</p>
+          </button>`;
+        })
+        .join("")}
+    </div>
+  `;
+}
 
-    container.innerHTML = `
-      <p class="row-sub" style="margin-bottom:10px;">যেকোনো ক্যাটাগরি (অথবা <strong>ALL</strong>) সিলেক্ট করে ওই ক্যাটাগরির ম্যাচ দেখা, এডিট, ডিলিট ও নতুন ম্যাচ তৈরি করুন।</p>
-      <div class="category-grid adm-cat-grid">
-        <button type="button" class="category-card adm-cat-card-item adm-match-all-card" data-adm-match-cat="all">
-          <div class="adm-match-all-thumb" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="3" y="3" width="7" height="7" rx="1.5"/>
-              <rect x="14" y="3" width="7" height="7" rx="1.5"/>
-              <rect x="3" y="14" width="7" height="7" rx="1.5"/>
-              <rect x="14" y="14" width="7" height="7" rx="1.5"/>
-            </svg>
-            <span>ALL MATCHES</span>
-          </div>
-          <h3 class="category-name">ALL</h3>
-          <p class="category-count tabular">${totalMatches} টি ম্যাচ (${totalActive} সক্রিয়)</p>
-        </button>
-        ${state.categories
-          .map((c) => {
-            const catMatches = state.matches.filter((m) => m.categoryId === c.id);
-            const activeCount = catMatches.filter((m) => {
-              const st = getEffectiveMatchStatus(m);
-              return st === "upcoming" || st === "live";
-            }).length;
-            const isHidden = c.active === false;
-            return `
-            <button type="button" class="category-card adm-cat-card-item ${isHidden ? "is-hidden-cat" : ""}" data-adm-match-cat="${esc(c.id)}">
-              ${isHidden ? `<span class="adm-cat-hidden-tag">Hidden</span>` : ""}
-              <div class="category-thumb-wrap">
-                <img src="${esc(c.imageUrl || "./cat-br.jpg")}" alt="${esc(c.name)}" referrerpolicy="no-referrer" />
-              </div>
-              <h3 class="category-name">${esc(c.name)}</h3>
-              <p class="category-count tabular">${catMatches.length} টি ম্যাচ${activeCount > 0 ? ` (${activeCount} সক্রিয়)` : ""}</p>
-            </button>`;
-          })
-          .join("")}
-      </div>
-    `;
+function renderAdminMatchesCatPage(container, categoryId) {
+  const isAll = !categoryId || categoryId === "all";
+  const selectedCat = isAll ? null : state.categories.find((c) => c.id === categoryId);
+  if (!isAll && !selectedCat) {
+    container.innerHTML = `<div class="empty-state">ক্যাটাগরিটি খুঁজে পাওয়া যায়নি।</div>`;
     return;
   }
 
-  // Validate selected category still exists if not "all"
-  const isAll = selectedCatId === "all";
-  const selectedCat = isAll ? null : state.categories.find((c) => c.id === selectedCatId);
-  if (!isAll && !selectedCat) {
-    state.adminMatchCategory = null;
-    state.adminMatchFormOpen = false;
-    return renderAdminMatches(container);
-  }
-
-  const FF_MAPS = [
-    "Bermuda",
-    "Bermuda Remastered",
-    "Purgatory",
-    "Kalahari",
-    "Alpine",
-    "NeXTerra",
-    "Solara",
-    "Iron Dome",
-    "Craftland"
-  ];
-  const catOptions = state.categories
-    .map(
-      (c) =>
-        `<option value="${esc(c.id)}" ${!isAll && c.id === selectedCatId ? "selected" : ""}>${esc(c.name)}</option>`
-    )
-    .join("");
-  const mapOptions = FF_MAPS.map((mp) => `<option value="${esc(mp)}">${esc(mp)}</option>`).join("");
-
   const catNameMap = Object.fromEntries(state.categories.map((c) => [c.id, c.name]));
-  const rawList = isAll ? [...state.matches] : state.matches.filter((m) => m.categoryId === selectedCatId);
+  const rawList = isAll ? [...state.matches] : state.matches.filter((m) => m.categoryId === categoryId);
 
-  // Active matches (upcoming/live) sorted soonest-start-first -> furthest-start-last; ended/cancelled below
   const activeMatches = rawList
     .filter((m) => {
       const st = getEffectiveMatchStatus(m);
@@ -8536,93 +11011,15 @@ function renderAdminMatches(container) {
     .sort((a, b) => Number(b?.startTime || 0) - Number(a?.startTime || 0));
   const sortedMatches = [...activeMatches, ...endedMatches];
 
-  const defaultThumb = selectedCat?.imageUrl || "./cat-lonewolf.jpg";
   const headingTitle = isAll ? "সব ক্যাটাগরি (ALL)" : selectedCat.name;
 
   container.innerHTML = `
-    <div class="adm-match-subbar">
-      <div class="adm-match-sub-left">
-        <button type="button" id="admMatchBackBtn" class="btn btn-outline btn-xs">← সব ক্যাটাগরি</button>
-        <div class="adm-match-sub-title">
-          <strong>${esc(headingTitle)}</strong>
-          <span class="tabular">মোট ${sortedMatches.length} টি ম্যাচ · আগে শুরু হওয়া ম্যাচ উপরে</span>
-        </div>
+    <div class="card-surface" style="margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div>
+        <strong style="display:block;font-size:15px;">${esc(headingTitle)}</strong>
+        <span class="row-sub tabular">মোট ${sortedMatches.length} টি ম্যাচ · আগে শুরু হওয়া ম্যাচ উপরে</span>
       </div>
-      <button type="button" id="admOpenNewMatchBtn" class="btn btn-primary btn-xs">+ নতুন ম্যাচ তৈরি করুন</button>
-    </div>
-
-    <div id="admMatchFormWrap" class="card-surface ${state.adminMatchFormOpen ? "" : "hidden"}" style="margin-bottom:14px;">
-      <div class="adm-match-form-head">
-        <h3 class="card-title">নতুন ম্যাচ তৈরি / এডিট করুন</h3>
-        <button type="button" id="admMCancelEdit" class="btn btn-outline btn-xs">বন্ধ করুন</button>
-      </div>
-      <form id="admMatchForm" class="stack-form">
-        <input type="hidden" id="admMatchEditId" value="" />
-        <div class="form-grid-2">
-          <div class="form-group"><label>ম্যাচ শিরোনাম</label><input id="admMTitle" required placeholder="যেমন: লোন উলফ #০২" /></div>
-          <div class="form-group"><label>ক্যাটাগরি</label><select id="admMCat">${catOptions}</select></div>
-        </div>
-        <div class="form-grid-2">
-          <div class="form-group"><label>গেম মোড</label><select id="admMMode"><option>Solo</option><option>Duo</option><option>Squad</option></select></div>
-          <div class="form-group"><label>ম্যাপ সিলেক্ট করুন</label><select id="admMMap" required>${mapOptions}</select></div>
-        </div>
-        <div id="admMRandomPlayerWrap" class="adm-toggle-card hidden">
-          <div class="adm-toggle-copy">
-            <span id="admMRandomPlayerTitle" class="adm-toggle-title">Random Player (Solo/Duo অপশন)</span>
-            <span id="admMRandomPlayerSub" class="adm-toggle-sub">ON করলে Duo/Squad ম্যাচে ইউজার Solo অথবা পুরো টিম সিলেক্ট করে জয়েন করতে পারবে এবং Solo প্লেয়াররা অটো-পেয়ার হবে।</span>
-          </div>
-          <label class="adm-switch" for="admMRandomPlayer">
-            <input id="admMRandomPlayer" type="checkbox" />
-            <span class="adm-switch-track"><span class="adm-switch-thumb"></span></span>
-            <span id="admMRandomPlayerState" class="adm-switch-state">OFF</span>
-          </label>
-        </div>
-        <div class="form-grid-2">
-          <div class="form-group"><label>এন্ট্রি ফি (৳) [খালি রাখলে FREE]</label><input id="admMFee" type="number" min="0" placeholder="খালি রাখলে FREE দেখাবে" value="" /></div>
-          <div class="form-group"><label>মোট পুরস্কার (৳)</label><input id="admMPrize" type="number" min="0" required value="160" /></div>
-        </div>
-        <div class="form-grid-2">
-          <div class="form-group"><label>প্রতি কিল (৳) [ঐচ্ছিক]</label><input id="admMKill" type="number" min="0" placeholder="খালি রাখলে ০ দেখাবে" value="" /></div>
-          <div class="form-group"><label>মোট স্লট</label><input id="admMSlots" type="number" min="2" required value="4" /></div>
-        </div>
-        <div class="form-group">
-          <label>Price Money (টপ ১০ প্লেয়ার) [ঐচ্ছিক]</label>
-          <button type="button" id="admMPriceMoneyBtn" class="adm-picker-trigger">
-            <span id="admMPriceMoneyLabel">প্রাইজ মানি সেট করুন (১–১০ পজিশন)</span>
-            <span class="adm-picker-caret">&#9662;</span>
-          </button>
-          <input type="hidden" id="admMTopPrizesJson" value="[]" />
-        </div>
-        <div class="form-grid-2">
-          <div class="form-group"><label>শুরুর তারিখ ও সময়</label><input id="admMStart" type="datetime-local" required /></div>
-          <div class="form-group"><label>স্ট্যাটাস</label><select id="admMStatus"><option value="upcoming">upcoming</option><option value="live">live</option><option value="completed">completed</option></select></div>
-        </div>
-        <div class="form-grid-2">
-          <div class="form-group">
-            <label>থাম্বনেইল ছবি (URL বা ফাইল)</label>
-            <input id="admMThumb" value="${esc(defaultThumb)}" placeholder="https://... বা ${esc(defaultThumb)}" />
-            <input type="hidden" id="admMThumbData" value="" />
-            <div class="adm-img-upload-row">
-              <img id="admMThumbPreview" class="adm-img-preview-thumb" src="${esc(defaultThumb)}" alt="Preview" referrerpolicy="no-referrer" />
-              <label class="btn btn-sky btn-xs" for="admMThumbFile" style="cursor:pointer;">ফাইল থেকে ছবি</label>
-              <input id="admMThumbFile" type="file" accept="image/*" class="hidden" />
-              <button type="button" id="admMThumbClear" class="btn btn-outline btn-xs hidden">রিসেট</button>
-            </div>
-            <span class="adm-img-size-hint">রেকমেন্ডেড সাইজ: 512×512 px (1:1)</span>
-          </div>
-          <div class="form-group"><label>YouTube Live URL (ঐচ্ছিক)</label><input id="admMYt" placeholder="https://youtube.com/live/..." /></div>
-        </div>
-        <div class="form-group">
-          <label for="admMRuleSelect">ম্যাচের নিয়মকানুন (Rules সিলেক্ট করুন)</label>
-          <select id="admMRuleSelect" required></select>
-          <input type="hidden" id="admMLegacyRules" value="" />
-          <span id="admMRulePreviewHint" class="adm-img-size-hint"></span>
-        </div>
-        <div class="admin-btn-row">
-          <button type="submit" class="btn btn-primary">ম্যাচ সেভ করুন</button>
-          <button type="button" id="admMResetBtn" class="btn btn-outline">বাতিল</button>
-        </div>
-      </form>
+      <button type="button" class="btn btn-primary btn-sm" data-adm-open-match-form="${esc(categoryId || "all")}">+ নতুন ম্যাচ তৈরি করুন</button>
     </div>
 
     ${
@@ -8659,15 +11056,132 @@ function renderAdminMatches(container) {
         : `<div class="empty-state">এই ক্যাটাগরিতে এখনো কোনো ম্যাচ নেই। উপরের <strong>+ নতুন ম্যাচ তৈরি করুন</strong> বাটনে চাপ দিয়ে ম্যাচ তৈরি করুন।</div>`
     }
   `;
+}
 
-  // Default datetime input
-  const setDefaultMatchStart = () => {
-    const defDt = new Date(Date.now() + 3600 * 1000);
-    defDt.setMinutes(defDt.getMinutes() - defDt.getTimezoneOffset());
-    const startEl = document.getElementById("admMStart");
-    if (startEl) startEl.value = defDt.toISOString().slice(0, 16);
-  };
-  setDefaultMatchStart();
+function renderAdminMatchFormPage(container, categoryId = "all", matchId = "") {
+  const m = matchId ? state.matches.find((x) => x.id === matchId) : null;
+  const isEdit = Boolean(m);
+  const effectiveCatId = isEdit ? m.categoryId : categoryId && categoryId !== "all" ? categoryId : (state.categories[0]?.id || "");
+  const selectedCat = state.categories.find((c) => c.id === effectiveCatId);
+  const defaultThumb = (isEdit ? m.thumbnailUrl : "") || selectedCat?.imageUrl || "./cat-lonewolf.jpg";
+
+  const FF_MAPS = [
+    "Bermuda",
+    "Bermuda Remastered",
+    "Purgatory",
+    "Kalahari",
+    "Alpine",
+    "NeXTerra",
+    "Solara",
+    "Iron Dome",
+    "Craftland"
+  ];
+  const targetMap = isEdit ? (m.map || "Bermuda") : "Bermuda";
+  const allMaps = FF_MAPS.includes(targetMap) ? FF_MAPS : [...FF_MAPS, targetMap];
+
+  const catOptions = state.categories
+    .map((c) => `<option value="${esc(c.id)}" ${c.id === effectiveCatId ? "selected" : ""}>${esc(c.name)}</option>`)
+    .join("");
+  const mapOptions = allMaps
+    .map((mp) => `<option value="${esc(mp)}" ${mp === targetMap ? "selected" : ""}>${esc(mp)}</option>`)
+    .join("");
+
+  const curStatus = isEdit ? getEffectiveMatchStatus(m) : "upcoming";
+
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">${isEdit ? `ম্যাচ এডিট: ${esc(m.title)}` : "নতুন ম্যাচ তৈরি করুন"}</h3>
+      <form id="admMatchForm" class="stack-form">
+        <input type="hidden" id="admMatchEditId" value="${esc(isEdit ? m.id : "")}" />
+        <div class="form-grid-2">
+          <div class="form-group"><label>ম্যাচ শিরোনাম</label><input id="admMTitle" required placeholder="যেমন: লোন উলফ #০২" value="${esc(isEdit ? m.title || "" : "")}" /></div>
+          <div class="form-group"><label>ক্যাটাগরি</label><select id="admMCat">${catOptions}</select></div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label>গেম মোড</label>
+            <select id="admMMode">
+              <option ${!isEdit || m.gameMode === "Solo" ? "selected" : ""}>Solo</option>
+              <option ${isEdit && m.gameMode === "Duo" ? "selected" : ""}>Duo</option>
+              <option ${isEdit && m.gameMode === "Squad" ? "selected" : ""}>Squad</option>
+            </select>
+          </div>
+          <div class="form-group"><label>ম্যাপ সিলেক্ট করুন</label><select id="admMMap" required>${mapOptions}</select></div>
+        </div>
+        <div id="admMRandomPlayerWrap" class="adm-toggle-card hidden">
+          <div class="adm-toggle-copy">
+            <span id="admMRandomPlayerTitle" class="adm-toggle-title">Random Player (Solo/Duo অপশন)</span>
+            <span id="admMRandomPlayerSub" class="adm-toggle-sub">ON করলে Duo/Squad ম্যাচে ইউজার Solo অথবা পুরো টিম সিলেক্ট করে জয়েন করতে পারবে এবং Solo প্লেয়াররা অটো-পেয়ার হবে।</span>
+          </div>
+          <label class="adm-switch" for="admMRandomPlayer">
+            <input id="admMRandomPlayer" type="checkbox" />
+            <span class="adm-switch-track"><span class="adm-switch-thumb"></span></span>
+            <span id="admMRandomPlayerState" class="adm-switch-state">OFF</span>
+          </label>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group"><label>এন্ট্রি ফি (৳) [খালি রাখলে FREE]</label><input id="admMFee" type="number" min="0" placeholder="খালি রাখলে FREE দেখাবে" value="${isEdit && Number(m.entryFee || 0) > 0 ? Number(m.entryFee) : ""}" /></div>
+          <div class="form-group"><label>মোট পুরস্কার (৳)</label><input id="admMPrize" type="number" min="0" required value="${isEdit ? Number(m.totalPrize || 0) : 160}" /></div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group"><label>প্রতি কিল (৳) [ঐচ্ছিক]</label><input id="admMKill" type="number" min="0" placeholder="খালি রাখলে ০ দেখাবে" value="${isEdit && Number(m.perKill || 0) > 0 ? Number(m.perKill) : ""}" /></div>
+          <div class="form-group"><label>মোট স্লট</label><input id="admMSlots" type="number" min="2" required value="${isEdit ? Number(m.maxSlots || 4) : 4}" /></div>
+        </div>
+        <div class="form-group">
+          <label>Price Money (টপ ১০ প্লেয়ার) [ঐচ্ছিক]</label>
+          <button type="button" id="admMPriceMoneyBtn" class="adm-picker-trigger">
+            <span id="admMPriceMoneyLabel">প্রাইজ মানি সেট করুন (১–১০ পজিশন)</span>
+            <span class="adm-picker-caret">&#9662;</span>
+          </button>
+          <input type="hidden" id="admMTopPrizesJson" value="[]" />
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group"><label>শুরুর তারিখ ও সময়</label><input id="admMStart" type="datetime-local" required /></div>
+          <div class="form-group">
+            <label>স্ট্যাটাস</label>
+            <select id="admMStatus">
+              <option value="upcoming" ${curStatus === "upcoming" ? "selected" : ""}>upcoming</option>
+              <option value="live" ${curStatus === "live" ? "selected" : ""}>live</option>
+              <option value="completed" ${curStatus === "completed" ? "selected" : ""}>completed</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label>থাম্বনেইল ছবি (URL বা ফাইল)</label>
+            <input id="admMThumb" value="${esc(defaultThumb)}" placeholder="https://... বা ${esc(defaultThumb)}" />
+            <input type="hidden" id="admMThumbData" value="" />
+            <div class="adm-img-upload-row">
+              <img id="admMThumbPreview" class="adm-img-preview-thumb" src="${esc(defaultThumb)}" alt="Preview" referrerpolicy="no-referrer" />
+              <label class="btn btn-sky btn-xs" for="admMThumbFile" style="cursor:pointer;">ফাইল থেকে ছবি</label>
+              <input id="admMThumbFile" type="file" accept="image/*" class="hidden" />
+              <button type="button" id="admMThumbClear" class="btn btn-outline btn-xs hidden">রিসেট</button>
+            </div>
+            <span class="adm-img-size-hint">রেকমেন্ডেড সাইজ: 512×512 px (1:1)</span>
+          </div>
+          <div class="form-group"><label>YouTube Live URL (ঐচ্ছিক)</label><input id="admMYt" placeholder="https://youtube.com/live/..." value="${esc(isEdit ? m.youtubeStreamUrl || "" : "")}" /></div>
+        </div>
+        <div class="form-group">
+          <label for="admMRuleSelect">ম্যাচের নিয়মকানুন (Rules সিলেক্ট করুন)</label>
+          <select id="admMRuleSelect" required></select>
+          <input type="hidden" id="admMLegacyRules" value="" />
+          <span id="admMRulePreviewHint" class="adm-img-size-hint"></span>
+        </div>
+        <div class="admin-btn-row">
+          <button type="submit" class="btn btn-primary" style="flex:1;">${isEdit ? "ম্যাচ আপডেট করুন" : "ম্যাচ সেভ করুন"}</button>
+          <button type="button" id="admMResetBtn" class="btn btn-outline">বাতিল</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  const startEl = document.getElementById("admMStart");
+  if (startEl) {
+    const baseMs = isEdit && m.startTime ? Number(m.startTime) : Date.now() + 3600 * 1000;
+    const dtVal = new Date(baseMs);
+    dtVal.setMinutes(dtVal.getMinutes() - dtVal.getTimezoneOffset());
+    startEl.value = dtVal.toISOString().slice(0, 16);
+  }
 
   wireAdminMediaField({
     urlInputId: "admMThumb",
@@ -8680,8 +11194,10 @@ function renderAdminMatches(container) {
     quality: 0.7,
     maxLength: 150000
   });
+  populateAdminMediaField("admMThumb", "admMThumbData", "admMThumbPreview", "admMThumbClear", defaultThumb, defaultThumb || "./cat-br.jpg");
 
-  syncAdminMatchRuleSelect();
+  syncPriceMoneyTriggerDisplay(isEdit ? extractMatchTopPrizes(m) : []);
+  syncAdminMatchRuleSelect(isEdit ? (m.ruleId || "") : "", isEdit ? (m.rules || "") : "");
 
   const syncRandomPlayerFieldUI = (forceVal = null) => {
     const modeVal = document.getElementById("admMMode")?.value || "Solo";
@@ -8712,31 +11228,10 @@ function renderAdminMatches(container) {
     if (stateLabel) stateLabel.textContent = isOn ? "ON" : "OFF";
     switchLbl?.classList.toggle("is-on", isOn);
   };
-  syncRandomPlayerFieldUI(false);
+  syncRandomPlayerFieldUI(isEdit ? Boolean(m.randomPlayer) : false);
 
   document.getElementById("admMMode")?.addEventListener("change", () => syncRandomPlayerFieldUI());
   document.getElementById("admMRandomPlayer")?.addEventListener("change", () => syncRandomPlayerFieldUI());
-
-  const closeAndResetMatchForm = () => {
-    const form = document.getElementById("admMatchForm");
-    if (form) form.reset();
-    const editEl = document.getElementById("admMatchEditId");
-    if (editEl) editEl.value = "";
-    if (!isAll) {
-      const catSel = document.getElementById("admMCat");
-      if (catSel) catSel.value = selectedCatId;
-    }
-    populateAdminMediaField("admMThumb", "admMThumbData", "admMThumbPreview", "admMThumbClear", defaultThumb, defaultThumb || "./cat-br.jpg");
-    syncPriceMoneyTriggerDisplay([]);
-    syncAdminMatchRuleSelect();
-    syncRandomPlayerFieldUI(false);
-    const subBtn = form?.querySelector('button[type="submit"]');
-    if (subBtn) subBtn.textContent = "ম্যাচ সেভ করুন";
-    setDefaultMatchStart();
-    state.adminMatchFormOpen = false;
-    document.getElementById("admMatchFormWrap")?.classList.add("hidden");
-  };
-
   document.getElementById("admMPriceMoneyBtn")?.addEventListener("click", () => openPriceMoneyModal());
   document.getElementById("admMCat")?.addEventListener("change", () => {
     if (!document.getElementById("admMatchEditId")?.value) {
@@ -8754,34 +11249,9 @@ function renderAdminMatches(container) {
     hintEl.textContent = firstLine ? `প্রিভিউ: ${firstLine.slice(0, 85)}${firstLine.length > 85 ? "..." : ""}` : "";
   });
 
-  document.getElementById("admMatchBackBtn")?.addEventListener("click", () => {
-    state.adminMatchCategory = null;
-    state.adminMatchFormOpen = false;
-    renderAdminView(true);
-  });
+  document.getElementById("admMResetBtn")?.addEventListener("click", () => popAdminPage());
 
-  document.getElementById("admOpenNewMatchBtn")?.addEventListener("click", () => {
-    closeAndResetMatchForm();
-    state.adminMatchFormOpen = true;
-    const wrap = document.getElementById("admMatchFormWrap");
-    if (wrap) {
-      wrap.classList.remove("hidden");
-      wrap.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-    document.getElementById("admMTitle")?.focus();
-  });
-
-  document.getElementById("admMCancelEdit")?.addEventListener("click", () => {
-    closeAndResetMatchForm();
-    renderAdminView(true);
-  });
-
-  document.getElementById("admMResetBtn")?.addEventListener("click", () => {
-    closeAndResetMatchForm();
-    renderAdminView(true);
-  });
-
-  document.getElementById("admMatchForm").addEventListener("submit", async (e) => {
+  document.getElementById("admMatchForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const editId = document.getElementById("admMatchEditId").value;
@@ -8879,15 +11349,584 @@ function renderAdminMatches(container) {
       }
       autoLiveSyncedIds.delete(mid);
       autoTransitionedUiIds.delete(mid);
-      closeAndResetMatchForm();
       showToast("ম্যাচ সেভ হয়েছে!", "success");
-      renderAdminView(true);
+      popAdminPage();
     } catch (err) {
       showToast("ম্যাচ সেভ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
     } finally {
       if (submitBtn) submitBtn.disabled = false;
     }
   });
+}
+
+async function renderAdminMatchRoomPage(container, matchId) {
+  const mObj = state.matches.find((x) => x.id === matchId);
+  container.innerHTML = `<div class="card-surface"><p class="row-sub">Room তথ্য লোড হচ্ছে...</p></div>`;
+  try {
+    const roomSnap = await getDoc(doc(db, "matches", matchId, "private", "room"));
+    const top = state.adminPageStack[state.adminPageStack.length - 1];
+    if (!container.isConnected || top?.type !== "match_room" || top?.matchId !== matchId) return;
+    const cur = roomSnap.exists() ? roomSnap.data() : { roomId: "", roomPassword: "" };
+
+    container.innerHTML = `
+      <div class="card-surface" style="margin-bottom:14px;">
+        <h3 class="card-title">${esc(mObj?.title || "Match")}</h3>
+        <p class="row-sub" style="margin:0;">Room ID ও Password আপডেট করলে জয়েন করা সব প্লেয়ারের কাছে অটোমেটিক নোটিফিকেশন চলে যাবে।</p>
+      </div>
+      <div class="card-surface">
+        <form id="admRoomForm" class="stack-form">
+          <div class="form-group"><label for="admRoomIdIn">Room ID</label><input id="admRoomIdIn" required value="${esc(cur.roomId || "")}" placeholder="Room ID লিখুন" /></div>
+          <div class="form-group"><label for="admRoomPassIn">Room Password</label><input id="admRoomPassIn" required value="${esc(cur.roomPassword || "")}" placeholder="Password লিখুন" /></div>
+          <div class="admin-btn-row">
+            <button type="submit" class="btn btn-primary" style="flex:1;">সেভ করুন ও প্লেয়ারদের নোটিফাই করুন</button>
+            <button type="button" id="admRoomCancelBtn" class="btn btn-outline">বাতিল</button>
+          </div>
+        </form>
+      </div>
+    `;
+
+    document.getElementById("admRoomCancelBtn")?.addEventListener("click", () => popAdminPage());
+    document.getElementById("admRoomForm")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const submitBtn = ev.target.querySelector('button[type="submit"]');
+      const roomId = document.getElementById("admRoomIdIn").value.trim();
+      const roomPassword = document.getElementById("admRoomPassIn").value.trim();
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        await setDoc(doc(db, "matches", matchId, "private", "room"), { roomId, roomPassword, updatedAt: serverTimestamp() });
+        const regs = await getDocs(query(collection(db, "registrations"), where("matchId", "==", matchId)));
+        const joinedRegs = regs.docs.filter((r) => r.data().status === "joined");
+        const nowMs = Date.now();
+        await Promise.all(
+          joinedRegs.map((r) => {
+            const safeRid = String(r.id || r.data().uid || "p").replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 120);
+            const nid = `notif_room_${nowMs}_${safeRid}`;
+            localCreatedNotifIds.add(nid);
+            return setDoc(doc(db, "notifications", nid), {
+              id: nid,
+              uid: r.data().uid,
+              title: `রুম আইডি ও পাসওয়ার্ড রেডি: ${mObj?.title || "Match"}`,
+              message: `Room ID: ${roomId} | Password: ${roomPassword}`,
+              type: "room",
+              read: false,
+              createdAtMs: nowMs,
+              createdAt: serverTimestamp()
+            });
+          })
+        );
+        showToast("Room ID/Pass আপডেট ও প্লেয়ারদের নোটিফাই করা হয়েছে!", "success");
+        popAdminPage();
+      } catch (err) {
+        showToast("Room ID আপডেট করতে সমস্যা: " + (err.message || ""), "error");
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    });
+  } catch (err) {
+    container.innerHTML = `<div class="empty-state">রুম তথ্য লোড করতে সমস্যা হয়েছে: ${esc(err.message || "")}</div>`;
+  }
+}
+
+async function renderAdminMatchResultPage(container, matchId) {
+  const mObj = state.matches.find((x) => x.id === matchId);
+  container.innerHTML = `<div class="card-surface"><p class="row-sub">জয়েন করা প্লেয়ারদের তালিকা লোড হচ্ছে...</p></div>`;
+  try {
+    const regsSnap = await getDocs(query(collection(db, "registrations"), where("matchId", "==", matchId)));
+    const top = state.adminPageStack[state.adminPageStack.length - 1];
+    if (!container.isConnected || top?.type !== "match_result" || top?.matchId !== matchId) return;
+
+    const regs = regsSnap.docs
+      .map((d) => d.data())
+      .filter((r) => r.status === "joined")
+      .sort((a, b) => Number(a.slotNumber || 0) - Number(b.slotNumber || 0));
+
+    if (!regs.length) {
+      container.innerHTML = `
+        <div class="empty-state">এই ম্যাচে কোনো জয়েন করা প্লেয়ার নেই।</div>
+        <button type="button" class="btn btn-outline btn-full" id="admResEmptyBack" style="margin-top:12px;">ফিরে যান</button>
+      `;
+      document.getElementById("admResEmptyBack")?.addEventListener("click", () => popAdminPage());
+      return;
+    }
+
+    const modeCount = getMatchModePlayerCount(mObj?.gameMode);
+    const rowsHtml = regs
+      .map((r) => {
+        const slotKey = String(r.slotNumber || "");
+        const slotProf = (mObj?.slotProfiles && mObj.slotProfiles[slotKey]) || null;
+        const uObj =
+          (state.adminUsers || []).find((u) => u.uid === r.uid) ||
+          findPublicUserByUid(r.uid) ||
+          null;
+        const ignList = extractSlotPlayerIgns(
+          Array.isArray(r.players) && r.players.length ? r.players : slotProf?.players,
+          r.teamName || uObj?.ign || r.userName || "",
+          modeCount
+        );
+        const displayIgn = ignList.join(", ") || r.teamName || uObj?.ign || r.userName || `Slot #${r.slotNumber}`;
+        const primaryName = ignList[0] || r.teamName || uObj?.ign || r.userName || `Slot #${r.slotNumber}`;
+        const avatarObj = {
+          name: uObj?.name || slotProf?.name || r.userName || primaryName,
+          photoURL: uObj?.photoURL || slotProf?.photoURL || "",
+          avatarId: uObj?.avatarId || slotProf?.avatarId || "initial"
+        };
+        return `
+          <div class="adm-res-row" data-res-uid="${esc(r.uid)}" data-res-reg="${esc(r.id)}" data-res-slot="${r.slotNumber}" data-res-name="${esc(primaryName)}">
+            <div class="adm-res-player">
+              <div class="adm-res-avatar">${buildAvatarInnerHtml(avatarObj)}</div>
+              <div class="adm-res-info">
+                <strong class="adm-res-ign" title="${esc(displayIgn)}">${esc(displayIgn)}</strong>
+                <span class="adm-res-sub">Slot #${r.slotNumber}</span>
+              </div>
+            </div>
+            <div class="adm-res-inputs">
+              <label class="adm-res-field">
+                <span>Kill</span>
+                <input type="number" class="res-kills" value="0" min="0" inputmode="numeric" />
+              </label>
+              <label class="adm-res-field">
+                <span>Rank</span>
+                <input type="number" class="res-rank" value="0" min="0" inputmode="numeric" />
+              </label>
+              <label class="adm-res-field prize">
+                <span>Total Prize</span>
+                <input type="number" class="res-prize" value="0" min="0" inputmode="numeric" />
+              </label>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    container.innerHTML = `
+      <div class="card-surface" style="margin-bottom:14px;">
+        <h3 class="card-title">${esc(mObj?.title || "Match")} — রেজাল্ট ও প্রাইজ</h3>
+        <p class="row-sub" style="margin:0;">প্রতি স্লটের Kill, Rank ও Total Prize (প্রতি কিল ৳${mObj?.perKill || 0}) লিখে পাবলিশ করুন।</p>
+      </div>
+      <div class="card-surface">
+        <form id="admDistResultForm" class="stack-form">
+          <div class="adm-res-list">${rowsHtml}</div>
+          <div class="admin-btn-row">
+            <button type="submit" class="btn btn-emerald" style="flex:1;">রেজাল্ট পাবলিশ ও Winning Balance-এ পাঠান</button>
+            <button type="button" id="admResCancelBtn" class="btn btn-outline">বাতিল</button>
+          </div>
+        </form>
+      </div>
+    `;
+
+    document.getElementById("admResCancelBtn")?.addEventListener("click", () => popAdminPage());
+    document.getElementById("admDistResultForm")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const submitBtn = ev.target.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        const cards = [...document.querySelectorAll("[data-res-uid]")];
+        if (!cards.length) throw new Error("কোনো প্লেয়ার সারি পাওয়া যায়নি।");
+        const resultsArr = [];
+        let settledCount = 0;
+        for (const card of cards) {
+          const uid = card.dataset.resUid;
+          const regId = card.dataset.resReg;
+          const slot = Number(card.dataset.resSlot);
+          const teamName = card.dataset.resName;
+          const rawKills = Number(card.querySelector(".res-kills").value);
+          const rawRank = Number(card.querySelector(".res-rank").value);
+          const rawPrize = Number(card.querySelector(".res-prize").value);
+          const kills = Number.isFinite(rawKills) ? Math.max(0, Math.round(rawKills)) : 0;
+          const rank = Number.isFinite(rawRank) ? Math.max(0, Math.round(rawRank)) : 0;
+          const prize = Number.isFinite(rawPrize) ? Math.max(0, Math.round(rawPrize * 100) / 100) : 0;
+
+          const settled = await runTransaction(db, async (tx) => {
+            const uRef = doc(db, "users", uid);
+            const lRef = doc(db, "leaderboard", uid);
+            const regRef = doc(db, "registrations", regId);
+            const [uSnap, lSnap, regSnap] = await Promise.all([tx.get(uRef), tx.get(lRef), tx.get(regRef)]);
+            if (!uSnap.exists()) return false;
+            if (!regSnap.exists() || regSnap.data().status !== "joined") return false;
+            const uData = uSnap.data();
+
+            const curMonth = getCurrentMonthKey();
+            const prevLb = lSnap.exists() ? lSnap.data() : {};
+            const sameUserMonth = uData.monthlyKey === curMonth;
+            const nextTotalKills = Number(uData.totalKills || 0) + kills;
+            const nextTotalWins = Number(uData.totalWins || 0) + (rank === 1 ? 1 : 0);
+            const nextTotalEarned = Number(uData.totalEarned || 0) + prize;
+            const nextMonthlyEarned = (sameUserMonth ? Number(uData.monthlyEarned || 0) : 0) + prize;
+            const nextMonthlyWins = (sameUserMonth ? Number(uData.monthlyWins || 0) : 0) + (rank === 1 ? 1 : 0);
+            const nextMatchesPlayed = Number(uData.matchesPlayed || prevLb.matchesPlayed || 0);
+            const nowMs = Date.now();
+
+            tx.update(uRef, {
+              winningBalance: Number(uData.winningBalance || 0) + prize,
+              totalKills: nextTotalKills,
+              totalWins: nextTotalWins,
+              totalEarned: nextTotalEarned,
+              monthlyKey: curMonth,
+              monthlyEarned: nextMonthlyEarned,
+              monthlyWins: nextMonthlyWins,
+              updatedAt: serverTimestamp()
+            });
+            tx.set(
+              lRef,
+              {
+                uid,
+                numericId: uData.numericId,
+                name: uData.name,
+                ign: uData.ign || teamName,
+                username: uData.username || `player_${uData.numericId || ""}`,
+                photoURL: String(uData.photoURL || "").slice(0, 150000),
+                avatarId: String(uData.avatarId || "initial").slice(0, 24),
+                totalKills: nextTotalKills,
+                totalWins: nextTotalWins,
+                totalEarned: nextTotalEarned,
+                matchesPlayed: nextMatchesPlayed,
+                monthlyKey: curMonth,
+                monthlyEarned: nextMonthlyEarned,
+                monthlyWins: nextMonthlyWins,
+                monthlyMatches: prevLb.monthlyKey === curMonth ? Number(prevLb.monthlyMatches || 0) : Number(uData.monthlyMatches || 1),
+                lastEarnedAtMs: nowMs
+              },
+              { merge: true }
+            );
+            tx.update(regRef, { status: "completed", kills, rank, prizeWon: prize, completedAtMs: nowMs });
+            if (prize > 0) {
+              const txId = `tx_win_${nowMs}_${uid.slice(0, 5)}_${Math.random().toString(36).slice(2, 5)}`;
+              tx.set(doc(db, "transactions", txId), {
+                id: txId, uid, type: "match_win", amount: prize,
+                title: `ম্যাচ জয়: ${mObj.title}`, description: `Rank #${rank} · ${kills} কিল`,
+                balanceType: "winning", createdAtMs: nowMs, createdAt: serverTimestamp()
+              });
+              const nid = `notif_win_${nowMs}_${uid.slice(0, 5)}_${Math.random().toString(36).slice(2, 5)}`;
+              tx.set(doc(db, "notifications", nid), {
+                id: nid, uid, title: "অভিনন্দন! ম্যাচ প্রাইজ পেয়েছেন",
+                message: `${mObj.title} থেকে ৳${prize} আপনার Winning Balance-এ যোগ হয়েছে!`,
+                type: "success", read: false, createdAtMs: nowMs, createdAt: serverTimestamp()
+              });
+            }
+            return true;
+          });
+
+          if (settled) {
+            settledCount += 1;
+            resultsArr.push({ uid, slot, teamName, kills, rank, prize });
+          }
+        }
+        if (settledCount === 0) {
+          throw new Error("কোনো জয়েন করা প্লেয়ারের রেজাল্ট প্রসেস করা যায়নি (ইতিমধ্যে পাবলিশ হয়ে থাকতে পারে)।");
+        }
+        const existingResults = Array.isArray(mObj?.results) ? mObj.results : [];
+        const mergedResults = existingResults.length
+          ? [
+              ...existingResults.filter((er) => !resultsArr.some((nr) => nr.uid === er.uid && Number(nr.slot) === Number(er.slot))),
+              ...resultsArr
+            ]
+          : resultsArr;
+        await updateDoc(doc(db, "matches", matchId), { status: "completed", results: mergedResults, updatedAt: serverTimestamp() });
+        const topWinner = [...resultsArr].sort((a, b) => (b.prize || 0) - (a.prize || 0))[0];
+        if (topWinner && Number(topWinner.prize || 0) > 0) {
+          const feedId = `feed_win_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          await setDoc(doc(db, "live_feed", feedId), {
+            id: feedId,
+            type: "match_win",
+            text: `${topWinner.teamName} "${mObj.title}" জিতে পুরস্কার পেলেন`,
+            amount: Number(topWinner.prize || 0),
+            createdAtMs: Date.now(),
+            createdAt: serverTimestamp()
+          });
+        }
+        showToast("রেজাল্ট ও প্রাইজ সফলভাবে বণ্টন করা হয়েছে!", "success");
+        popAdminPage();
+      } catch (err) {
+        showToast("রেজাল্ট পাবলিশ করতে সমস্যা: " + (err.message || ""), "error");
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    });
+  } catch (err) {
+    container.innerHTML = `<div class="empty-state">রেজাল্ট পেজ লোড ব্যর্থ: ${esc(err.message || "")}</div>`;
+  }
+}
+
+async function renderAdminMatchPreviewPage(container, matchId) {
+  const mObj = state.matches.find((x) => x.id === matchId);
+  if (!mObj) {
+    container.innerHTML = `<div class="empty-state">ম্যাচটি খুঁজে পাওয়া যায়নি।</div>`;
+    return;
+  }
+  container.innerHTML = `<div class="card-surface"><p class="row-sub">স্লট তথ্য লোড হচ্ছে...</p></div>`;
+
+  let joinedRegs = [];
+  try {
+    const regsSnap = await getDocs(query(collection(db, "registrations"), where("matchId", "==", matchId)));
+    joinedRegs = regsSnap.docs.map((d) => d.data()).filter((r) => r.status === "joined");
+  } catch {}
+
+  const top = state.adminPageStack[state.adminPageStack.length - 1];
+  if (!container.isConnected || top?.type !== "match_preview" || top?.matchId !== matchId) return;
+
+  const regsBySlot = new Map();
+  joinedRegs.forEach((r) => {
+    const sNum = Number(r.slotNumber || 0);
+    if (!regsBySlot.has(sNum)) regsBySlot.set(sNum, []);
+    regsBySlot.get(sNum).push(r);
+  });
+
+  const maxSlots = Math.max(1, Number(mObj.maxSlots || 48));
+  const modeCount = getMatchModePlayerCount(mObj.gameMode);
+
+  let filledCount = 0;
+  const slotItems = [];
+  for (let slotNum = 1; slotNum <= maxSlots; slotNum++) {
+    const regsForSlot = regsBySlot.get(slotNum) || [];
+    const isTaken = regsForSlot.length > 0 || isSlotOccupied(mObj, slotNum);
+    if (isTaken) {
+      filledCount++;
+      const { entries, isPartial, filledInSlot, modeCount: slotModeCount } = buildSlotPlayerEntries(mObj, slotNum, {
+        isMySlot: false,
+        regsForSlot,
+        adminUsers: state.adminUsers || []
+      });
+      const playerRowsHtml = entries.map((entry) => renderSlotPlayerRowHtml(entry)).join("");
+
+      slotItems.push({
+        taken: true,
+        html: `
+          <div class="md-team-card filled${isPartial ? " partial" : ""}" data-adm-slot-state="filled">
+            <div class="md-slot-head">
+              <div class="md-team-left">
+                <span class="md-team-num-badge">Slot #${slotNum}</span>
+              </div>
+              <span class="md-slot-mode-meta">${esc(mObj.gameMode || "Solo")}${isPartial ? ` · ${filledInSlot}/${slotModeCount} Random` : ""}</span>
+            </div>
+            <div class="md-slot-players-list${modeCount > 1 ? " multi" : ""}">${playerRowsHtml}</div>
+          </div>`
+      });
+    } else {
+      slotItems.push({
+        taken: false,
+        html: `
+          <div class="md-team-card" data-adm-slot-state="open">
+            <div class="md-team-left">
+              <span class="md-team-num-badge">Slot #${slotNum}</span>
+              <div class="md-player-avatar" aria-hidden="true">+</div>
+              <div class="md-player-info">
+                <span class="md-open-slot-label">Open slot</span>
+              </div>
+            </div>
+          </div>`
+      });
+    }
+  }
+
+  const displayFilled = Math.max(filledCount, Number(mObj.filledSlots || 0));
+  const previewPct = maxSlots > 0 ? Math.min(100, Math.round((displayFilled / maxSlots) * 100)) : 0;
+  const openCount = Math.max(0, maxSlots - filledCount);
+
+  container.innerHTML = `
+    <div class="card-surface" style="margin-bottom:12px;">
+      <h3 class="card-title" style="margin-bottom:6px;">${esc(mObj.title)}</h3>
+      <div class="adm-preview-summary">
+        <div class="adm-preview-meta">
+          <span>মোড: <strong>${esc(mObj.gameMode || "Solo")}</strong></span>
+          <span class="tabular">জয়েন: <strong>${filledCount}/${maxSlots}</strong></span>
+        </div>
+        <div class="adm-slot-progress-bar" style="margin-top:7px;">
+          <div class="slot-progress-fill" style="width:${previewPct}%"></div>
+          <span class="adm-slot-progress-text tabular">${filledCount}/${maxSlots}</span>
+        </div>
+        <div class="adm-preview-filters">
+          <button type="button" class="btn btn-primary btn-xs active" data-adm-prev-filter="all">সব (${maxSlots})</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-adm-prev-filter="filled">জয়েন করা (${filledCount})</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-adm-prev-filter="open">খালি (${openCount})</button>
+        </div>
+      </div>
+    </div>
+    <div class="md-teams-grid" id="admPreviewSlotsGrid">${slotItems.map((s) => s.html).join("")}</div>
+  `;
+
+  container.querySelectorAll("[data-adm-prev-filter]").forEach((filterBtn) => {
+    filterBtn.addEventListener("click", () => {
+      const mode = filterBtn.dataset.admPrevFilter;
+      container.querySelectorAll("[data-adm-prev-filter]").forEach((b) => {
+        const isAct = b === filterBtn;
+        b.classList.toggle("btn-primary", isAct);
+        b.classList.toggle("btn-secondary", !isAct);
+        b.classList.toggle("active", isAct);
+      });
+      container.querySelectorAll("[data-adm-slot-state]").forEach((card) => {
+        const st = card.dataset.admSlotState;
+        const show = mode === "all" || mode === st;
+        card.classList.toggle("hidden", !show);
+      });
+    });
+  });
+}
+
+async function renderAdminMatchRosterPage(container, matchId) {
+  const mObj = state.matches.find((x) => x.id === matchId);
+  container.innerHTML = `<div class="card-surface"><p class="row-sub">প্লেয়ার তালিকা লোড হচ্ছে...</p></div>`;
+  try {
+    const regsSnap = await getDocs(query(collection(db, "registrations"), where("matchId", "==", matchId)));
+    const top = state.adminPageStack[state.adminPageStack.length - 1];
+    if (!container.isConnected || top?.type !== "match_roster" || top?.matchId !== matchId) return;
+
+    const regs = regsSnap.docs
+      .map((d) => d.data())
+      .filter((r) => r.status === "joined")
+      .sort((a, b) => Number(a.slotNumber || 0) - Number(b.slotNumber || 0));
+
+    container.innerHTML = `
+      <div class="card-surface" style="margin-bottom:14px;">
+        <h3 class="card-title" style="margin-bottom:4px;">${esc(mObj?.title || "Match")}</h3>
+        <p class="row-sub" style="margin:0;">মোট জয়েন: ${regs.length} জন। একক প্লেয়ার অথবা পুরো ম্যাচ ক্যানসেল করে সবাইকে রিফান্ড দিন।</p>
+      </div>
+      ${
+        regs.length
+          ? `<button type="button" class="btn btn-danger btn-full" id="cancelAllMatchBtn" style="margin-bottom:12px;">পুরো ম্যাচ ক্যানসেল ও সবাইকে রিফান্ড</button>
+             ${regs
+               .map(
+                 (r) => `
+               <div class="history-row" style="margin-bottom:8px;">
+                 <div><strong>স্লট #${r.slotNumber} · ${esc(r.teamName)}</strong><p class="row-sub">ID #${r.userNumericId} · ৳${r.entryFeePaid}</p></div>
+                 <button type="button" class="btn btn-danger btn-xs" data-refund-one="${esc(r.id)}">রিফান্ড</button>
+               </div>`
+               )
+               .join("")}`
+          : `<div class="empty-state">কোনো জয়েন করা প্লেয়ার নেই।</div>`
+      }
+    `;
+
+    const refundSingle = async (reg) => {
+      await runTransaction(db, async (tx) => {
+        const uRef = doc(db, "users", reg.uid);
+        const regRef = doc(db, "registrations", reg.id);
+        const mRef = doc(db, "matches", matchId);
+        const lRef = doc(db, "leaderboard", reg.uid);
+        const [uSnap, regSnap, mSnap, lSnap] = await Promise.all([tx.get(uRef), tx.get(regRef), tx.get(mRef), tx.get(lRef)]);
+        if (!regSnap.exists() || regSnap.data().status !== "joined") return;
+
+        const regData = regSnap.data();
+        const refundAmt = Math.max(0, Number(regData.entryFeePaid || reg.entryFeePaid || 0));
+        const nowMs = Date.now();
+        const mData = mSnap.exists() ? mSnap.data() : null;
+
+        if (uSnap.exists()) {
+          const uData = uSnap.data();
+          const userPatch = {
+            depositBalance: Number(uData.depositBalance || 0) + refundAmt,
+            updatedAt: serverTimestamp()
+          };
+          if (!mData || mData.status !== "completed") {
+            const decMatches = Math.max(0, Number(uData.matchesPlayed || 0) - 1);
+            userPatch.matchesPlayed = decMatches;
+            if (lSnap.exists()) {
+              tx.set(lRef, { matchesPlayed: decMatches }, { merge: true });
+            }
+          }
+          tx.update(uRef, userPatch);
+        }
+
+        if (mSnap.exists() && mData) {
+          const sNum = Number(regData.slotNumber || reg.slotNumber || 0);
+          const k = String(sNum);
+          const nextTaken = (Array.isArray(mData.takenSlots) ? mData.takenSlots : []).map((n) => Number(n));
+          const nextSlotTeams = { ...(mData.slotTeams || {}) };
+          const nextSlotProfiles = { ...(mData.slotProfiles || {}) };
+          let nextFilledSlots = Math.max(0, Number(mData.filledSlots || 0));
+
+          const curProf = nextSlotProfiles[k];
+          const modeCount = getMatchModePlayerCount(mData.gameMode);
+          if (curProf && Array.isArray(curProf.members) && curProf.members.length > 1) {
+            const remMembers = curProf.members.filter((mb) => String(mb?.uid || "") !== String(reg.uid));
+            if (remMembers.length > 0) {
+              const remIgns = remMembers.map((mb) => String(mb?.ign || mb?.name || "").trim()).filter(Boolean);
+              const pairTitle = remIgns.join(" & ").slice(0, 50) || remMembers[0].name || `Slot ${k}`;
+              nextSlotTeams[k] = pairTitle;
+              nextSlotProfiles[k] = {
+                ...curProf,
+                isPartialSolo: remMembers.length < modeCount,
+                members: remMembers,
+                players: remIgns,
+                teamName: pairTitle
+              };
+            } else {
+              delete nextSlotTeams[k];
+              delete nextSlotProfiles[k];
+              nextFilledSlots = Math.max(0, nextFilledSlots - 1);
+            }
+          } else {
+            delete nextSlotTeams[k];
+            delete nextSlotProfiles[k];
+            const filteredTaken = nextTaken.filter((n) => n !== sNum);
+            nextTaken.length = 0;
+            nextTaken.push(...filteredTaken);
+            nextFilledSlots = Math.max(0, nextFilledSlots - 1);
+          }
+
+          tx.update(mRef, {
+            filledSlots: nextFilledSlots,
+            takenSlots: nextTaken,
+            slotTeams: nextSlotTeams,
+            slotProfiles: nextSlotProfiles,
+            updatedAt: serverTimestamp()
+          });
+        }
+
+        tx.delete(regRef);
+        const txId = `tx_mref_${nowMs}_${reg.uid.slice(0, 4)}_${Math.random().toString(36).slice(2, 5)}`;
+        tx.set(doc(db, "transactions", txId), {
+          id: txId, uid: reg.uid, type: "refund", amount: refundAmt,
+          title: `ম্যাচ রিফান্ড: ${mObj?.title || "Match"}`, description: `স্লট #${regData.slotNumber || reg.slotNumber} রিফান্ড`,
+          balanceType: "deposit", createdAtMs: nowMs, createdAt: serverTimestamp()
+        });
+        const nid = `notif_mref_${nowMs}_${reg.uid.slice(0, 4)}_${Math.random().toString(36).slice(2, 5)}`;
+        tx.set(doc(db, "notifications", nid), {
+          id: nid, uid: reg.uid, title: "ম্যাচ এন্ট্রি ফি রিফান্ড",
+          message: `${mObj?.title || "ম্যাচ"}-এর ৳${refundAmt} আপনার ব্যালেন্সে রিফান্ড করা হয়েছে।`,
+          type: "info", read: false, createdAtMs: nowMs, createdAt: serverTimestamp()
+        });
+      });
+    };
+
+    container.querySelectorAll("[data-refund-one]").forEach((one) => {
+      one.addEventListener("click", async () => {
+        const targetReg = regs.find((r) => r.id === one.dataset.refundOne);
+        if (!targetReg || one.disabled) return;
+        one.disabled = true;
+        try {
+          await refundSingle(targetReg);
+          showToast("প্লেয়ারকে রিফান্ড ও স্লট খালি করা হয়েছে!", "success");
+          renderAdminMatchRosterPage(container, matchId);
+        } catch (err) {
+          one.disabled = false;
+          showToast("রিফান্ড করতে সমস্যা: " + (err.message || ""), "error");
+        }
+      });
+    });
+
+    document.getElementById("cancelAllMatchBtn")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        for (const r of regs) await refundSingle(r);
+        await updateDoc(doc(db, "matches", matchId), {
+          status: "cancelled",
+          filledSlots: 0,
+          takenSlots: [],
+          slotTeams: {},
+          slotProfiles: {},
+          updatedAt: serverTimestamp()
+        });
+        showToast("ম্যাচ ক্যানসেল ও সবাইকে রিফান্ড সম্পন্ন হয়েছে!", "success");
+        popAdminPage();
+      } catch (err) {
+        btn.disabled = false;
+        showToast("ম্যাচ ক্যানসেল করতে সমস্যা: " + (err.message || ""), "error");
+      }
+    });
+  } catch (err) {
+    container.innerHTML = `<div class="empty-state">প্লেয়ার তালিকা লোড ব্যর্থ: ${esc(err.message || "")}</div>`;
+  }
 }
 
 function renderAdminTopups(container) {
@@ -8926,30 +11965,61 @@ function renderAdminTopups(container) {
   `;
 }
 
-function renderAdminTopupSettings(container) {
-  const isTopupEnabled = state.appConfig?.topupEnabled !== false;
-  const isShopEnabled = state.appConfig?.shopEnabled !== false;
+function getDraftDiamondPackages() {
   const rawPkgs = Array.isArray(state.appConfig?.diamondPackages)
     ? state.appConfig.diamondPackages
     : DEFAULT_APP_CONFIG.diamondPackages;
-  const draftPkgs = rawPkgs.map((p, i) => ({
+  return rawPkgs.map((p, i) => ({
     id: String(p.id || `pkg_${i + 1}`),
     name: String(p.name || ""),
     diamonds: Number(p.diamonds || 0),
     price: Number(p.price || 10),
     badge: String(p.badge || "")
   }));
+}
 
+async function saveDiamondPkgsToDb(pkgsList, msg = "ডায়মন্ড অফার আপডেট হয়েছে!") {
+  const cleaned = pkgsList.map((p, idx) => ({
+    id: String(p.id || `pkg_${Date.now()}_${idx}`),
+    name: String(p.name || "").trim() || `Offer #${idx + 1}`,
+    diamonds: Math.max(0, Math.round(Number(p.diamonds || 0))),
+    price: Math.min(50000, Math.max(10, Math.round(Number(p.price || 10)))),
+    badge: String(p.badge || "").trim()
+  }));
+  await setDoc(doc(db, "app_config", "public"), { diamondPackages: cleaned }, { merge: true });
+  showToast(msg, "success");
+}
+
+function getDraftShopProducts() {
   const rawProds = Array.isArray(state.appConfig?.shopProducts)
     ? state.appConfig.shopProducts
     : DEFAULT_APP_CONFIG.shopProducts;
-  const draftProds = rawProds.map((p, i) => ({
+  return rawProds.map((p, i) => ({
     id: String(p.id || `sp_${i + 1}`),
     name: String(p.name || ""),
     desc: String(p.desc || ""),
     price: Number(p.price || 10),
     badge: String(p.badge || "")
   }));
+}
+
+async function saveShopProdsToDb(prodsList, msg = "শপ প্রোডাক্ট আপডেট হয়েছে!") {
+  const cleaned = prodsList.map((p, idx) => ({
+    id: String(p.id || `sp_${Date.now()}_${idx}`),
+    name: String(p.name || "").trim() || `Product #${idx + 1}`,
+    desc: String(p.desc || "").trim(),
+    price: Math.min(50000, Math.max(10, Math.round(Number(p.price || 10)))),
+    badge: String(p.badge || "").trim()
+  }));
+  await setDoc(doc(db, "app_config", "public"), { shopProducts: cleaned }, { merge: true });
+  showToast(msg, "success");
+}
+
+function renderAdminTopupSettings(container) {
+  const isTopupEnabled = state.appConfig?.topupEnabled !== false;
+  const isShopEnabled = state.appConfig?.shopEnabled !== false;
+  const pkgsCount = getDraftDiamondPackages().length;
+  const prodsCount = getDraftShopProducts().length;
 
   container.innerHTML = `
     <div class="card-surface" style="margin-bottom:14px;">
@@ -8970,30 +12040,6 @@ function renderAdminTopupSettings(container) {
     </div>
 
     <div class="card-surface" style="margin-bottom:14px;">
-      <h3 class="card-title">নতুন ডায়মন্ড অফার যুক্ত করুন</h3>
-      <form id="admAddDiamondPkgForm" class="stack-form">
-        <div class="form-grid-2">
-          <div class="form-group"><label>অফারের নাম</label><input id="admNewPkgName" required placeholder="যেমন: 355 Diamonds / Weekly" /></div>
-          <div class="form-group"><label>মূল্য (৳) [সর্বনিম্ন ১০]</label><input id="admNewPkgPrice" type="number" min="10" max="50000" required placeholder="যেমন: 245" /></div>
-        </div>
-        <div class="form-grid-2">
-          <div class="form-group"><label>ডায়মন্ড সংখ্যা (ঐচ্ছিক)</label><input id="admNewPkgDiamonds" type="number" min="0" max="100000" placeholder="যেমন: 355" /></div>
-          <div class="form-group"><label>ব্যাজ / ট্যাগ (ঐচ্ছিক)</label><input id="admNewPkgBadge" placeholder="যেমন: Popular / Hot / Best Value" /></div>
-        </div>
-        <button type="submit" class="btn btn-primary">+ নতুন অফার যুক্ত করুন</button>
-      </form>
-    </div>
-
-    <div class="card-surface" style="margin-bottom:16px;">
-      <div class="adm-topup-status-bar" style="margin-bottom:6px;">
-        <h3 class="card-title" style="margin:0;">ডায়মন্ড অফার ও মূল্য নিয়ন্ত্রণ (${draftPkgs.length}টি)</h3>
-        ${draftPkgs.length ? `<button type="button" id="admSaveAllPkgsBtn" class="btn btn-emerald btn-xs">সব পরিবর্তন সেভ করুন</button>` : ""}
-      </div>
-      <p class="row-sub">যেকোনো অফারের দাম বাড়াতে/কমাতে, নাম বদলাতে বা আগের অফার ডিলিট করতে নিচের কন্ট্রোল ব্যবহার করুন।</p>
-      <div id="admTopupPkgRows"></div>
-    </div>
-
-    <div class="card-surface" style="margin-bottom:14px;">
       <div class="adm-topup-status-bar">
         <div>
           <h3 class="card-title" style="margin:0 0 4px;">Others > Shop সেটিং (গেমিং প্রোডাক্ট)</h3>
@@ -9010,59 +12056,88 @@ function renderAdminTopupSettings(container) {
       </div>
     </div>
 
-    <div class="card-surface" style="margin-bottom:14px;">
-      <h3 class="card-title">নতুন শপ প্রোডাক্ট যুক্ত করুন</h3>
-      <form id="admAddShopProdForm" class="stack-form">
-        <div class="form-grid-2">
-          <div class="form-group"><label>প্রোডাক্টের নাম</label><input id="admNewShopName" required placeholder="যেমন: Level Up Pass" /></div>
-          <div class="form-group"><label>মূল্য (৳) [সর্বনিম্ন ১০]</label><input id="admNewShopPrice" type="number" min="10" max="50000" required placeholder="যেমন: 190" /></div>
+    <div class="adm-menu-stack">
+      <button type="button" class="adm-menu-card" data-adm-open-page="topup_packages">
+        <div class="adm-menu-card-left">
+          <span class="adm-menu-card-icon" aria-hidden="true">💎</span>
+          <div class="adm-menu-card-copy">
+            <strong>ডায়মন্ড অফার ও মূল্য নিয়ন্ত্রণ (${pkgsCount}টি)</strong>
+            <span>সব ডায়মন্ড প্যাকেজ এডিট, ডিলিট ও নতুন অফার যোগ করুন</span>
+          </div>
         </div>
-        <div class="form-grid-2">
-          <div class="form-group"><label>সংক্ষিপ্ত বিবরণ (ঐচ্ছিক)</label><input id="admNewShopDesc" placeholder="যেমন: সব লেভেল ডায়মন্ড প্যাক" /></div>
-          <div class="form-group"><label>ব্যাজ / ট্যাগ (ঐচ্ছিক)</label><input id="admNewShopBadge" placeholder="যেমন: Popular / Hot" /></div>
-        </div>
-        <button type="submit" class="btn btn-primary">+ নতুন শপ প্রোডাক্ট যুক্ত করুন</button>
-      </form>
-    </div>
+        <span class="adm-menu-card-caret">&#8250;</span>
+      </button>
 
-    <div class="card-surface" style="margin-bottom:16px;">
-      <div class="adm-topup-status-bar" style="margin-bottom:6px;">
-        <h3 class="card-title" style="margin:0;">শপ প্রোডাক্ট তালিকা ও মূল্য নিয়ন্ত্রণ (${draftProds.length}টি)</h3>
-        ${draftProds.length ? `<button type="button" id="admSaveAllShopBtn" class="btn btn-emerald btn-xs">সব প্রোডাক্ট সেভ করুন</button>` : ""}
-      </div>
-      <div id="admShopProdRows"></div>
+      <button type="button" class="adm-menu-card" data-adm-open-page="shop_products">
+        <div class="adm-menu-card-left">
+          <span class="adm-menu-card-icon" aria-hidden="true">🛍️</span>
+          <div class="adm-menu-card-copy">
+            <strong>শপ প্রোডাক্ট ও মূল্য নিয়ন্ত্রণ (${prodsCount}টি)</strong>
+            <span>সব গেমিং প্রোডাক্ট এডিট, ডিলিট ও নতুন প্রোডাক্ট যোগ করুন</span>
+          </div>
+        </div>
+        <span class="adm-menu-card-caret">&#8250;</span>
+      </button>
     </div>
   `;
 
-  const savePkgsToDb = async (pkgsList, msg = "ডায়মন্ড অফার আপডেট হয়েছে!") => {
-    const cleaned = pkgsList.map((p, idx) => ({
-      id: String(p.id || `pkg_${Date.now()}_${idx}`),
-      name: String(p.name || "").trim() || `Offer #${idx + 1}`,
-      diamonds: Math.max(0, Math.round(Number(p.diamonds || 0))),
-      price: Math.min(50000, Math.max(10, Math.round(Number(p.price || 10)))),
-      badge: String(p.badge || "").trim()
-    }));
-    await setDoc(doc(db, "app_config", "public"), { diamondPackages: cleaned }, { merge: true });
-    showToast(msg, "success");
-  };
+  document.getElementById("admToggleTopupEnabledBtn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const nextState = !(state.appConfig?.topupEnabled !== false);
+      await setDoc(doc(db, "app_config", "public"), { topupEnabled: nextState }, { merge: true });
+      showToast(
+        nextState ? "ডায়মন্ড টপ-আপ চালু (On) করা হয়েছে!" : "ডায়মন্ড টপ-আপ বন্ধ (Not Available) করা হয়েছে!",
+        "success"
+      );
+      renderAdminView(true);
+    } catch (err) {
+      btn.disabled = false;
+      showToast("স্ট্যাটাস পরিবর্তন ব্যর্থ: " + (err.message || ""), "error");
+    }
+  });
 
-  const saveProdsToDb = async (prodsList, msg = "শপ প্রোডাক্ট আপডেট হয়েছে!") => {
-    const cleaned = prodsList.map((p, idx) => ({
-      id: String(p.id || `sp_${Date.now()}_${idx}`),
-      name: String(p.name || "").trim() || `Product #${idx + 1}`,
-      desc: String(p.desc || "").trim(),
-      price: Math.min(50000, Math.max(10, Math.round(Number(p.price || 10)))),
-      badge: String(p.badge || "").trim()
-    }));
-    await setDoc(doc(db, "app_config", "public"), { shopProducts: cleaned }, { merge: true });
-    showToast(msg, "success");
-  };
+  document.getElementById("admToggleShopEnabledBtn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const nextState = !(state.appConfig?.shopEnabled !== false);
+      await setDoc(doc(db, "app_config", "public"), { shopEnabled: nextState }, { merge: true });
+      showToast(
+        nextState ? "শপ চালু (On) করা হয়েছে!" : "শপ বন্ধ (Not Available) করা হয়েছে!",
+        "success"
+      );
+      renderAdminView(true);
+    } catch (err) {
+      btn.disabled = false;
+      showToast("স্ট্যাটাস পরিবর্তন ব্যর্থ: " + (err.message || ""), "error");
+    }
+  });
+}
+
+function renderAdminTopupPackagesPage(container) {
+  const draftPkgs = getDraftDiamondPackages();
+
+  container.innerHTML = `
+    <div style="margin-bottom:14px;">
+      <button type="button" class="btn btn-emerald btn-full" data-adm-open-page="topup_package_add">+ নতুন ডায়মন্ড অফার যুক্ত করুন</button>
+    </div>
+    <div class="card-surface">
+      <div class="adm-topup-status-bar" style="margin-bottom:6px;">
+        <h3 class="card-title" style="margin:0;">ডায়মন্ড অফার ও মূল্য নিয়ন্ত্রণ (${draftPkgs.length}টি)</h3>
+        ${draftPkgs.length ? `<button type="button" id="admSaveAllPkgsBtn" class="btn btn-emerald btn-xs">সব পরিবর্তন সেভ করুন</button>` : ""}
+      </div>
+      <p class="row-sub">যেকোনো অফারের দাম বাড়াতে/কমাতে, নাম বদলাতে বা আগের অফার ডিলিট করতে নিচের কন্ট্রোল ব্যবহার করুন।</p>
+      <div id="admTopupPkgRows"></div>
+    </div>
+  `;
 
   const renderPkgRows = () => {
     const wrap = document.getElementById("admTopupPkgRows");
     if (!wrap) return;
     if (!draftPkgs.length) {
-      wrap.innerHTML = `<div class="empty-state" style="margin-top:8px;">কোনো ডায়মন্ড অফার নেই। উপর থেকে নতুন অফার যুক্ত করুন।</div>`;
+      wrap.innerHTML = `<div class="empty-state" style="margin-top:8px;">কোনো ডায়মন্ড অফার নেই। উপরের বাটন থেকে নতুন অফার যুক্ত করুন।</div>`;
       return;
     }
     wrap.innerHTML = draftPkgs
@@ -9098,11 +12173,162 @@ function renderAdminTopupSettings(container) {
       .join("");
   };
 
+  renderPkgRows();
+
+  document.getElementById("admTopupPkgRows")?.addEventListener("input", (e) => {
+    const idx = Number(e.target.dataset.pidx);
+    if (Number.isNaN(idx) || !draftPkgs[idx]) return;
+    if (e.target.classList.contains("adm-pkg-name")) draftPkgs[idx].name = e.target.value;
+    else if (e.target.classList.contains("adm-pkg-price")) draftPkgs[idx].price = Number(e.target.value || 10);
+    else if (e.target.classList.contains("adm-pkg-badge")) draftPkgs[idx].badge = e.target.value;
+  });
+
+  document.getElementById("admTopupPkgRows")?.addEventListener("click", async (e) => {
+    const stepBtn = e.target.closest(".adm-pkg-step");
+    if (stepBtn) {
+      const idx = Number(stepBtn.dataset.pidx);
+      const delta = Number(stepBtn.dataset.step || 0);
+      if (Number.isNaN(idx) || !draftPkgs[idx]) return;
+      const nextPrice = Math.min(50000, Math.max(10, Math.round(Number(draftPkgs[idx].price || 10) + delta)));
+      draftPkgs[idx].price = nextPrice;
+      const priceInput = document.querySelector(`.adm-pkg-price[data-pidx="${idx}"]`);
+      if (priceInput) priceInput.value = nextPrice;
+      return;
+    }
+
+    const saveBtn = e.target.closest(".adm-pkg-save");
+    if (saveBtn) {
+      const idx = Number(saveBtn.dataset.pidx);
+      if (Number.isNaN(idx) || !draftPkgs[idx]) return;
+      if (!String(draftPkgs[idx].name || "").trim()) return showToast("অফারের নাম খালি রাখা যাবে না।", "warning");
+      const pVal = Number(draftPkgs[idx].price);
+      if (!Number.isFinite(pVal) || pVal < 10 || pVal > 50000) {
+        return showToast("মূল্য ৳১০ থেকে ৳৫০,০০০-এর মধ্যে হতে হবে।", "warning");
+      }
+      saveBtn.disabled = true;
+      try {
+        await saveDiamondPkgsToDb(draftPkgs, `${draftPkgs[idx].name} (৳${Math.round(pVal)}) সেভ হয়েছে!`);
+      } catch (err) {
+        showToast("সেভ করতে সমস্যা: " + (err.message || ""), "error");
+      } finally {
+        saveBtn.disabled = false;
+      }
+      return;
+    }
+
+    const delBtn = e.target.closest(".adm-pkg-del");
+    if (delBtn) {
+      const idx = Number(delBtn.dataset.pidx);
+      if (Number.isNaN(idx) || !draftPkgs[idx]) return;
+      const backup = [...draftPkgs];
+      draftPkgs.splice(idx, 1);
+      delBtn.disabled = true;
+      try {
+        await saveDiamondPkgsToDb(draftPkgs, "অফার ডিলিট হয়েছে!");
+        renderPkgRows();
+      } catch (err) {
+        draftPkgs.splice(0, draftPkgs.length, ...backup);
+        showToast("ডিলিট করতে সমস্যা: " + (err.message || ""), "error");
+      } finally {
+        delBtn.disabled = false;
+      }
+    }
+  });
+
+  document.getElementById("admSaveAllPkgsBtn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    for (const p of draftPkgs) {
+      if (!String(p.name || "").trim()) return showToast("সব অফারের নাম লিখুন।", "warning");
+      if (!Number.isFinite(Number(p.price)) || Number(p.price) < 10 || Number(p.price) > 50000) {
+        return showToast("সব অফারের মূল্য ৳১০ থেকে ৳৫০,০০০-এর মধ্যে হতে হবে।", "warning");
+      }
+    }
+    btn.disabled = true;
+    try {
+      await saveDiamondPkgsToDb(draftPkgs, "সব ডায়মন্ড অফারের মূল্য ও তথ্য সেভ হয়েছে!");
+      renderAdminView(true);
+    } catch (err) {
+      showToast("সেভ করতে সমস্যা: " + (err.message || ""), "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+function renderAdminTopupPackageAddPage(container) {
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">নতুন ডায়মন্ড অফার যুক্ত করুন</h3>
+      <form id="admAddDiamondPkgForm" class="stack-form">
+        <div class="form-grid-2">
+          <div class="form-group"><label>অফারের নাম</label><input id="admNewPkgName" required placeholder="যেমন: 355 Diamonds / Weekly" /></div>
+          <div class="form-group"><label>মূল্য (৳) [সর্বনিম্ন ১০]</label><input id="admNewPkgPrice" type="number" min="10" max="50000" required placeholder="যেমন: 245" /></div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group"><label>ডায়মন্ড সংখ্যা (ঐচ্ছিক)</label><input id="admNewPkgDiamonds" type="number" min="0" max="100000" placeholder="যেমন: 355" /></div>
+          <div class="form-group"><label>ব্যাজ / ট্যাগ (ঐচ্ছিক)</label><input id="admNewPkgBadge" placeholder="যেমন: Popular / Hot / Best Value" /></div>
+        </div>
+        <div class="admin-btn-row">
+          <button type="submit" class="btn btn-primary" style="flex:1;">+ নতুন অফার যুক্ত করুন</button>
+          <button type="button" id="admCancelAddPkgBtn" class="btn btn-outline">বাতিল</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  document.getElementById("admCancelAddPkgBtn")?.addEventListener("click", () => popAdminPage());
+  document.getElementById("admAddDiamondPkgForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    const name = document.getElementById("admNewPkgName").value.trim();
+    const price = Math.round(Number(document.getElementById("admNewPkgPrice").value));
+    const diamonds = Math.max(0, Math.round(Number(document.getElementById("admNewPkgDiamonds").value || 0)));
+    const badge = document.getElementById("admNewPkgBadge").value.trim();
+    if (!name) return showToast("অফারের নাম লিখুন।", "warning");
+    if (!Number.isFinite(price) || price < 10 || price > 50000) {
+      return showToast("অফারের মূল্য ৳১০ থেকে ৳৫০,০০০-এর মধ্যে দিন।", "warning");
+    }
+    const draftPkgs = getDraftDiamondPackages();
+    draftPkgs.push({
+      id: `pkg_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      name,
+      diamonds,
+      price,
+      badge
+    });
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await saveDiamondPkgsToDb(draftPkgs, "নতুন ডায়মন্ড অফার যুক্ত হয়েছে!");
+      popAdminPage();
+    } catch (err) {
+      showToast("অফার যুক্ত করতে সমস্যা: " + (err.message || ""), "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
+
+function renderAdminShopProductsPage(container) {
+  const draftProds = getDraftShopProducts();
+
+  container.innerHTML = `
+    <div style="margin-bottom:14px;">
+      <button type="button" class="btn btn-emerald btn-full" data-adm-open-page="shop_product_add">+ নতুন শপ প্রোডাক্ট যুক্ত করুন</button>
+    </div>
+    <div class="card-surface">
+      <div class="adm-topup-status-bar" style="margin-bottom:6px;">
+        <h3 class="card-title" style="margin:0;">শপ প্রোডাক্ট তালিকা ও মূল্য নিয়ন্ত্রণ (${draftProds.length}টি)</h3>
+        ${draftProds.length ? `<button type="button" id="admSaveAllShopBtn" class="btn btn-emerald btn-xs">সব প্রোডাক্ট সেভ করুন</button>` : ""}
+      </div>
+      <div id="admShopProdRows"></div>
+    </div>
+  `;
+
   const renderShopRows = () => {
     const wrap = document.getElementById("admShopProdRows");
     if (!wrap) return;
     if (!draftProds.length) {
-      wrap.innerHTML = `<div class="empty-state" style="margin-top:8px;">কোনো শপ প্রোডাক্ট নেই। উপর থেকে নতুন প্রোডাক্ট যুক্ত করুন।</div>`;
+      wrap.innerHTML = `<div class="empty-state" style="margin-top:8px;">কোনো শপ প্রোডাক্ট নেই। উপরের বাটন থেকে নতুন প্রোডাক্ট যুক্ত করুন।</div>`;
       return;
     }
     wrap.innerHTML = draftProds
@@ -9138,184 +12364,7 @@ function renderAdminTopupSettings(container) {
       .join("");
   };
 
-  renderPkgRows();
   renderShopRows();
-
-  document.getElementById("admToggleTopupEnabledBtn")?.addEventListener("click", async (ev) => {
-    const btn = ev.currentTarget;
-    btn.disabled = true;
-    try {
-      const nextState = !(state.appConfig?.topupEnabled !== false);
-      await setDoc(doc(db, "app_config", "public"), { topupEnabled: nextState }, { merge: true });
-      showToast(
-        nextState ? "ডায়মন্ড টপ-আপ চালু (On) করা হয়েছে!" : "ডায়মন্ড টপ-আপ বন্ধ (Not Available) করা হয়েছে!",
-        "success"
-      );
-      renderAdminView(true);
-    } catch (err) {
-      btn.disabled = false;
-      showToast("স্ট্যাটাস পরিবর্তন ব্যর্থ: " + (err.message || ""), "error");
-    }
-  });
-
-  document.getElementById("admAddDiamondPkgForm")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const submitBtn = e.target.querySelector('button[type="submit"]');
-    const name = document.getElementById("admNewPkgName").value.trim();
-    const price = Math.round(Number(document.getElementById("admNewPkgPrice").value));
-    const diamonds = Math.max(0, Math.round(Number(document.getElementById("admNewPkgDiamonds").value || 0)));
-    const badge = document.getElementById("admNewPkgBadge").value.trim();
-    if (!name) return showToast("অফারের নাম লিখুন।", "warning");
-    if (!Number.isFinite(price) || price < 10 || price > 50000) {
-      return showToast("অফারের মূল্য ৳১০ থেকে ৳৫০,০০০-এর মধ্যে দিন।", "warning");
-    }
-    draftPkgs.push({
-      id: `pkg_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-      name,
-      diamonds,
-      price,
-      badge
-    });
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      await savePkgsToDb(draftPkgs, "নতুন ডায়মন্ড অফার যুক্ত হয়েছে!");
-      e.target.reset();
-      renderAdminView(true);
-    } catch (err) {
-      draftPkgs.pop();
-      showToast("অফার যুক্ত করতে সমস্যা: " + (err.message || ""), "error");
-    } finally {
-      if (submitBtn) submitBtn.disabled = false;
-    }
-  });
-
-  document.getElementById("admTopupPkgRows")?.addEventListener("input", (e) => {
-    const idx = Number(e.target.dataset.pidx);
-    if (Number.isNaN(idx) || !draftPkgs[idx]) return;
-    if (e.target.classList.contains("adm-pkg-name")) draftPkgs[idx].name = e.target.value;
-    else if (e.target.classList.contains("adm-pkg-price")) draftPkgs[idx].price = Number(e.target.value || 10);
-    else if (e.target.classList.contains("adm-pkg-badge")) draftPkgs[idx].badge = e.target.value;
-  });
-
-  document.getElementById("admTopupPkgRows")?.addEventListener("click", async (e) => {
-    const stepBtn = e.target.closest(".adm-pkg-step");
-    if (stepBtn) {
-      const idx = Number(stepBtn.dataset.pidx);
-      const delta = Number(stepBtn.dataset.step || 0);
-      if (Number.isNaN(idx) || !draftPkgs[idx]) return;
-      const nextPrice = Math.min(50000, Math.max(10, Math.round(Number(draftPkgs[idx].price || 10) + delta)));
-      draftPkgs[idx].price = nextPrice;
-      const priceInput = document.querySelector(`.adm-pkg-price[data-pidx="${idx}"]`);
-      if (priceInput) priceInput.value = nextPrice;
-      return;
-    }
-
-    const saveBtn = e.target.closest(".adm-pkg-save");
-    if (saveBtn) {
-      const idx = Number(saveBtn.dataset.pidx);
-      if (Number.isNaN(idx) || !draftPkgs[idx]) return;
-      if (!String(draftPkgs[idx].name || "").trim()) return showToast("অফারের নাম খালি রাখা যাবে না।", "warning");
-      const pVal = Number(draftPkgs[idx].price);
-      if (!Number.isFinite(pVal) || pVal < 10 || pVal > 50000) {
-        return showToast("মূল্য ৳১০ থেকে ৳৫০,০০০-এর মধ্যে হতে হবে।", "warning");
-      }
-      saveBtn.disabled = true;
-      try {
-        await savePkgsToDb(draftPkgs, `${draftPkgs[idx].name} (৳${Math.round(pVal)}) সেভ হয়েছে!`);
-      } catch (err) {
-        showToast("সেভ করতে সমস্যা: " + (err.message || ""), "error");
-      } finally {
-        saveBtn.disabled = false;
-      }
-      return;
-    }
-
-    const delBtn = e.target.closest(".adm-pkg-del");
-    if (delBtn) {
-      const idx = Number(delBtn.dataset.pidx);
-      if (Number.isNaN(idx) || !draftPkgs[idx]) return;
-      const backup = [...draftPkgs];
-      draftPkgs.splice(idx, 1);
-      delBtn.disabled = true;
-      try {
-        await savePkgsToDb(draftPkgs, "অফার ডিলিট হয়েছে!");
-        renderPkgRows();
-      } catch (err) {
-        draftPkgs.splice(0, draftPkgs.length, ...backup);
-        showToast("ডিলিট করতে সমস্যা: " + (err.message || ""), "error");
-      } finally {
-        delBtn.disabled = false;
-      }
-    }
-  });
-
-  document.getElementById("admSaveAllPkgsBtn")?.addEventListener("click", async (ev) => {
-    const btn = ev.currentTarget;
-    for (const p of draftPkgs) {
-      if (!String(p.name || "").trim()) return showToast("সব অফারের নাম লিখুন।", "warning");
-      if (!Number.isFinite(Number(p.price)) || Number(p.price) < 10 || Number(p.price) > 50000) {
-        return showToast("সব অফারের মূল্য ৳১০ থেকে ৳৫০,০০০-এর মধ্যে হতে হবে।", "warning");
-      }
-    }
-    btn.disabled = true;
-    try {
-      await savePkgsToDb(draftPkgs, "সব ডায়মন্ড অফারের মূল্য ও তথ্য সেভ হয়েছে!");
-      renderAdminView(true);
-    } catch (err) {
-      showToast("সেভ করতে সমস্যা: " + (err.message || ""), "error");
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  // Shop Admin Handlers
-  document.getElementById("admToggleShopEnabledBtn")?.addEventListener("click", async (ev) => {
-    const btn = ev.currentTarget;
-    btn.disabled = true;
-    try {
-      const nextState = !(state.appConfig?.shopEnabled !== false);
-      await setDoc(doc(db, "app_config", "public"), { shopEnabled: nextState }, { merge: true });
-      showToast(
-        nextState ? "শপ চালু (On) করা হয়েছে!" : "শপ বন্ধ (Not Available) করা হয়েছে!",
-        "success"
-      );
-      renderAdminView(true);
-    } catch (err) {
-      btn.disabled = false;
-      showToast("স্ট্যাটাস পরিবর্তন ব্যর্থ: " + (err.message || ""), "error");
-    }
-  });
-
-  document.getElementById("admAddShopProdForm")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const submitBtn = e.target.querySelector('button[type="submit"]');
-    const name = document.getElementById("admNewShopName").value.trim();
-    const price = Math.round(Number(document.getElementById("admNewShopPrice").value));
-    const desc = document.getElementById("admNewShopDesc").value.trim();
-    const badge = document.getElementById("admNewShopBadge").value.trim();
-    if (!name) return showToast("প্রোডাক্টের নাম লিখুন।", "warning");
-    if (!Number.isFinite(price) || price < 10 || price > 50000) {
-      return showToast("মূল্য ৳১০ থেকে ৳৫০,০০০-এর মধ্যে দিন।", "warning");
-    }
-    draftProds.push({
-      id: `sp_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-      name,
-      desc,
-      price,
-      badge
-    });
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      await saveProdsToDb(draftProds, "নতুন শপ প্রোডাক্ট যুক্ত হয়েছে!");
-      e.target.reset();
-      renderAdminView(true);
-    } catch (err) {
-      draftProds.pop();
-      showToast("প্রোডাক্ট যুক্ত করতে সমস্যা: " + (err.message || ""), "error");
-    } finally {
-      if (submitBtn) submitBtn.disabled = false;
-    }
-  });
 
   document.getElementById("admShopProdRows")?.addEventListener("input", (e) => {
     const idx = Number(e.target.dataset.sidx);
@@ -9349,7 +12398,7 @@ function renderAdminTopupSettings(container) {
       }
       saveBtn.disabled = true;
       try {
-        await saveProdsToDb(draftProds, `${draftProds[idx].name} (৳${Math.round(pVal)}) সেভ হয়েছে!`);
+        await saveShopProdsToDb(draftProds, `${draftProds[idx].name} (৳${Math.round(pVal)}) সেভ হয়েছে!`);
       } catch (err) {
         showToast("সেভ করতে সমস্যা: " + (err.message || ""), "error");
       } finally {
@@ -9366,7 +12415,7 @@ function renderAdminTopupSettings(container) {
       draftProds.splice(idx, 1);
       delBtn.disabled = true;
       try {
-        await saveProdsToDb(draftProds, "প্রোডাক্ট ডিলিট হয়েছে!");
+        await saveShopProdsToDb(draftProds, "প্রোডাক্ট ডিলিট হয়েছে!");
         renderShopRows();
       } catch (err) {
         draftProds.splice(0, draftProds.length, ...backup);
@@ -9387,12 +12436,65 @@ function renderAdminTopupSettings(container) {
     }
     btn.disabled = true;
     try {
-      await saveProdsToDb(draftProds, "সব শপ প্রোডাক্ট সেভ হয়েছে!");
+      await saveShopProdsToDb(draftProds, "সব শপ প্রোডাক্ট সেভ হয়েছে!");
       renderAdminView(true);
     } catch (err) {
       showToast("সেভ করতে সমস্যা: " + (err.message || ""), "error");
     } finally {
       btn.disabled = false;
+    }
+  });
+}
+
+function renderAdminShopProductAddPage(container) {
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">নতুন শপ প্রোডাক্ট যুক্ত করুন</h3>
+      <form id="admAddShopProdForm" class="stack-form">
+        <div class="form-grid-2">
+          <div class="form-group"><label>প্রোডাক্টের নাম</label><input id="admNewShopName" required placeholder="যেমন: Level Up Pass" /></div>
+          <div class="form-group"><label>মূল্য (৳) [সর্বনিম্ন ১০]</label><input id="admNewShopPrice" type="number" min="10" max="50000" required placeholder="যেমন: 190" /></div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group"><label>সংক্ষিপ্ত বিবরণ (ঐচ্ছিক)</label><input id="admNewShopDesc" placeholder="যেমন: সব লেভেল ডায়মন্ড প্যাক" /></div>
+          <div class="form-group"><label>ব্যাজ / ট্যাগ (ঐচ্ছিক)</label><input id="admNewShopBadge" placeholder="যেমন: Popular / Hot" /></div>
+        </div>
+        <div class="admin-btn-row">
+          <button type="submit" class="btn btn-primary" style="flex:1;">+ নতুন শপ প্রোডাক্ট যুক্ত করুন</button>
+          <button type="button" id="admCancelAddShopBtn" class="btn btn-outline">বাতিল</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  document.getElementById("admCancelAddShopBtn")?.addEventListener("click", () => popAdminPage());
+  document.getElementById("admAddShopProdForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    const name = document.getElementById("admNewShopName").value.trim();
+    const price = Math.round(Number(document.getElementById("admNewShopPrice").value));
+    const desc = document.getElementById("admNewShopDesc").value.trim();
+    const badge = document.getElementById("admNewShopBadge").value.trim();
+    if (!name) return showToast("প্রোডাক্টের নাম লিখুন।", "warning");
+    if (!Number.isFinite(price) || price < 10 || price > 50000) {
+      return showToast("মূল্য ৳১০ থেকে ৳৫০,০০০-এর মধ্যে দিন।", "warning");
+    }
+    const draftProds = getDraftShopProducts();
+    draftProds.push({
+      id: `sp_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      name,
+      desc,
+      price,
+      badge
+    });
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await saveShopProdsToDb(draftProds, "নতুন শপ প্রোডাক্ট যুক্ত হয়েছে!");
+      popAdminPage();
+    } catch (err) {
+      showToast("প্রোডাক্ট যুক্ত করতে সমস্যা: " + (err.message || ""), "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 }
@@ -9812,62 +12914,67 @@ function renderAdminDisputes(container) {
     .join("");
 }
 
-function openAdminCategoryModal(cat = null) {
+function renderAdminCategoryFormPage(container, catId = "new") {
+  const isNew = !catId || catId === "new";
+  const cat = isNew ? null : state.categories.find((c) => c.id === catId);
+  if (!isNew && !cat) {
+    container.innerHTML = `<div class="empty-state">ক্যাটাগরিটি পাওয়া যায়নি।</div>`;
+    return;
+  }
   const isEdit = Boolean(cat && cat.id);
   const nextOrder = state.categories.reduce((mx, c) => Math.max(mx, Number(c.order || 0)), 0) + 1;
-  document.getElementById("infoModalTitle").textContent = isEdit
-    ? `ক্যাটাগরি এডিট: ${cat.name || ""}`
-    : "নতুন ক্যাটাগরি যোগ করুন (Add New)";
 
-  document.getElementById("infoModalBody").innerHTML = `
-    <form id="admCatForm" class="stack-form">
-      <input type="hidden" id="admCatEditId" value="${esc(isEdit ? cat.id : "")}" />
-      <div class="form-group">
-        <label for="admCatName">ক্যাটাগরির নাম</label>
-        <input id="admCatName" type="text" required maxlength="60" placeholder="যেমন: CLASH SQUAD 4v4" value="${esc(isEdit ? cat.name || "" : "")}" />
-      </div>
-      <div class="form-group">
-        <label for="admCatSub">সাবটাইটেল</label>
-        <input id="admCatSub" type="text" maxlength="120" placeholder="ফ্রি ফায়ার | কাস্টম রুম" value="${esc(isEdit ? cat.subtitle || "" : "")}" />
-      </div>
-      <div class="form-group">
-        <label for="admCatImg">ক্যাটাগরি ছবি (URL বা ফাইল)</label>
-        <input id="admCatImg" type="text" placeholder="https://... বা ./cat-br.jpg" value="${esc(isEdit ? cat.imageUrl || "./cat-br.jpg" : "./cat-br.jpg")}" />
-        <input type="hidden" id="admCatImgData" value="" />
-        <div class="adm-img-upload-row">
-          <img id="admCatImgPreview" class="adm-img-preview-thumb" src="${esc(isEdit ? cat.imageUrl || "./cat-br.jpg" : "./cat-br.jpg")}" alt="Preview" referrerpolicy="no-referrer" />
-          <label class="btn btn-sky btn-xs" for="admCatImgFile" style="cursor:pointer;">ফাইল থেকে ছবি</label>
-          <input id="admCatImgFile" type="file" accept="image/*" class="hidden" />
-          <button type="button" id="admCatImgClear" class="btn btn-outline btn-xs hidden">রিসেট</button>
-        </div>
-        <span class="adm-img-size-hint">রেকমেন্ডেড সাইজ: 800×500 px বা 1280×800 px (16:10)</span>
-        <div class="adm-cat-preset-row">
-          <button type="button" class="adm-cat-preset-btn" data-cat-img-preset="./cat-br.jpg"><img src="./cat-br.jpg" alt="BR" />BR</button>
-          <button type="button" class="adm-cat-preset-btn" data-cat-img-preset="./cat-cs.jpg"><img src="./cat-cs.jpg" alt="CS" />CS</button>
-          <button type="button" class="adm-cat-preset-btn" data-cat-img-preset="./cat-lonewolf.jpg"><img src="./cat-lonewolf.jpg" alt="LW" />Lone Wolf</button>
-        </div>
-      </div>
-      <div class="form-grid-2">
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">${isEdit ? `ক্যাটাগরি এডিট: ${esc(cat.name || "")}` : "নতুন ক্যাটাগরি যোগ করুন"}</h3>
+      <form id="admCatForm" class="stack-form">
+        <input type="hidden" id="admCatEditId" value="${esc(isEdit ? cat.id : "")}" />
         <div class="form-group">
-          <label for="admCatOrder">ক্রম (Order)</label>
-          <input id="admCatOrder" type="number" min="1" max="999" required value="${isEdit ? Number(cat.order || 1) : nextOrder}" />
+          <label for="admCatName">ক্যাটাগরির নাম</label>
+          <input id="admCatName" type="text" required maxlength="60" placeholder="যেমন: CLASH SQUAD 4v4" value="${esc(isEdit ? cat.name || "" : "")}" />
         </div>
         <div class="form-group">
-          <label for="admCatActive">স্ট্যাটাস</label>
-          <select id="admCatActive">
-            <option value="true" ${!isEdit || cat.active !== false ? "selected" : ""}>Active (হোমে দেখাবে)</option>
-            <option value="false" ${isEdit && cat.active === false ? "selected" : ""}>Hidden (লুকানো)</option>
-          </select>
+          <label for="admCatSub">সাবটাইটেল</label>
+          <input id="admCatSub" type="text" maxlength="120" placeholder="ফ্রি ফায়ার | কাস্টম রুম" value="${esc(isEdit ? cat.subtitle || "" : "")}" />
         </div>
-      </div>
-      <div class="admin-btn-row" style="margin-top:4px;justify-content:space-between;">
-        <button type="submit" class="btn btn-primary" style="flex:1;">${isEdit ? "পরিবর্তন সেভ করুন" : "+ ক্যাটাগরি যোগ করুন"}</button>
-        ${isEdit ? `<button type="button" id="admCatModalDelBtn" class="btn btn-danger" data-confirm="0">ডিলিট করুন</button>` : ""}
-      </div>
-    </form>
+        <div class="form-group">
+          <label for="admCatImg">ক্যাটাগরি ছবি (URL বা ফাইল)</label>
+          <input id="admCatImg" type="text" placeholder="https://... বা ./cat-br.jpg" value="${esc(isEdit ? cat.imageUrl || "./cat-br.jpg" : "./cat-br.jpg")}" />
+          <input type="hidden" id="admCatImgData" value="" />
+          <div class="adm-img-upload-row">
+            <img id="admCatImgPreview" class="adm-img-preview-thumb" src="${esc(isEdit ? cat.imageUrl || "./cat-br.jpg" : "./cat-br.jpg")}" alt="Preview" referrerpolicy="no-referrer" />
+            <label class="btn btn-sky btn-xs" for="admCatImgFile" style="cursor:pointer;">ফাইল থেকে ছবি</label>
+            <input id="admCatImgFile" type="file" accept="image/*" class="hidden" />
+            <button type="button" id="admCatImgClear" class="btn btn-outline btn-xs hidden">রিসেট</button>
+          </div>
+          <span class="adm-img-size-hint">রেকমেন্ডেড সাইজ: 800×500 px বা 1280×800 px (16:10)</span>
+          <div class="adm-cat-preset-row">
+            <button type="button" class="adm-cat-preset-btn" data-cat-img-preset="./cat-br.jpg"><img src="./cat-br.jpg" alt="BR" />BR</button>
+            <button type="button" class="adm-cat-preset-btn" data-cat-img-preset="./cat-cs.jpg"><img src="./cat-cs.jpg" alt="CS" />CS</button>
+            <button type="button" class="adm-cat-preset-btn" data-cat-img-preset="./cat-lonewolf.jpg"><img src="./cat-lonewolf.jpg" alt="LW" />Lone Wolf</button>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="admCatOrder">ক্রম (Order)</label>
+            <input id="admCatOrder" type="number" min="1" max="999" required value="${isEdit ? Number(cat.order || 1) : nextOrder}" />
+          </div>
+          <div class="form-group">
+            <label for="admCatActive">স্ট্যাটাস</label>
+            <select id="admCatActive">
+              <option value="true" ${!isEdit || cat.active !== false ? "selected" : ""}>Active (হোমে দেখাবে)</option>
+              <option value="false" ${isEdit && cat.active === false ? "selected" : ""}>Hidden (লুকানো)</option>
+            </select>
+          </div>
+        </div>
+        <div class="admin-btn-row" style="margin-top:4px;justify-content:space-between;">
+          <button type="submit" class="btn btn-primary" style="flex:1;">${isEdit ? "পরিবর্তন সেভ করুন" : "+ ক্যাটাগরি যোগ করুন"}</button>
+          ${isEdit ? `<button type="button" id="admCatModalDelBtn" class="btn btn-danger" data-confirm="0">ডিলিট করুন</button>` : ""}
+          <button type="button" id="admCatCancelBtn" class="btn btn-outline">বাতিল</button>
+        </div>
+      </form>
+    </div>
   `;
-
-  openModal("infoModal");
 
   wireAdminMediaField({
     urlInputId: "admCatImg",
@@ -9889,7 +12996,7 @@ function openAdminCategoryModal(cat = null) {
     "./cat-br.jpg"
   );
 
-  document.querySelectorAll("[data-cat-img-preset]").forEach((btn) => {
+  container.querySelectorAll("[data-cat-img-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
       populateAdminMediaField(
         "admCatImg",
@@ -9902,7 +13009,9 @@ function openAdminCategoryModal(cat = null) {
     });
   });
 
-  document.getElementById("admCatForm").addEventListener("submit", async (e) => {
+  document.getElementById("admCatCancelBtn")?.addEventListener("click", () => popAdminPage());
+
+  document.getElementById("admCatForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const editId = document.getElementById("admCatEditId").value;
@@ -9925,9 +13034,8 @@ function openAdminCategoryModal(cat = null) {
         },
         { merge: true }
       );
-      closeModal("infoModal");
       showToast(editId ? "ক্যাটাগরি আপডেট হয়েছে!" : "নতুন ক্যাটাগরি যোগ হয়েছে!", "success");
-      renderAdminView(true);
+      popAdminPage();
     } catch (err) {
       showToast("ক্যাটাগরি সেভ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
     } finally {
@@ -9946,9 +13054,8 @@ function openAdminCategoryModal(cat = null) {
       delBtn.disabled = true;
       try {
         await deleteDoc(doc(db, "categories", cat.id));
-        closeModal("infoModal");
         showToast("ক্যাটাগরি ডিলিট হয়েছে।", "info");
-        renderAdminView(true);
+        popAdminPage();
       } catch (err) {
         showToast("ক্যাটাগরি ডিলিট ব্যর্থ: " + (err.message || ""), "error");
         delBtn.disabled = false;
@@ -9959,7 +13066,7 @@ function openAdminCategoryModal(cat = null) {
 
 function renderAdminCategories(container) {
   container.innerHTML = `
-    <p class="row-sub" style="margin-bottom:10px;">নতুন যোগ করতে <strong>Add New</strong>-এ এবং এডিট বা ডিলিট করতে যেকোনো ক্যাটাগরি কার্ডের উপর ক্লিক করুন।</p>
+    <p class="row-sub" style="margin-bottom:10px;">হোম ও ম্যাচ সেকশনের গেম ক্যাটাগরিগুলো যোগ, পরিবর্তন বা হাইড করুন।</p>
     <div class="category-grid adm-cat-grid">
       <button type="button" class="category-card adm-cat-add-card" data-adm-cat-open="new">
         <span class="adm-cat-add-plus" aria-hidden="true">
@@ -9991,185 +13098,79 @@ function renderAdminCategories(container) {
 }
 
 function renderAdminContent(container) {
-  const cfg = state.appConfig;
+  const cfg = state.appConfig || DEFAULT_APP_CONFIG;
   const popups = cfg.popups || [];
   const banners = cfg.banners || [];
-  const openKey = state.adminContentAccordion;
-  const chevronSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" class="adm-accordion-chevron" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6"/></svg>`;
+  const noticeStatus = cfg.notice?.active !== false ? "Active" : "Hidden";
 
   container.innerHTML = `
-    <div class="adm-accordion-list">
-      <div class="adm-accordion-item ${openKey === "notice" ? "is-open" : ""}" data-adm-acc-item="content:notice">
-        <button type="button" class="adm-accordion-btn" data-adm-accordion="content:notice">
-          <span class="adm-accordion-title">স্ক্রলিং মারকিউ নোটিশ বার</span>
-          ${chevronSvg}
-        </button>
-        <div class="adm-accordion-body">
-          <div class="card-surface">
-            <form id="admNoticeForm" class="stack-form">
-              <div class="form-grid-2">
-                <div class="form-group">
-                  <label>নোটিশ ক্যাটাগরি</label>
-                  <select id="admNoticeCat">
-                    <option value="urgent" ${cfg.notice?.category === "urgent" ? "selected" : ""}>জরুরি নোটিশ</option>
-                    <option value="warning" ${cfg.notice?.category === "warning" ? "selected" : ""}>সতর্ক বার্তা</option>
-                    <option value="general" ${cfg.notice?.category === "general" ? "selected" : ""}>সাধারণ নোটিশ</option>
-                  </select>
-                </div>
-                <div class="form-group">
-                  <label>স্ট্যাটাস</label>
-                  <select id="admNoticeActive">
-                    <option value="true" ${cfg.notice?.active !== false ? "selected" : ""}>দেখানো হবে (Active)</option>
-                    <option value="false" ${cfg.notice?.active === false ? "selected" : ""}>বন্ধ (Hidden)</option>
-                  </select>
-                </div>
-              </div>
-              <div class="form-group"><label>নোটিশ লেখা</label><textarea id="admNoticeText">${esc(cfg.notice?.text || "")}</textarea></div>
-              <button type="submit" class="btn btn-primary">নোটিশ আপডেট করুন</button>
-            </form>
+    <div class="adm-menu-stack">
+      <button type="button" class="adm-menu-card" data-adm-open-page="content_notice">
+        <div class="adm-menu-card-left">
+          <span class="adm-menu-card-icon" aria-hidden="true">📢</span>
+          <div class="adm-menu-card-copy">
+            <strong>স্ক্রলিং মারকিউ নোটিশ বার</strong>
+            <span>স্ট্যাটাস: ${noticeStatus} · হোম স্ক্রিন টপ নোটিশ পরিবর্তন করুন</span>
           </div>
         </div>
-      </div>
+        <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
+      </button>
 
-      <div class="adm-accordion-item ${openKey === "popup" ? "is-open" : ""}" data-adm-acc-item="content:popup">
-        <button type="button" class="adm-accordion-btn" data-adm-accordion="content:popup">
-          <span class="adm-accordion-title">ইন-অ্যাপ পপআপ বার্তা (লিংক যোগ/এডিট)</span>
-          ${chevronSvg}
-        </button>
-        <div class="adm-accordion-body">
-          <div class="card-surface">
-            <form id="admAddPopupForm" class="stack-form">
-              <input type="hidden" id="admPopEditIdx" value="" />
-              <div class="form-grid-2">
-                <div class="form-group"><label>ব্যাজ (যেমন: ঘোষণা)</label><input id="admPopBadge" required value="ঘোষণা" /></div>
-                <div class="form-group"><label>শিরোনাম</label><input id="admPopTitle" required placeholder="পপআপ টাইটেল" /></div>
-              </div>
-              <div class="form-grid-2">
-                <div class="form-group">
-                  <label>পপআপ ছবি (URL বা ফাইল)</label>
-                  <input id="admPopImg" value="./popup-rules.jpg" placeholder="https://... বা ./popup-rules.jpg" />
-                  <input type="hidden" id="admPopImgData" value="" />
-                  <div class="adm-img-upload-row">
-                    <img id="admPopImgPreview" class="adm-img-preview-thumb" src="./popup-rules.jpg" alt="Preview" referrerpolicy="no-referrer" />
-                    <label class="btn btn-sky btn-xs" for="admPopImgFile" style="cursor:pointer;">ফাইল থেকে ছবি</label>
-                    <input id="admPopImgFile" type="file" accept="image/*" class="hidden" />
-                    <button type="button" id="admPopImgClear" class="btn btn-outline btn-xs hidden">রিসেট</button>
-                  </div>
-                  <span class="adm-img-size-hint">রেকমেন্ডেড সাইজ: 1280×720 px (16:9)</span>
-                </div>
-                <div class="form-group"><label>বাটন লেখা</label><input id="admPopCta" value="ম্যাচ দেখুন" /></div>
-              </div>
-              <div class="form-grid-2">
-                <div class="form-group"><label>পপআপ লিংক URL (ঐচ্ছিক)</label><input id="admPopLinkUrl" placeholder="https://t.me/... বা যেকোনো লিংক" /></div>
-                <div class="form-group">
-                  <label>অ্যাপের ভেতরের ট্যাব (লিংক না দিলে)</label>
-                  <select id="admPopCtaTab">
-                    ${buildInAppActionOptionsHtml("matches")}
-                  </select>
-                </div>
-              </div>
-              <div class="form-group hidden" id="admPopCatGroup">
-                <label for="admPopCatId">নির্দিষ্ট ক্যাটাগরি বেছে নিন</label>
-                <select id="admPopCatId">
-                  ${buildCategorySelectOptionsHtml("")}
-                </select>
-              </div>
-              <div class="form-group"><label>বিস্তারিত বার্তা</label><textarea id="admPopMsg" required placeholder="নিয়ম বা ঘোষণার বিস্তারিত"></textarea></div>
-              <div class="admin-btn-row">
-                <button type="submit" id="admPopSubmitBtn" class="btn btn-primary">নতুন পপআপ স্লাইড যোগ করুন</button>
-                <button type="button" id="admPopCancelEdit" class="btn btn-outline hidden">রিসেট</button>
-              </div>
-            </form>
-            <div style="margin-top:12px;">
-              ${popups
-                .map(
-                  (p, idx) => `
-                <div class="history-row" style="margin-bottom:8px;gap:10px;align-items:center;">
-                  <div style="min-width:0;flex:1;">
-                    <strong>${esc(p.title)}</strong>
-                    <p class="row-sub" style="word-break:break-all;">${esc(p.badge || "ঘোষণা")} · ${p.linkUrl ? `লিংক: ${esc(p.linkUrl)}` : `অ্যাপ ট্যাব: ${esc(formatInAppActionSummary(p.ctaTab, p.ctaCatId))}`}</p>
-                  </div>
-                  <div class="admin-btn-row" style="margin:0;">
-                    <button type="button" class="btn btn-sky btn-xs" data-adm-edit-popup="${idx}">এডিট / লিংক</button>
-                    <button type="button" class="btn btn-danger btn-xs" data-adm-del-popup="${idx}">বাদ দিন</button>
-                  </div>
-                </div>`
-                )
-                .join("")}
-            </div>
+      <button type="button" class="adm-menu-card" data-adm-open-page="content_popup">
+        <div class="adm-menu-card-left">
+          <span class="adm-menu-card-icon" aria-hidden="true">🪟</span>
+          <div class="adm-menu-card-copy">
+            <strong>ইন-অ্যাপ পপআপ বার্তা</strong>
+            <span>${popups.length}টি পপআপ স্লাইড · লিংক বা অ্যাপ ট্যাব সেট করুন</span>
           </div>
         </div>
-      </div>
+        <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
+      </button>
 
-      <div class="adm-accordion-item ${openKey === "banner" ? "is-open" : ""}" data-adm-acc-item="content:banner">
-        <button type="button" class="adm-accordion-btn" data-adm-accordion="content:banner">
-          <span class="adm-accordion-title">হিরো স্লাইডার ব্যানার (লিংক যোগ/এডিট)</span>
-          ${chevronSvg}
-        </button>
-        <div class="adm-accordion-body">
-          <div class="card-surface">
-            <form id="admAddBannerForm" class="stack-form">
-              <input type="hidden" id="admBanEditIdx" value="" />
-              <div class="form-grid-2">
-                <div class="form-group">
-                  <label>ব্যানার ছবি (URL বা ফাইল)</label>
-                  <input id="admBanImg" value="./hero-arena.jpg" placeholder="https://... বা ./hero-arena.jpg" />
-                  <input type="hidden" id="admBanImgData" value="" />
-                  <div class="adm-img-upload-row">
-                    <img id="admBanImgPreview" class="adm-img-preview-thumb" src="./hero-arena.jpg" alt="Preview" referrerpolicy="no-referrer" />
-                    <label class="btn btn-sky btn-xs" for="admBanImgFile" style="cursor:pointer;">ফাইল থেকে ছবি</label>
-                    <input id="admBanImgFile" type="file" accept="image/*" class="hidden" />
-                    <button type="button" id="admBanImgClear" class="btn btn-outline btn-xs hidden">রিসেট</button>
-                  </div>
-                  <span class="adm-img-size-hint">রেকমেন্ডেড সাইজ: 1280×560 px (16:7)</span>
-                </div>
-                <div class="form-group"><label>টাইটেল</label><input id="admBanTitle" required placeholder="টুর্নামেন্ট শিরোনাম" /></div>
-              </div>
-              <div class="form-group"><label>সাবটাইটেল</label><input id="admBanSub" placeholder="সংক্ষিপ্ত বিবরণ" /></div>
-              <div class="form-grid-2">
-                <div class="form-group"><label>ব্যানার লিংক URL (ঐচ্ছিক)</label><input id="admBanLinkUrl" placeholder="https://t.me/... বা যেকোনো লিংক" /></div>
-                <div class="form-group">
-                  <label>অ্যাপের ভেতরের ট্যাব (লিংক না দিলে)</label>
-                  <select id="admBanLinkTab">
-                    ${buildInAppActionOptionsHtml("matches")}
-                  </select>
-                </div>
-              </div>
-              <div class="form-group hidden" id="admBanCatGroup">
-                <label for="admBanCatId">নির্দিষ্ট ক্যাটাগরি বেছে নিন</label>
-                <select id="admBanCatId">
-                  ${buildCategorySelectOptionsHtml("")}
-                </select>
-              </div>
-              <div class="admin-btn-row">
-                <button type="submit" id="admBanSubmitBtn" class="btn btn-primary">স্লাইডারে ব্যানার যোগ করুন</button>
-                <button type="button" id="admBanCancelEdit" class="btn btn-outline hidden">রিসেট</button>
-              </div>
-            </form>
-            <div style="margin-top:12px;">
-              ${banners
-                .map(
-                  (b, idx) => `
-                <div class="history-row" style="margin-bottom:8px;gap:10px;align-items:center;">
-                  <div style="min-width:0;flex:1;">
-                    <strong>${esc(b.title)}</strong>
-                    <p class="row-sub" style="word-break:break-all;">${b.linkUrl ? `লিংক: ${esc(b.linkUrl)}` : `অ্যাপ ট্যাব: ${esc(formatInAppActionSummary(b.linkTab, b.linkCatId))}`}</p>
-                  </div>
-                  <div class="admin-btn-row" style="margin:0;">
-                    <button type="button" class="btn btn-sky btn-xs" data-adm-edit-banner="${idx}">এডিট / লিংক</button>
-                    <button type="button" class="btn btn-danger btn-xs" data-adm-del-banner="${idx}">বাদ দিন</button>
-                  </div>
-                </div>`
-                )
-                .join("")}
-            </div>
+      <button type="button" class="adm-menu-card" data-adm-open-page="content_banner">
+        <div class="adm-menu-card-left">
+          <span class="adm-menu-card-icon" aria-hidden="true">🖼️</span>
+          <div class="adm-menu-card-copy">
+            <strong>হিরো স্লাইডার ব্যানার</strong>
+            <span>${banners.length}টি ব্যানার · ছবি, শিরোনাম ও লিংক সেট করুন</span>
           </div>
         </div>
-      </div>
+        <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
+      </button>
+    </div>
+  `;
+}
+
+function renderAdminContentNoticePage(container) {
+  const cfg = state.appConfig || DEFAULT_APP_CONFIG;
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">স্ক্রলিং মারকিউ নোটিশ বার</h3>
+      <form id="admNoticeForm" class="stack-form">
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label>নোটিশ ক্যাটাগরি</label>
+            <select id="admNoticeCat">
+              <option value="urgent" ${cfg.notice?.category === "urgent" ? "selected" : ""}>জরুরি নোটিশ</option>
+              <option value="warning" ${cfg.notice?.category === "warning" ? "selected" : ""}>সতর্ক বার্তা</option>
+              <option value="general" ${cfg.notice?.category === "general" ? "selected" : ""}>সাধারণ নোটিশ</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>স্ট্যাটাস</label>
+            <select id="admNoticeActive">
+              <option value="true" ${cfg.notice?.active !== false ? "selected" : ""}>দেখানো হবে (Active)</option>
+              <option value="false" ${cfg.notice?.active === false ? "selected" : ""}>বন্ধ (Hidden)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group"><label>নোটিশ লেখা</label><textarea id="admNoticeText" rows="4">${esc(cfg.notice?.text || "")}</textarea></div>
+        <button type="submit" class="btn btn-primary btn-full">নোটিশ আপডেট করুন</button>
+      </form>
     </div>
   `;
 
-  document.getElementById("admNoticeForm").addEventListener("submit", async (e) => {
+  document.getElementById("admNoticeForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const noticeCat = document.getElementById("admNoticeCat").value;
@@ -10202,6 +13203,92 @@ function renderAdminContent(container) {
       if (submitBtn) submitBtn.disabled = false;
     }
   });
+}
+
+function renderAdminContentPopupPage(container) {
+  const popups = state.appConfig?.popups || [];
+  container.innerHTML = `
+    <div style="margin-bottom:14px;">
+      <button type="button" class="btn btn-emerald btn-full" data-adm-add-popup-btn="1">+ নতুন পপআপ স্লাইড যোগ করুন</button>
+    </div>
+    <div class="card-surface">
+      <h3 class="card-title">বর্তমান পপআপ স্লাইড (${popups.length}টি)</h3>
+      ${
+        popups.length
+          ? popups
+              .map(
+                (p, idx) => `
+          <div class="history-row" style="margin-bottom:8px;gap:10px;align-items:center;">
+            <div style="min-width:0;flex:1;">
+              <strong>${esc(p.title)}</strong>
+              <p class="row-sub" style="word-break:break-all;">${esc(p.badge || "ঘোষণা")} · ${p.linkUrl ? `লিংক: ${esc(p.linkUrl)}` : `অ্যাপ ট্যাব: ${esc(formatInAppActionSummary(p.ctaTab, p.ctaCatId))}`}</p>
+            </div>
+            <div class="admin-btn-row" style="margin:0;">
+              <button type="button" class="btn btn-sky btn-xs" data-adm-edit-popup="${idx}">এডিট / লিংক</button>
+              <button type="button" class="btn btn-danger btn-xs" data-adm-del-popup="${idx}">বাদ দিন</button>
+            </div>
+          </div>`
+              )
+              .join("")
+          : `<div class="empty-state">কোনো পপআপ স্লাইড নেই।</div>`
+      }
+    </div>
+  `;
+}
+
+function renderAdminContentPopupFormPage(container, editIdx = -1) {
+  const existing = [...(state.appConfig?.popups || [])];
+  const isEditing = Number.isInteger(Number(editIdx)) && Number(editIdx) >= 0 && Number(editIdx) < existing.length;
+  const p = isEditing ? existing[Number(editIdx)] : null;
+  const initTab = p && IN_APP_ACTION_LABELS[p.ctaTab] ? p.ctaTab : "matches";
+
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">${isEditing ? "পপআপ স্লাইড এডিট করুন" : "নতুন পপআপ স্লাইড যোগ করুন"}</h3>
+      <form id="admAddPopupForm" class="stack-form">
+        <input type="hidden" id="admPopEditIdx" value="${isEditing ? Number(editIdx) : ""}" />
+        <div class="form-grid-2">
+          <div class="form-group"><label>ব্যাজ (যেমন: ঘোষণা)</label><input id="admPopBadge" required value="${esc(p?.badge || "ঘোষণা")}" /></div>
+          <div class="form-group"><label>শিরোনাম</label><input id="admPopTitle" required placeholder="পপআপ টাইটেল" value="${esc(p?.title || "")}" /></div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label>পপআপ ছবি (URL বা ফাইল)</label>
+            <input id="admPopImg" value="${esc(p?.imageUrl || "./popup-rules.jpg")}" placeholder="https://... বা ./popup-rules.jpg" />
+            <input type="hidden" id="admPopImgData" value="" />
+            <div class="adm-img-upload-row">
+              <img id="admPopImgPreview" class="adm-img-preview-thumb" src="${esc(p?.imageUrl || "./popup-rules.jpg")}" alt="Preview" referrerpolicy="no-referrer" />
+              <label class="btn btn-sky btn-xs" for="admPopImgFile" style="cursor:pointer;">ফাইল থেকে ছবি</label>
+              <input id="admPopImgFile" type="file" accept="image/*" class="hidden" />
+              <button type="button" id="admPopImgClear" class="btn btn-outline btn-xs hidden">রিসেট</button>
+            </div>
+            <span class="adm-img-size-hint">রেকমেন্ডেড সাইজ: 1280×720 px (16:9)</span>
+          </div>
+          <div class="form-group"><label>বাটন লেখা</label><input id="admPopCta" value="${esc(p?.ctaText || "ম্যাচ দেখুন")}" /></div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group"><label>পপআপ লিংক URL (ঐচ্ছিক)</label><input id="admPopLinkUrl" value="${esc(p?.linkUrl || "")}" placeholder="https://t.me/... বা যেকোনো লিংক" /></div>
+          <div class="form-group">
+            <label>অ্যাপের ভেতরের ট্যাব (লিংক না দিলে)</label>
+            <select id="admPopCtaTab">
+              ${buildInAppActionOptionsHtml(initTab)}
+            </select>
+          </div>
+        </div>
+        <div class="form-group ${initTab !== "category" ? "hidden" : ""}" id="admPopCatGroup">
+          <label for="admPopCatId">নির্দিষ্ট ক্যাটাগরি বেছে নিন</label>
+          <select id="admPopCatId">
+            ${buildCategorySelectOptionsHtml(p?.ctaCatId || "")}
+          </select>
+        </div>
+        <div class="form-group"><label>বিস্তারিত বার্তা</label><textarea id="admPopMsg" required rows="4" placeholder="নিয়ম বা ঘোষণার বিস্তারিত">${esc(p?.message || "")}</textarea></div>
+        <div class="admin-btn-row">
+          <button type="submit" id="admPopSubmitBtn" class="btn btn-primary" style="flex:1;">${isEditing ? "পপআপ বার্তা আপডেট করুন" : "নতুন পপআপ স্লাইড যোগ করুন"}</button>
+          <button type="button" id="admPopCancelEdit" class="btn btn-outline">বাতিল</button>
+        </div>
+      </form>
+    </div>
+  `;
 
   wireAdminMediaField({
     urlInputId: "admPopImg",
@@ -10214,18 +13301,7 @@ function renderAdminContent(container) {
     quality: 0.65,
     maxLength: 130000
   });
-
-  wireAdminMediaField({
-    urlInputId: "admBanImg",
-    dataInputId: "admBanImgData",
-    fileInputId: "admBanImgFile",
-    previewImgId: "admBanImgPreview",
-    clearBtnId: "admBanImgClear",
-    fallbackUrl: "./hero-arena.jpg",
-    maxDim: 960,
-    quality: 0.65,
-    maxLength: 140000
-  });
+  populateAdminMediaField("admPopImg", "admPopImgData", "admPopImgPreview", "admPopImgClear", p?.imageUrl || "./popup-rules.jpg", "./popup-rules.jpg");
 
   const syncPopCatVisibility = () => {
     const sel = document.getElementById("admPopCtaTab");
@@ -10233,36 +13309,9 @@ function renderAdminContent(container) {
     if (sel && grp) grp.classList.toggle("hidden", sel.value !== "category");
   };
   document.getElementById("admPopCtaTab")?.addEventListener("change", syncPopCatVisibility);
+  document.getElementById("admPopCancelEdit")?.addEventListener("click", () => popAdminPage());
 
-  const syncBanCatVisibility = () => {
-    const sel = document.getElementById("admBanLinkTab");
-    const grp = document.getElementById("admBanCatGroup");
-    if (sel && grp) grp.classList.toggle("hidden", sel.value !== "category");
-  };
-  document.getElementById("admBanLinkTab")?.addEventListener("change", syncBanCatVisibility);
-
-  const resetPopupForm = () => {
-    document.getElementById("admPopEditIdx").value = "";
-    document.getElementById("admPopBadge").value = "ঘোষণা";
-    document.getElementById("admPopTitle").value = "";
-    populateAdminMediaField("admPopImg", "admPopImgData", "admPopImgPreview", "admPopImgClear", "./popup-rules.jpg", "./popup-rules.jpg");
-    document.getElementById("admPopCta").value = "ম্যাচ দেখুন";
-    document.getElementById("admPopLinkUrl").value = "";
-    document.getElementById("admPopCtaTab").value = "matches";
-    const popCatEl = document.getElementById("admPopCatId");
-    if (popCatEl && popCatEl.options.length) popCatEl.selectedIndex = 0;
-    syncPopCatVisibility();
-    document.getElementById("admPopMsg").value = "";
-    document.getElementById("admPopSubmitBtn").textContent = "নতুন পপআপ স্লাইড যোগ করুন";
-    document.getElementById("admPopCancelEdit").classList.add("hidden");
-  };
-
-  document.getElementById("admPopCancelEdit").addEventListener("click", () => {
-    resetPopupForm();
-    renderAdminView(true);
-  });
-
-  document.getElementById("admAddPopupForm").addEventListener("submit", async (e) => {
+  document.getElementById("admAddPopupForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const editIdxStr = document.getElementById("admPopEditIdx").value;
@@ -10278,9 +13327,9 @@ function renderAdminContent(container) {
       return showToast("দয়া করে একটি নির্দিষ্ট ক্যাটাগরি সিলেক্ট করুন।", "warning");
     }
 
-    const existing = [...(state.appConfig.popups || [])];
-    const isEditing = editIdxStr !== "" && Number(editIdxStr) >= 0 && Number(editIdxStr) < existing.length;
-    const prev = isEditing ? existing[Number(editIdxStr)] : null;
+    const curList = [...(state.appConfig.popups || [])];
+    const editingNow = editIdxStr !== "" && Number(editIdxStr) >= 0 && Number(editIdxStr) < curList.length;
+    const prev = editingNow ? curList[Number(editIdxStr)] : null;
     const popupObj = {
       id: prev?.id || `p_${Date.now()}`,
       badge: document.getElementById("admPopBadge").value.trim(),
@@ -10292,53 +13341,136 @@ function renderAdminContent(container) {
       ctaCatId: ctaCatVal,
       message: document.getElementById("admPopMsg").value.trim(),
       active: prev ? prev.active !== false : true,
-      order: prev?.order || existing.length + 1
+      order: prev?.order || curList.length + 1
     };
 
-    if (isEditing) {
-      existing[Number(editIdxStr)] = popupObj;
+    if (editingNow) {
+      curList[Number(editIdxStr)] = popupObj;
     } else {
-      existing.push(popupObj);
+      curList.push(popupObj);
     }
 
     if (submitBtn) submitBtn.disabled = true;
     try {
-      await setDoc(doc(db, "app_config", "public"), { popups: existing }, { merge: true });
+      await setDoc(doc(db, "app_config", "public"), { popups: curList }, { merge: true });
       publishBroadcastNotification(
         `${popupObj.badge || "ঘোষণা"}: ${popupObj.title}`,
         popupObj.message.slice(0, 180),
         "info"
       );
-      resetPopupForm();
-      showToast(isEditing ? "পপআপ বার্তা ও লিংক আপডেট হয়েছে!" : "পপআপ স্লাইড যোগ হয়েছে!", "success");
-      renderAdminView(true);
+      showToast(editingNow ? "পপআপ বার্তা ও লিংক আপডেট হয়েছে!" : "পপআপ স্লাইড যোগ হয়েছে!", "success");
+      popAdminPage();
     } catch (err) {
       showToast("পপআপ সেভ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
     } finally {
       if (submitBtn) submitBtn.disabled = false;
     }
   });
+}
 
-  const resetBannerForm = () => {
-    document.getElementById("admBanEditIdx").value = "";
-    populateAdminMediaField("admBanImg", "admBanImgData", "admBanImgPreview", "admBanImgClear", "./hero-arena.jpg", "./hero-arena.jpg");
-    document.getElementById("admBanTitle").value = "";
-    document.getElementById("admBanSub").value = "";
-    document.getElementById("admBanLinkUrl").value = "";
-    document.getElementById("admBanLinkTab").value = "matches";
-    const banCatEl = document.getElementById("admBanCatId");
-    if (banCatEl && banCatEl.options.length) banCatEl.selectedIndex = 0;
-    syncBanCatVisibility();
-    document.getElementById("admBanSubmitBtn").textContent = "স্লাইডারে ব্যানার যোগ করুন";
-    document.getElementById("admBanCancelEdit").classList.add("hidden");
-  };
+function renderAdminContentBannerPage(container) {
+  const banners = state.appConfig?.banners || [];
+  container.innerHTML = `
+    <div style="margin-bottom:14px;">
+      <button type="button" class="btn btn-emerald btn-full" data-adm-add-banner-btn="1">+ স্লাইডারে ব্যানার যোগ করুন</button>
+    </div>
+    <div class="card-surface">
+      <h3 class="card-title">বর্তমান হিরো ব্যানার (${banners.length}টি)</h3>
+      ${
+        banners.length
+          ? banners
+              .map(
+                (b, idx) => `
+          <div class="history-row" style="margin-bottom:8px;gap:10px;align-items:center;">
+            <div style="min-width:0;flex:1;">
+              <strong>${esc(b.title)}</strong>
+              <p class="row-sub" style="word-break:break-all;">${b.linkUrl ? `লিংক: ${esc(b.linkUrl)}` : `অ্যাপ ট্যাব: ${esc(formatInAppActionSummary(b.linkTab, b.linkCatId))}`}</p>
+            </div>
+            <div class="admin-btn-row" style="margin:0;">
+              <button type="button" class="btn btn-sky btn-xs" data-adm-edit-banner="${idx}">এডিট / লিংক</button>
+              <button type="button" class="btn btn-danger btn-xs" data-adm-del-banner="${idx}">বাদ দিন</button>
+            </div>
+          </div>`
+              )
+              .join("")
+          : `<div class="empty-state">কোনো হিরো ব্যানার নেই।</div>`
+      }
+    </div>
+  `;
+}
 
-  document.getElementById("admBanCancelEdit").addEventListener("click", () => {
-    resetBannerForm();
-    renderAdminView(true);
+function renderAdminContentBannerFormPage(container, editIdx = -1) {
+  const existing = [...(state.appConfig?.banners || [])];
+  const isEditing = Number.isInteger(Number(editIdx)) && Number(editIdx) >= 0 && Number(editIdx) < existing.length;
+  const b = isEditing ? existing[Number(editIdx)] : null;
+  const initTab = b && IN_APP_ACTION_LABELS[b.linkTab] ? b.linkTab : "matches";
+
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">${isEditing ? "ব্যানার এডিট করুন" : "নতুন ব্যানার যোগ করুন"}</h3>
+      <form id="admAddBannerForm" class="stack-form">
+        <input type="hidden" id="admBanEditIdx" value="${isEditing ? Number(editIdx) : ""}" />
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label>ব্যানার ছবি (URL বা ফাইল)</label>
+            <input id="admBanImg" value="${esc(b?.imageUrl || "./hero-arena.jpg")}" placeholder="https://... বা ./hero-arena.jpg" />
+            <input type="hidden" id="admBanImgData" value="" />
+            <div class="adm-img-upload-row">
+              <img id="admBanImgPreview" class="adm-img-preview-thumb" src="${esc(b?.imageUrl || "./hero-arena.jpg")}" alt="Preview" referrerpolicy="no-referrer" />
+              <label class="btn btn-sky btn-xs" for="admBanImgFile" style="cursor:pointer;">ফাইল থেকে ছবি</label>
+              <input id="admBanImgFile" type="file" accept="image/*" class="hidden" />
+              <button type="button" id="admBanImgClear" class="btn btn-outline btn-xs hidden">রিসেট</button>
+            </div>
+            <span class="adm-img-size-hint">রেকমেন্ডেড সাইজ: 1280×560 px (16:7)</span>
+          </div>
+          <div class="form-group"><label>টাইটেল</label><input id="admBanTitle" required placeholder="টুর্নামেন্ট শিরোনাম" value="${esc(b?.title || "")}" /></div>
+        </div>
+        <div class="form-group"><label>সাবটাইটেল</label><input id="admBanSub" placeholder="সংক্ষিপ্ত বিবরণ" value="${esc(b?.subtitle || "")}" /></div>
+        <div class="form-grid-2">
+          <div class="form-group"><label>ব্যানার লিংক URL (ঐচ্ছিক)</label><input id="admBanLinkUrl" value="${esc(b?.linkUrl || "")}" placeholder="https://t.me/... বা যেকোনো লিংক" /></div>
+          <div class="form-group">
+            <label>অ্যাপের ভেতরের ট্যাব (লিংক না দিলে)</label>
+            <select id="admBanLinkTab">
+              ${buildInAppActionOptionsHtml(initTab)}
+            </select>
+          </div>
+        </div>
+        <div class="form-group ${initTab !== "category" ? "hidden" : ""}" id="admBanCatGroup">
+          <label for="admBanCatId">নির্দিষ্ট ক্যাটাগরি বেছে নিন</label>
+          <select id="admBanCatId">
+            ${buildCategorySelectOptionsHtml(b?.linkCatId || "")}
+          </select>
+        </div>
+        <div class="admin-btn-row">
+          <button type="submit" id="admBanSubmitBtn" class="btn btn-primary" style="flex:1;">${isEditing ? "ব্যানার আপডেট করুন" : "স্লাইডারে ব্যানার যোগ করুন"}</button>
+          <button type="button" id="admBanCancelEdit" class="btn btn-outline">বাতিল</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  wireAdminMediaField({
+    urlInputId: "admBanImg",
+    dataInputId: "admBanImgData",
+    fileInputId: "admBanImgFile",
+    previewImgId: "admBanImgPreview",
+    clearBtnId: "admBanImgClear",
+    fallbackUrl: "./hero-arena.jpg",
+    maxDim: 960,
+    quality: 0.65,
+    maxLength: 140000
   });
+  populateAdminMediaField("admBanImg", "admBanImgData", "admBanImgPreview", "admBanImgClear", b?.imageUrl || "./hero-arena.jpg", "./hero-arena.jpg");
 
-  document.getElementById("admAddBannerForm").addEventListener("submit", async (e) => {
+  const syncBanCatVisibility = () => {
+    const sel = document.getElementById("admBanLinkTab");
+    const grp = document.getElementById("admBanCatGroup");
+    if (sel && grp) grp.classList.toggle("hidden", sel.value !== "category");
+  };
+  document.getElementById("admBanLinkTab")?.addEventListener("change", syncBanCatVisibility);
+  document.getElementById("admBanCancelEdit")?.addEventListener("click", () => popAdminPage());
+
+  document.getElementById("admAddBannerForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const editIdxStr = document.getElementById("admBanEditIdx").value;
@@ -10354,10 +13486,10 @@ function renderAdminContent(container) {
       return showToast("দয়া করে একটি নির্দিষ্ট ক্যাটাগরি সিলেক্ট করুন।", "warning");
     }
 
-    const existing = [...(state.appConfig.banners || [])];
-    const isEditing = editIdxStr !== "" && Number(editIdxStr) >= 0 && Number(editIdxStr) < existing.length;
+    const curList = [...(state.appConfig.banners || [])];
+    const editingNow = editIdxStr !== "" && Number(editIdxStr) >= 0 && Number(editIdxStr) < curList.length;
     const bannerObj = {
-      id: isEditing ? (existing[Number(editIdxStr)].id || `b_${Date.now()}`) : `b_${Date.now()}`,
+      id: editingNow ? (curList[Number(editIdxStr)].id || `b_${Date.now()}`) : `b_${Date.now()}`,
       imageUrl: resolveAdminMediaValue("admBanImg", "admBanImgData", "./hero-arena.jpg"),
       title: document.getElementById("admBanTitle").value.trim(),
       subtitle: document.getElementById("admBanSub").value.trim(),
@@ -10366,23 +13498,22 @@ function renderAdminContent(container) {
       linkCatId: linkCatVal
     };
 
-    if (isEditing) {
-      existing[Number(editIdxStr)] = bannerObj;
+    if (editingNow) {
+      curList[Number(editIdxStr)] = bannerObj;
     } else {
-      existing.push(bannerObj);
+      curList.push(bannerObj);
     }
 
     if (submitBtn) submitBtn.disabled = true;
     try {
-      await setDoc(doc(db, "app_config", "public"), { banners: existing }, { merge: true });
+      await setDoc(doc(db, "app_config", "public"), { banners: curList }, { merge: true });
       publishBroadcastNotification(
         `নতুন ব্যানার আপডেট: ${bannerObj.title}`,
         (bannerObj.subtitle || "হোম স্ক্রিনে নতুন টুর্নামেন্ট ব্যানার যোগ হয়েছে।").slice(0, 180),
         "info"
       );
-      resetBannerForm();
-      showToast(isEditing ? "হিরো ব্যানার ও লিংক আপডেট হয়েছে!" : "হিরো ব্যানার যোগ হয়েছে!", "success");
-      renderAdminView(true);
+      showToast(editingNow ? "হিরো ব্যানার ও লিংক আপডেট হয়েছে!" : "হিরো ব্যানার যোগ হয়েছে!", "success");
+      popAdminPage();
     } catch (err) {
       showToast("ব্যানার সেভ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
     } finally {
@@ -10497,6 +13628,11 @@ function renderAdminChallenges(container) {
         const oppU = c.opponentUid ? state.adminUsers.find((u) => u.uid === c.opponentUid) : null;
         const creatorLabel = String(c.creatorIgn || c.creatorName || "Creator").trim();
         const oppLabel = String(c.opponentIgn || c.opponentName || "Opponent").trim();
+        const creatorInfo = resolveChallengePlayerInfo(c.creatorUid, c.creatorNumericId, c.creatorName, c.creatorIgn);
+        const hasOpp = Boolean(c.opponentUid || c.opponentIgn);
+        const oppInfo = hasOpp
+          ? resolveChallengePlayerInfo(c.opponentUid, c.opponentNumericId, c.opponentName, c.opponentIgn)
+          : null;
         const resolvedAt = Number(c.resolvedAtMs || c.completedAtMs || 0);
         const minsLeft = resolvedAt ? Math.max(1, Math.ceil((tenMinMs - (now - resolvedAt)) / 60000)) : 10;
 
@@ -10509,14 +13645,29 @@ function renderAdminChallenges(container) {
               ${isUnseenCompleted ? `<span class="adm-ch-new-pill">নতুন মেসেজ</span>` : ""}
             </div>
             <p class="row-sub ch-meta-sub">ফি: ৳${fee} · পুল: ৳${pool} · অ্যাপ ফি (${commPct}%): ৳${commAmt} · উইনার প্রাইজ: <strong style="color:#10b981;">৳${netPrize}</strong></p>
-            <p class="row-sub ch-meta-sub">
-              তৈরী: <strong>${esc(creatorLabel)}</strong> ${c.creatorGameUid ? `<span class="ch-uid-tag">FF UID: ${esc(c.creatorGameUid)}</span>` : ""} (#${c.creatorNumericId || "---"})
-            </p>
-            <p class="row-sub ch-meta-sub">
-              একসেপ্ট: ${c.opponentIgn ? `<strong>${esc(oppLabel)}</strong> ${c.opponentGameUid ? `<span class="ch-uid-tag">FF UID: ${esc(c.opponentGameUid)}</span>` : ""} (#${c.opponentNumericId || "---"})` : "অপেক্ষমাণ..."}
-            </p>
           </div>
           <span class="status-label status-${c.status === "completed" ? "approved" : c.status === "cancelled" ? "rejected" : "pending"}">${esc(c.status)}</span>
+        </div>
+        <div class="challenge-players-row adm-ch-players-box" style="margin-top:8px;">
+          ${renderChallengePlayerRowHtml({
+            roleLabel: "তৈরী",
+            ign: creatorLabel,
+            gameUid: c.creatorGameUid || "",
+            numericId: creatorInfo.numericId,
+            username: creatorInfo.username,
+            avatarUser: creatorInfo.avatarUser,
+            uidTagPrefix: "FF UID"
+          })}
+          ${renderChallengePlayerRowHtml({
+            roleLabel: "একসেপ্ট",
+            ign: hasOpp ? oppLabel : "অপেক্ষমাণ...",
+            gameUid: hasOpp ? (c.opponentGameUid || "") : "",
+            numericId: oppInfo?.numericId || 0,
+            username: oppInfo?.username || "",
+            avatarUser: oppInfo?.avatarUser || null,
+            uidTagPrefix: "FF UID",
+            waiting: !hasOpp
+          })}
         </div>
         ${c.rules ? `<p class="row-sub ch-meta-sub" style="margin-top:4px;white-space:pre-line;">শর্ত: ${esc(c.rules)}</p>` : ""}
         ${renderProofBox("তৈরী", creatorLabel, c.creatorProof)}
@@ -10533,10 +13684,10 @@ function renderAdminChallenges(container) {
               ? `<button type="button" class="btn btn-danger btn-xs" data-adm-ch-refund="${esc(c.id)}">বাতিল ও ${esc(creatorLabel)} রিফান্ড</button>`
               : ""
           }
-          <button type="button" class="btn ${creatorU?.banned ? "btn-outline" : "btn-danger-outline"} btn-xs" data-adm-ch-ban="${esc(c.creatorUid)}">${creatorU?.banned ? `Unban ${esc(creatorLabel)}` : `Ban ${esc(creatorLabel)}`}</button>
+          <button type="button" class="btn ${creatorU?.banned ? "btn-outline" : "btn-danger-outline"} btn-xs" data-adm-ch-ban-refund="${esc(c.id)}:${esc(c.creatorUid)}">${creatorU?.banned ? `Unban ${esc(creatorLabel)}` : `Ban Refund ${esc(creatorLabel)}`}</button>
           ${
             c.opponentUid
-              ? `<button type="button" class="btn ${oppU?.banned ? "btn-outline" : "btn-danger-outline"} btn-xs" data-adm-ch-ban="${esc(c.opponentUid)}">${oppU?.banned ? `Unban ${esc(oppLabel)}` : `Ban ${esc(oppLabel)}`}</button>`
+              ? `<button type="button" class="btn ${oppU?.banned ? "btn-outline" : "btn-danger-outline"} btn-xs" data-adm-ch-ban-refund="${esc(c.id)}:${esc(c.opponentUid)}">${oppU?.banned ? `Unban ${esc(oppLabel)}` : `Ban Refund ${esc(oppLabel)}`}</button>`
               : ""
           }
           <button type="button" class="btn btn-sky btn-xs" data-adm-ch-room="${esc(c.id)}">Room ID/Pass দেখুন</button>
@@ -10547,129 +13698,403 @@ function renderAdminChallenges(container) {
       .join("");
 }
 
-function renderAdminSettings(container) {
-  const cfg = state.appConfig;
-  const spinRewards = Array.isArray(cfg.spinRewards) && cfg.spinRewards.length >= 2
-    ? cfg.spinRewards
-    : DEFAULT_APP_CONFIG.spinRewards;
-  const openKey = state.adminSettingsAccordion;
-  const chevronSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" class="adm-accordion-chevron" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6"/></svg>`;
+async function renderAdminChallengeRoomPage(container, cid) {
+  const c = state.customChallenges.find((x) => x.id === cid);
+  if (!c) {
+    container.innerHTML = `<div class="empty-state">কাস্টম চ্যালেঞ্জটি পাওয়া যায়নি।</div>`;
+    return;
+  }
+  container.innerHTML = `<div class="card-surface"><p class="row-sub">রুম তথ্য লোড হচ্ছে...</p></div>`;
+
+  let cur = { roomId: "", roomPassword: "" };
+  try {
+    const rSnap = await getDoc(doc(db, "custom_challenges", cid, "private", "room"));
+    if (rSnap.exists()) cur = rSnap.data();
+  } catch {}
+
+  const roomOwner = c.roomCreatorRole === "opponent" ? "Opponent" : "Creator";
+  const creatorLabel = c.creatorIgn || c.creatorName || "Creator";
+  const oppLabel = c.opponentIgn || c.opponentName || "অপেক্ষমাণ...";
 
   container.innerHTML = `
-    <div class="adm-accordion-list">
-      <div class="adm-accordion-item ${openKey === "general" ? "is-open" : ""}" data-adm-acc-item="settings:general">
-        <button type="button" class="adm-accordion-btn" data-adm-accordion="settings:general">
-          <span class="adm-accordion-title">রেফার বোনাস, কাস্টম চ্যালেঞ্জ কমিশন ও মেইনটেন্যান্স</span>
-          ${chevronSvg}
-        </button>
-        <div class="adm-accordion-body">
-          <div class="card-surface">
-            <form id="admSettingsForm" class="stack-form">
-              <div class="form-group"><label>Maintenance Mode</label><select id="setMaint"><option value="false" ${!cfg.maintenanceMode ? "selected" : ""}>Off</option><option value="true" ${cfg.maintenanceMode ? "selected" : ""}>On</option></select></div>
-              <div class="form-grid-2">
-                <div class="form-group"><label>রেফার বোনাস (৳) (সর্বোচ্চ ৫০০)</label><input id="setRefer" type="number" min="0" max="500" required value="${cfg.limits?.referralBonusAmount ?? 15}" /></div>
-                <div class="form-group"><label>কাস্টম চ্যালেঞ্জ অ্যাপ কমিশন (%)</label><input id="setChCommPct" type="number" min="0" max="50" required value="${cfg.limits?.customChallengeCommissionPercent ?? 10}" /></div>
-              </div>
-              <button type="submit" class="btn btn-primary">সেটিংস সেভ করুন</button>
-            </form>
-          </div>
+    <div class="card-surface" style="margin-bottom:12px;">
+      <h3 class="card-title">${esc(c.title)} (${esc(c.mode)} · ${esc(c.map)})</h3>
+      <p class="row-sub">কাস্টম রুম তৈরি করবেন: <strong>${esc(roomOwner)}</strong></p>
+      <p class="row-sub" style="margin-top:4px;">তৈরী: <strong>${esc(creatorLabel)}</strong>${c.creatorGameUid ? ` (UID: ${esc(c.creatorGameUid)})` : ""} · একসেপ্ট: <strong>${esc(oppLabel)}</strong>${c.opponentGameUid ? ` (UID: ${esc(c.opponentGameUid)})` : ""}</p>
+    </div>
+    <div class="card-surface">
+      <div class="room-box" style="margin-bottom:12px;">
+        <p class="row-sub">অ্যাডমিন ভিউ (রিড-অনলি): কাস্টম চ্যালেঞ্জের Room ID ও Password প্লেয়াররাই সেট করে।</p>
+        <div class="room-row" style="margin-top:10px;">
+          <span>Room ID</span>
+          <strong>${cur.roomId ? esc(cur.roomId) : "এখনো দেওয়া হয়নি"}</strong>
+        </div>
+        <div class="room-row">
+          <span>Password</span>
+          <strong>${cur.roomPassword ? esc(cur.roomPassword) : "এখনো দেওয়া হয়নি"}</strong>
         </div>
       </div>
-
-      <div class="adm-accordion-item ${openKey === "dailyBonus" ? "is-open" : ""}" data-adm-acc-item="settings:dailyBonus">
-        <button type="button" class="adm-accordion-btn" data-adm-accordion="settings:dailyBonus">
-          <span class="adm-accordion-title">ডেইলি বোনাস কন্ট্রোল</span>
-          ${chevronSvg}
-        </button>
-        <div class="adm-accordion-body">
-          <div class="card-surface">
-            <p class="row-sub" style="margin-bottom:10px;">হোম স্ক্রিনের <strong>ডেইলি বোনাস</strong> বাটন থেকে প্রতিটি প্লেয়ার প্রতিদিন কত টাকা বোনাস পাবে, কুলডাউন সময় এবং বোনাস চালু/বন্ধ এখান থেকে সেট করুন।</p>
-            <form id="admDailyBonusForm" class="stack-form">
-              <div class="form-group">
-                <label>ডেইলি বোনাস স্ট্যাটাস</label>
-                <select id="setDailyEnabled">
-                  <option value="true" ${cfg.limits?.dailyBonusEnabled !== false ? "selected" : ""}>চালু (On)</option>
-                  <option value="false" ${cfg.limits?.dailyBonusEnabled === false ? "selected" : ""}>বন্ধ (Off)</option>
-                </select>
-              </div>
-              <div class="form-grid-2">
-                <div class="form-group"><label>প্রতিদিন ডেইলি বোনাস (৳) [সর্বোচ্চ ১০০০]</label><input id="setDailyBonusAmt" type="number" min="0" max="1000" required value="${cfg.limits?.dailyBonusAmount ?? 5}" /></div>
-                <div class="form-group"><label>কুলডাউন সময় (ঘণ্টা)</label><input id="setDailyCooldownHrs" type="number" min="1" max="48" required value="${cfg.limits?.dailyBonusCooldownHours ?? 20}" /></div>
-              </div>
-              <button type="submit" class="btn btn-primary">ডেইলি বোনাস সেভ করুন</button>
-            </form>
-          </div>
-        </div>
-      </div>
-
-      <div class="adm-accordion-item ${openKey === "spin" ? "is-open" : ""}" data-adm-acc-item="settings:spin">
-        <button type="button" class="adm-accordion-btn" data-adm-accordion="settings:spin">
-          <span class="adm-accordion-title">ডেইলি লাকি স্পিন বোর্ড ও গোপন উইনিং চান্স (%)</span>
-          ${chevronSvg}
-        </button>
-        <div class="adm-accordion-body">
-          <div class="card-surface">
-            <p class="row-sub" style="margin-bottom:10px;">বোর্ডে কোন ঘরে কত টাকা লেখা থাকবে এবং সেটি পড়ার সম্ভাবনা কত % তা এখান থেকে সেট করুন। এই <strong>% (চান্স)</strong> ইউজারদের কাছে সম্পূর্ণ গোপন থাকবে—ইউজাররা শুধু টাকার অঙ্ক দেখবে।</p>
-            <form id="admSpinConfigForm" class="stack-form">
-              <div id="admSpinRows"></div>
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-                <span id="admSpinTotalPct" class="row-sub" style="font-weight:700;color:var(--accent-amber);">মোট চান্স: 100%</span>
-                <button type="button" id="admAddSpinSliceBtn" class="btn btn-outline btn-xs">+ নতুন স্লাইস যোগ করুন</button>
-              </div>
-              <button type="submit" class="btn btn-primary">স্পিন বোর্ড সেভ করুন</button>
-            </form>
-          </div>
-        </div>
-      </div>
-
-      <div class="adm-accordion-item ${openKey === "promo" ? "is-open" : ""}" data-adm-acc-item="settings:promo">
-        <button type="button" class="adm-accordion-btn" data-adm-accordion="settings:promo">
-          <span class="adm-accordion-title">প্রোমো কোড ম্যানেজমেন্ট</span>
-          ${chevronSvg}
-        </button>
-        <div class="adm-accordion-body">
-          <div class="card-surface">
-            <form id="admPromoForm" class="stack-form">
-              <div class="form-grid-2">
-                <div class="form-group"><label>কোড (যেমন: BOOYAH20)</label><input id="admPrCode" required /></div>
-                <div class="form-group"><label>বোনাস (৳)</label><input id="admPrAmt" type="number" required value="20" /></div>
-              </div>
-              <div class="form-group"><label>সর্বোচ্চ ব্যবহার লিমিট</label><input id="admPrMax" type="number" required value="50" /></div>
-              <button type="submit" class="btn btn-primary">প্রোমো কোড তৈরি করুন</button>
-            </form>
-            <div style="margin-top:12px;">
-              ${state.promoCodes
-                .map(
-                  (pr) => `
-                <div class="history-row" style="margin-bottom:8px;">
-                  <div><strong>${esc(pr.code)}</strong> · ৳${pr.amount} <p class="row-sub">ব্যবহৃত: ${pr.usedCount}/${pr.maxUses}</p></div>
-                  <button type="button" class="btn btn-danger btn-xs" data-adm-del-promo="${esc(pr.code)}">ডিলিট</button>
-                </div>`
-                )
-                .join("")}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="adm-accordion-item ${openKey === "passcode" ? "is-open" : ""}" data-adm-acc-item="settings:passcode">
-        <button type="button" class="adm-accordion-btn" data-adm-accordion="settings:passcode">
-          <span class="adm-accordion-title">অ্যাডমিন পাসকোড পরিবর্তন</span>
-          ${chevronSvg}
-        </button>
-        <div class="adm-accordion-body">
-          <div class="card-surface">
-            <form id="admPassChangeForm" class="inline-refer-form">
-              <input id="admNewPassInput" type="password" required placeholder="নতুন পাসকোড" />
-              <button type="submit" class="btn btn-secondary btn-sm">পরিবর্তন</button>
-            </form>
-          </div>
-        </div>
+      <div class="admin-btn-row">
+        ${cur.roomId ? `<button type="button" id="admChCopyIdBtn" class="btn btn-sky btn-sm">Room ID কপি করুন</button>` : ""}
+        ${cur.roomPassword ? `<button type="button" id="admChCopyPassBtn" class="btn btn-outline btn-sm">Password কপি করুন</button>` : ""}
+        <button type="button" id="admChRoomBackBtn" class="btn btn-outline btn-sm">ফিরে যান</button>
       </div>
     </div>
   `;
 
-  // Spin Slices Editor State
+  document.getElementById("admChCopyIdBtn")?.addEventListener("click", () => copyText(cur.roomId, "Room ID কপি হয়েছে!"));
+  document.getElementById("admChCopyPassBtn")?.addEventListener("click", () => copyText(cur.roomPassword, "Password কপি হয়েছে!"));
+  document.getElementById("admChRoomBackBtn")?.addEventListener("click", () => popAdminPage());
+}
+
+function renderAdminChallengeBanRefundPage(container, cid, targetUid) {
+  const c = state.customChallenges.find((x) => x.id === cid);
+  const uObj = state.adminUsers.find((x) => x.uid === targetUid);
+  const isTargetCreator = c?.creatorUid === targetUid;
+  const targetLabel = String(
+    (isTargetCreator ? (c?.creatorIgn || c?.creatorName) : (c?.opponentIgn || c?.opponentName)) || uObj?.name || "Player"
+  ).trim();
+  const otherUid = c ? (isTargetCreator ? String(c.opponentUid || "") : String(c.creatorUid || "")) : "";
+  const otherLabel = c
+    ? String((isTargetCreator ? (c.opponentIgn || c.opponentName) : (c.creatorIgn || c.creatorName)) || "Player").trim()
+    : "";
+  const fee = Number(c?.entryFee || 0);
+  const isRefundable = Boolean(c && c.status !== "completed" && c.status !== "cancelled" && fee > 0);
+
+  container.innerHTML = `
+    <div class="card-surface" style="margin-bottom:12px;">
+      <h3 class="card-title">Ban & Refund — <span data-i18n-skip="true">${esc(targetLabel)}</span></h3>
+      <p class="row-sub" style="color:var(--text-primary);">
+        <strong data-i18n-skip="true">${esc(targetLabel)}</strong>-কে ব্যান করার পাশাপাশি কীভাবে রিফান্ড করতে চান তা সিলেক্ট করুন:
+      </p>
+    </div>
+    <div class="card-surface">
+      <div id="admChBanRefundActions" class="stack-form">
+        ${
+          isRefundable && otherUid
+            ? `<button type="button" class="btn btn-emerald btn-full" data-exec-ch-ban-refund="other">
+                 Ban ${esc(targetLabel)} ও ${esc(otherLabel)}-কে রিফান্ড (৳${fee})
+               </button>
+               <button type="button" class="btn btn-danger btn-full" data-exec-ch-ban-refund="both">
+                 Ban ${esc(targetLabel)} ও দুজনকেই রিফান্ড (৳${fee * 2})
+               </button>`
+            : isRefundable
+            ? `<button type="button" class="btn btn-danger btn-full" data-exec-ch-ban-refund="self">
+                 Ban ${esc(targetLabel)} ও রিফান্ড (৳${fee})
+               </button>`
+            : `<p class="hint-text">এই চ্যালেঞ্জটি ইতিমধ্যে নিষ্পত্তি হয়েছে, তাই আলাদা রিফান্ড প্রযোজ্য নয়।</p>`
+        }
+        <button type="button" class="btn btn-danger-outline btn-full" data-exec-ch-ban-refund="ban_only">
+          শুধু Ban ${esc(targetLabel)} করুন
+        </button>
+        <button type="button" id="admChBanCancelBtn" class="btn btn-outline btn-full">বাতিল</button>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("admChBanCancelBtn")?.addEventListener("click", () => popAdminPage());
+
+  const actionsWrap = document.getElementById("admChBanRefundActions");
+  actionsWrap?.querySelectorAll("[data-exec-ch-ban-refund]").forEach((actionBtn) => {
+    actionBtn.addEventListener("click", async () => {
+      const mode = actionBtn.dataset.execChBanRefund;
+      actionsWrap.querySelectorAll("button").forEach((b) => {
+        b.disabled = true;
+      });
+      try {
+        if (mode === "ban_only") {
+          await updateDoc(doc(db, "users", targetUid), {
+            banned: true,
+            updatedAt: serverTimestamp()
+          });
+          showToast(`${targetLabel}-কে ব্যান করা হয়েছে!`, "info");
+          popAdminPage();
+          return;
+        }
+
+        await runTransaction(db, async (tx) => {
+          const cRef = doc(db, "custom_challenges", cid);
+          const cSnap = await tx.get(cRef);
+          if (!cSnap.exists()) throw new Error("চ্যালেঞ্জ পাওয়া যায়নি।");
+          const cData = cSnap.data();
+          if (cData.status === "completed" || cData.status === "cancelled") {
+            throw new Error("এই চ্যালেঞ্জটি ইতিমধ্যে নিষ্পত্তি হয়ে গেছে।");
+          }
+
+          const refundFee = Number(cData.entryFee || 0);
+          const refundUids =
+            mode === "other" && otherUid
+              ? [otherUid]
+              : mode === "both"
+              ? [cData.creatorUid, ...(cData.opponentUid ? [cData.opponentUid] : [])]
+              : [targetUid];
+
+          const uniqueReadUids = [...new Set([targetUid, ...refundUids].filter(Boolean))];
+          const userSnaps = await Promise.all(uniqueReadUids.map((u) => tx.get(doc(db, "users", u))));
+          const snapByUid = {};
+          uniqueReadUids.forEach((u, idx) => {
+            snapByUid[u] = userSnaps[idx];
+          });
+
+          const targetBalBefore = snapByUid[targetUid]?.exists()
+            ? Number(snapByUid[targetUid].data().depositBalance || 0)
+            : 0;
+          const targetAlsoGetsRefund = refundUids.includes(targetUid);
+
+          if (snapByUid[targetUid]?.exists()) {
+            tx.update(doc(db, "users", targetUid), {
+              banned: true,
+              ...(targetAlsoGetsRefund ? { depositBalance: targetBalBefore + refundFee } : {}),
+              updatedAt: serverTimestamp()
+            });
+          }
+
+          refundUids.forEach((rUid, idx) => {
+            const rSnap = snapByUid[rUid];
+            if (!rSnap || !rSnap.exists()) return;
+            if (rUid !== targetUid) {
+              tx.update(doc(db, "users", rUid), {
+                depositBalance: Number(rSnap.data().depositBalance || 0) + refundFee,
+                updatedAt: serverTimestamp()
+              });
+            }
+            const txId = `tx_chbanref_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+            tx.set(doc(db, "transactions", txId), {
+              id: txId,
+              uid: rUid,
+              type: "refund",
+              amount: refundFee,
+              title: `কাস্টম চ্যালেঞ্জ রিফান্ড: ${cData.title}`,
+              description: "অ্যাডমিন দ্বারা বাতিল ও রিফান্ড",
+              balanceType: "deposit",
+              createdAtMs: Date.now(),
+              createdAt: serverTimestamp()
+            });
+            const nid = `notif_chbanref_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+            tx.set(doc(db, "notifications", nid), {
+              id: nid,
+              uid: rUid,
+              title: "কাস্টম চ্যালেঞ্জ রিফান্ড",
+              message: `"${cData.title}" বাতিল হওয়ায় ৳${refundFee} আপনার ব্যালেন্সে রিফান্ড করা হয়েছে।`,
+              type: "info",
+              read: false,
+              createdAtMs: Date.now(),
+              createdAt: serverTimestamp()
+            });
+          });
+
+          tx.update(cRef, {
+            status: "cancelled",
+            adminSeen: true,
+            resolvedAtMs: Date.now(),
+            updatedAt: serverTimestamp()
+          });
+        });
+
+        showToast(
+          mode === "other"
+            ? `${targetLabel} ব্যান হয়েছে এবং ${otherLabel}-কে ৳${fee} রিফান্ড করা হয়েছে!`
+            : `${targetLabel} ব্যান হয়েছে এবং রিফান্ড সম্পন্ন হয়েছে!`,
+          "success"
+        );
+        popAdminPage();
+      } catch (err) {
+        actionsWrap.querySelectorAll("button").forEach((b) => {
+          b.disabled = false;
+        });
+        showToast(err.message || "Ban & Refund সম্পন্ন করতে সমস্যা হয়েছে।", "error");
+      }
+    });
+  });
+}
+
+function renderAdminSettings(container) {
+  const cfg = state.appConfig || DEFAULT_APP_CONFIG;
+  const spinRewards = Array.isArray(cfg.spinRewards) && cfg.spinRewards.length >= 2
+    ? cfg.spinRewards
+    : DEFAULT_APP_CONFIG.spinRewards;
+
+  container.innerHTML = `
+    <div class="adm-menu-stack">
+      <button type="button" class="adm-menu-card" data-adm-open-page="settings_general">
+        <div class="adm-menu-card-left">
+          <span class="adm-menu-card-icon" aria-hidden="true">⚙️</span>
+          <div class="adm-menu-card-copy">
+            <strong>রেফার বোনাস, কাস্টম চ্যালেঞ্জ কমিশন ও মেইনটেন্যান্স</strong>
+            <span>রেফার: ৳${cfg.limits?.referralBonusAmount ?? 15} · কমিশন: ${cfg.limits?.customChallengeCommissionPercent ?? 10}%</span>
+          </div>
+        </div>
+        <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
+      </button>
+
+      <button type="button" class="adm-menu-card" data-adm-open-page="settings_daily_bonus">
+        <div class="adm-menu-card-left">
+          <span class="adm-menu-card-icon" aria-hidden="true">🎁</span>
+          <div class="adm-menu-card-copy">
+            <strong>ডেইলি বোনাস কন্ট্রোল</strong>
+            <span>৳${cfg.limits?.dailyBonusAmount ?? 5} · ${cfg.limits?.dailyBonusEnabled !== false ? "চালু" : "বন্ধ"}</span>
+          </div>
+        </div>
+        <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
+      </button>
+
+      <button type="button" class="adm-menu-card" data-adm-open-page="settings_spin">
+        <div class="adm-menu-card-left">
+          <span class="adm-menu-card-icon" aria-hidden="true">🎡</span>
+          <div class="adm-menu-card-copy">
+            <strong>ডেইলি লাকি স্পিন বোর্ড ও গোপন উইনিং চান্স (%)</strong>
+            <span>${spinRewards.length}টি স্লাইস সেট করা আছে</span>
+          </div>
+        </div>
+        <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
+      </button>
+
+      <button type="button" class="adm-menu-card" data-adm-open-page="settings_promo">
+        <div class="adm-menu-card-left">
+          <span class="adm-menu-card-icon" aria-hidden="true">🎟️</span>
+          <div class="adm-menu-card-copy">
+            <strong>প্রোমো কোড ম্যানেজমেন্ট</strong>
+            <span>${(state.promoCodes || []).length}টি সক্রিয় প্রোমো কোড</span>
+          </div>
+        </div>
+        <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
+      </button>
+
+      <button type="button" class="adm-menu-card" data-adm-open-page="settings_passcode">
+        <div class="adm-menu-card-left">
+          <span class="adm-menu-card-icon" aria-hidden="true">🔐</span>
+          <div class="adm-menu-card-copy">
+            <strong>অ্যাডমিন পাসকোড পরিবর্তন</strong>
+            <span>অ্যাডমিন প্যানেল আনলক পাসকোড আপডেট করুন</span>
+          </div>
+        </div>
+        <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
+      </button>
+    </div>
+  `;
+}
+
+function renderAdminSettingsGeneralPage(container) {
+  const cfg = state.appConfig || DEFAULT_APP_CONFIG;
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">রেফার, কমিশন ও মেইনটেন্যান্স সেটিংস</h3>
+      <form id="admSettingsForm" class="stack-form">
+        <div class="form-group"><label>Maintenance Mode</label><select id="setMaint"><option value="false" ${!cfg.maintenanceMode ? "selected" : ""}>Off</option><option value="true" ${cfg.maintenanceMode ? "selected" : ""}>On</option></select></div>
+        <div class="form-grid-2">
+          <div class="form-group"><label>রেফার বোনাস (৳) (সর্বোচ্চ ৫০০)</label><input id="setRefer" type="number" min="0" max="500" required value="${cfg.limits?.referralBonusAmount ?? 15}" /></div>
+          <div class="form-group"><label>কাস্টম চ্যালেঞ্জ অ্যাপ কমিশন (%)</label><input id="setChCommPct" type="number" min="0" max="50" required value="${cfg.limits?.customChallengeCommissionPercent ?? 10}" /></div>
+        </div>
+        <button type="submit" class="btn btn-primary btn-full">সেটিংস সেভ করুন</button>
+      </form>
+    </div>
+  `;
+
+  document.getElementById("admSettingsForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    const customChallengeCommissionPercent = Math.min(50, Math.max(0, Number(document.getElementById("setChCommPct").value || 0)));
+    const referralBonusAmount = Math.min(500, Math.max(0, Number(document.getElementById("setRefer").value)));
+
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await setDoc(
+        doc(db, "app_config", "public"),
+        {
+          maintenanceMode: document.getElementById("setMaint").value === "true",
+          limits: {
+            ...state.appConfig.limits,
+            customChallengeCommissionPercent,
+            referralBonusAmount
+          }
+        },
+        { merge: true }
+      );
+      showToast("সেটিংস সেভ হয়েছে!", "success");
+    } catch (err) {
+      showToast("সেটিংস সেভ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
+
+function renderAdminSettingsDailyBonusPage(container) {
+  const cfg = state.appConfig || DEFAULT_APP_CONFIG;
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">ডেইলি বোনাস কন্ট্রোল</h3>
+      <p class="row-sub" style="margin-bottom:10px;">হোম স্ক্রিনের <strong>ডেইলি বোনাস</strong> বাটন থেকে প্রতিটি প্লেয়ার প্রতিদিন কত টাকা বোনাস পাবে, কুলডাউন সময় এবং বোনাস চালু/বন্ধ এখান থেকে সেট করুন।</p>
+      <form id="admDailyBonusForm" class="stack-form">
+        <div class="form-group">
+          <label>ডেইলি বোনাস স্ট্যাটাস</label>
+          <select id="setDailyEnabled">
+            <option value="true" ${cfg.limits?.dailyBonusEnabled !== false ? "selected" : ""}>চালু (On)</option>
+            <option value="false" ${cfg.limits?.dailyBonusEnabled === false ? "selected" : ""}>বন্ধ (Off)</option>
+          </select>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group"><label>প্রতিদিন ডেইলি বোনাস (৳) [সর্বোচ্চ ১০০০]</label><input id="setDailyBonusAmt" type="number" min="0" max="1000" required value="${cfg.limits?.dailyBonusAmount ?? 5}" /></div>
+          <div class="form-group"><label>কুলডাউন সময় (ঘণ্টা)</label><input id="setDailyCooldownHrs" type="number" min="1" max="48" required value="${cfg.limits?.dailyBonusCooldownHours ?? 20}" /></div>
+        </div>
+        <button type="submit" class="btn btn-primary btn-full">ডেইলি বোনাস সেভ করুন</button>
+      </form>
+    </div>
+  `;
+
+  document.getElementById("admDailyBonusForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    const dailyBonusEnabled = document.getElementById("setDailyEnabled").value === "true";
+    const dailyBonusAmount = Math.min(1000, Math.max(0, Number(document.getElementById("setDailyBonusAmt").value)));
+    const dailyBonusCooldownHours = Math.min(48, Math.max(1, Math.round(Number(document.getElementById("setDailyCooldownHrs").value || 20))));
+    if (!Number.isFinite(dailyBonusAmount) || dailyBonusAmount < 0 || dailyBonusAmount > 1000) {
+      return showToast("ডেইলি বোনাস ৳০ থেকে ৳১০০০-এর মধ্যে দিন।", "warning");
+    }
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await setDoc(
+        doc(db, "app_config", "public"),
+        {
+          limits: {
+            ...state.appConfig.limits,
+            dailyBonusEnabled,
+            dailyBonusAmount,
+            dailyBonusCooldownHours
+          }
+        },
+        { merge: true }
+      );
+      showToast(`ডেইলি বোনাস সেভ হয়েছে (৳${dailyBonusAmount} / ${dailyBonusCooldownHours} ঘণ্টা)!`, "success");
+    } catch (err) {
+      showToast("ডেইলি বোনাস সেভ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
+
+function renderAdminSettingsSpinPage(container) {
+  const cfg = state.appConfig || DEFAULT_APP_CONFIG;
+  const spinRewards = Array.isArray(cfg.spinRewards) && cfg.spinRewards.length >= 2
+    ? cfg.spinRewards
+    : DEFAULT_APP_CONFIG.spinRewards;
+
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">ডেইলি লাকি স্পিন বোর্ড ও গোপন উইনিং চান্স (%)</h3>
+      <p class="row-sub" style="margin-bottom:10px;">বোর্ডে কোন ঘরে কত টাকা লেখা থাকবে এবং সেটি পড়ার সম্ভাবনা কত % তা এখান থেকে সেট করুন। এই <strong>% (চান্স)</strong> ইউজারদের কাছে সম্পূর্ণ গোপন থাকবে—ইউজাররা শুধু টাকার অঙ্ক দেখবে।</p>
+      <form id="admSpinConfigForm" class="stack-form">
+        <div id="admSpinRows"></div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span id="admSpinTotalPct" class="row-sub" style="font-weight:700;color:var(--accent-amber);">মোট চান্স: 100%</span>
+          <button type="button" id="admAddSpinSliceBtn" class="btn btn-outline btn-xs">+ নতুন স্লাইস যোগ করুন</button>
+        </div>
+        <button type="submit" class="btn btn-primary btn-full">স্পিন বোর্ড সেভ করুন</button>
+      </form>
+    </div>
+  `;
+
   const draftSlices = spinRewards.map((r, i) => ({
     id: r.id || `sp_${i + 1}`,
     label: r.label || `৳${Number(r.amount || 0)}`,
@@ -10713,7 +14138,7 @@ function renderAdminSettings(container) {
 
   renderSpinDraftRows();
 
-  document.getElementById("admSpinRows").addEventListener("input", (e) => {
+  document.getElementById("admSpinRows")?.addEventListener("input", (e) => {
     const idx = Number(e.target.dataset.idx);
     if (Number.isNaN(idx) || !draftSlices[idx]) return;
     if (e.target.classList.contains("adm-spin-label")) {
@@ -10726,7 +14151,7 @@ function renderAdminSettings(container) {
     }
   });
 
-  document.getElementById("admSpinRows").addEventListener("click", (e) => {
+  document.getElementById("admSpinRows")?.addEventListener("click", (e) => {
     const delBtn = e.target.closest(".adm-spin-del");
     if (!delBtn || draftSlices.length <= 2) return;
     const idx = Number(delBtn.dataset.idx);
@@ -10734,13 +14159,13 @@ function renderAdminSettings(container) {
     renderSpinDraftRows();
   });
 
-  document.getElementById("admAddSpinSliceBtn").addEventListener("click", () => {
+  document.getElementById("admAddSpinSliceBtn")?.addEventListener("click", () => {
     if (draftSlices.length >= 16) return showToast("সর্বোচ্চ ১৬টি স্লাইস রাখা যাবে।", "warning");
     draftSlices.push({ id: `sp_${Date.now()}`, label: "৳5", amount: 5, chance: 10 });
     renderSpinDraftRows();
   });
 
-  document.getElementById("admSpinConfigForm").addEventListener("submit", async (e) => {
+  document.getElementById("admSpinConfigForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const submitBtn = e.target.querySelector('button[type="submit"]');
     if (draftSlices.length < 2) return showToast("কমপক্ষে ২টি স্লাইস থাকতে হবে।", "warning");
@@ -10764,67 +14189,42 @@ function renderAdminSettings(container) {
       if (submitBtn) submitBtn.disabled = false;
     }
   });
+}
 
-  document.getElementById("admDailyBonusForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const submitBtn = e.target.querySelector('button[type="submit"]');
-    const dailyBonusEnabled = document.getElementById("setDailyEnabled").value === "true";
-    const dailyBonusAmount = Math.min(1000, Math.max(0, Number(document.getElementById("setDailyBonusAmt").value)));
-    const dailyBonusCooldownHours = Math.min(48, Math.max(1, Math.round(Number(document.getElementById("setDailyCooldownHrs").value || 20))));
-    if (!Number.isFinite(dailyBonusAmount) || dailyBonusAmount < 0 || dailyBonusAmount > 1000) {
-      return showToast("ডেইলি বোনাস ৳০ থেকে ৳১০০০-এর মধ্যে দিন।", "warning");
-    }
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      await setDoc(
-        doc(db, "app_config", "public"),
-        {
-          limits: {
-            ...state.appConfig.limits,
-            dailyBonusEnabled,
-            dailyBonusAmount,
-            dailyBonusCooldownHours
-          }
-        },
-        { merge: true }
-      );
-      showToast(`ডেইলি বোনাস সেভ হয়েছে (৳${dailyBonusAmount} / ${dailyBonusCooldownHours} ঘণ্টা)!`, "success");
-    } catch (err) {
-      showToast("ডেইলি বোনাস সেভ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
-    } finally {
-      if (submitBtn) submitBtn.disabled = false;
-    }
-  });
+function renderAdminSettingsPromoPage(container) {
+  container.innerHTML = `
+    <div class="card-surface" style="margin-bottom:14px;">
+      <h3 class="card-title">নতুন প্রোমো কোড তৈরি করুন</h3>
+      <form id="admPromoForm" class="stack-form">
+        <div class="form-grid-2">
+          <div class="form-group"><label>কোড (যেমন: BOOYAH20)</label><input id="admPrCode" required /></div>
+          <div class="form-group"><label>বোনাস (৳)</label><input id="admPrAmt" type="number" required value="20" /></div>
+        </div>
+        <div class="form-group"><label>সর্বোচ্চ ব্যবহার লিমিট</label><input id="admPrMax" type="number" required value="50" /></div>
+        <button type="submit" class="btn btn-primary btn-full">প্রোমো কোড তৈরি করুন</button>
+      </form>
+    </div>
+    <div class="card-surface">
+      <h3 class="card-title">বর্তমান প্রোমো কোড তালিকা (${state.promoCodes.length}টি)</h3>
+      <div>
+        ${
+          state.promoCodes.length
+            ? state.promoCodes
+                .map(
+                  (pr) => `
+            <div class="history-row" style="margin-bottom:8px;">
+              <div><strong>${esc(pr.code)}</strong> · ৳${pr.amount} <p class="row-sub">ব্যবহৃত: ${pr.usedCount}/${pr.maxUses}</p></div>
+              <button type="button" class="btn btn-danger btn-xs" data-adm-del-promo="${esc(pr.code)}">ডিলিট</button>
+            </div>`
+                )
+                .join("")
+            : `<div class="empty-state">কোনো প্রোমো কোড নেই।</div>`
+        }
+      </div>
+    </div>
+  `;
 
-  document.getElementById("admSettingsForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const submitBtn = e.target.querySelector('button[type="submit"]');
-    const customChallengeCommissionPercent = Math.min(50, Math.max(0, Number(document.getElementById("setChCommPct").value || 0)));
-    const referralBonusAmount = Math.min(500, Math.max(0, Number(document.getElementById("setRefer").value)));
-
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      await setDoc(
-        doc(db, "app_config", "public"),
-        {
-          maintenanceMode: document.getElementById("setMaint").value === "true",
-          limits: {
-            ...state.appConfig.limits,
-            customChallengeCommissionPercent,
-            referralBonusAmount
-          }
-        },
-        { merge: true }
-      );
-      showToast("সেটিংস সেভ হয়েছে!", "success");
-    } catch (err) {
-      showToast("সেটিংস সেভ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
-    } finally {
-      if (submitBtn) submitBtn.disabled = false;
-    }
-  });
-
-  document.getElementById("admPromoForm").addEventListener("submit", async (e) => {
+  document.getElementById("admPromoForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const code = document.getElementById("admPrCode").value.trim().toUpperCase();
@@ -10851,14 +14251,31 @@ function renderAdminSettings(container) {
       });
       e.target.reset();
       showToast("প্রোমো কোড তৈরি হয়েছে!", "success");
+      renderAdminView(true);
     } catch (err) {
       showToast("প্রোমো কোড তৈরি করতে সমস্যা: " + (err.message || ""), "error");
     } finally {
       if (submitBtn) submitBtn.disabled = false;
     }
   });
+}
 
-  document.getElementById("admPassChangeForm").addEventListener("submit", async (e) => {
+function renderAdminSettingsPasscodePage(container) {
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">অ্যাডমিন পাসকোড পরিবর্তন</h3>
+      <p class="card-desc">অ্যাডমিন প্যানেলে প্রবেশের জন্য নতুন পাসকোড সেট করুন।</p>
+      <form id="admPassChangeForm" class="stack-form">
+        <div class="form-group">
+          <label for="admNewPassInput">নতুন পাসকোড</label>
+          <input id="admNewPassInput" type="password" required placeholder="নতুন পাসকোড লিখুন" />
+        </div>
+        <button type="submit" class="btn btn-primary btn-full">পাসকোড পরিবর্তন করুন</button>
+      </form>
+    </div>
+  `;
+
+  document.getElementById("admPassChangeForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const passcode = document.getElementById("admNewPassInput").value.trim();
@@ -10926,6 +14343,7 @@ function renderAdminUsers(container) {
           </div>
         </div>
         <div class="admin-btn-row">
+          <button type="button" class="btn btn-outline btn-xs" data-adm-inspect-user="${esc(u.uid)}" data-fallback-name="${esc(u.name || "Player")}" data-fallback-numid="${esc(u.numericId || "")}">তথ্য দেখুন</button>
           <button type="button" class="btn btn-emerald btn-xs" data-adm-add-bal="${esc(u.uid)}">ব্যালেন্স যোগ</button>
           <button type="button" class="btn ${u.banned ? "btn-sky" : "btn-danger"} btn-xs" data-adm-ban-user="${esc(u.uid)}">${u.banned ? "Unban" : "Ban"}</button>
         </div>
@@ -10934,16 +14352,195 @@ function renderAdminUsers(container) {
       .join("");
   };
   renderFiltered();
-  document.getElementById("admUserSearch").addEventListener("input", (e) => renderFiltered(e.target.value));
+  document.getElementById("admUserSearch")?.addEventListener("input", (e) => renderFiltered(e.target.value));
 }
 
-function renderAdminQuests(container) {
+async function renderAdminUserInspectPage(container, targetUid, fallbackName = "Player", fallbackNumId = "") {
+  container.innerHTML = `<div class="card-surface"><p class="row-sub">ইউজারের তথ্য লোড হচ্ছে...</p></div>`;
+
+  let userObj = targetUid ? findParticipantLookupUser(targetUid, state.adminUsers) : null;
+  if (targetUid && (!userObj || !userObj.email || !userObj.username)) {
+    try {
+      const snap = await getDoc(doc(db, "users", targetUid));
+      if (snap.exists()) {
+        userObj = { id: snap.id, ...(userObj || {}), ...snap.data() };
+      }
+    } catch {}
+  }
+
+  const displayName = String(userObj?.name || fallbackName || "Player").trim();
+  const numericId = String(userObj?.numericId || fallbackNumId || "").trim();
+  const cleanUsername = String(userObj?.username || "").replace(/^@+/, "").trim();
+  const email = String(userObj?.email || "").trim();
+  const ign = String(userObj?.ign || "").trim();
+
+  const idCodeDisplay = numericId ? `#${numericId}` : "তথ্য পাওয়া যায়নি";
+  const usernameDisplay = cleanUsername ? `@${cleanUsername}` : "তথ্য পাওয়া যায়নি";
+  const emailDisplay = email || "তথ্য পাওয়া যায়নি";
+
+  container.innerHTML = `
+    <div class="card-surface">
+      <div class="adm-user-popup-card">
+        <div class="adm-user-popup-head">
+          <div class="adm-user-popup-avatar">${buildAvatarInnerHtml({
+            name: displayName,
+            photoURL: userObj?.photoURL || "",
+            avatarId: userObj?.avatarId || "initial"
+          })}</div>
+          <div class="adm-user-popup-title-wrap">
+            <strong class="adm-user-popup-name" data-i18n-skip="true">${esc(displayName)}</strong>
+            ${ign ? `<span class="adm-user-popup-ign" data-i18n-skip="true">IGN: ${esc(ign)}</span>` : ""}
+          </div>
+          ${userObj?.banned ? '<span class="status-label status-rejected">BANNED</span>' : ""}
+        </div>
+
+        <div class="adm-hub-kpi-strip" style="margin-top:6px;">
+          <div class="adm-hub-kpi-item"><span>ডিপোজিট ব্যালেন্স</span><strong class="tabular">৳${Number(userObj?.depositBalance || 0)}</strong></div>
+          <div class="adm-hub-kpi-item"><span>উইনিং ব্যালেন্স</span><strong class="tabular">৳${Number(userObj?.winningBalance || 0)}</strong></div>
+          <div class="adm-hub-kpi-item"><span>মোট খেলা</span><strong class="tabular">${Number(userObj?.matchesPlayed || 0)}</strong></div>
+          <div class="adm-hub-kpi-item"><span>মোট আয়</span><strong class="tabular">৳${Number(userObj?.totalEarned || 0)}</strong></div>
+        </div>
+
+        <div class="adm-user-popup-rows">
+          <div class="adm-user-popup-row">
+            <div class="adm-user-popup-meta">
+              <span class="adm-user-popup-label">আইডি কোড</span>
+              <strong class="adm-user-popup-val" ${numericId ? 'data-i18n-skip="true"' : ""}>${esc(idCodeDisplay)}</strong>
+            </div>
+            ${numericId ? `<button type="button" class="btn btn-outline btn-xs" data-adm-copy-user-val="${esc(numericId)}">কপি</button>` : ""}
+          </div>
+          <div class="adm-user-popup-row">
+            <div class="adm-user-popup-meta">
+              <span class="adm-user-popup-label">ইউজারনেম</span>
+              <strong class="adm-user-popup-val" ${cleanUsername ? 'data-i18n-skip="true"' : ""}>${esc(usernameDisplay)}</strong>
+            </div>
+            ${cleanUsername ? `<button type="button" class="btn btn-outline btn-xs" data-adm-copy-user-val="${esc(usernameDisplay)}">কপি</button>` : ""}
+          </div>
+          <div class="adm-user-popup-row">
+            <div class="adm-user-popup-meta">
+              <span class="adm-user-popup-label">জিমেইল</span>
+              <strong class="adm-user-popup-val" ${email ? 'data-i18n-skip="true"' : ""}>${esc(emailDisplay)}</strong>
+            </div>
+            ${email ? `<button type="button" class="btn btn-outline btn-xs" data-adm-copy-user-val="${esc(email)}">কপি</button>` : ""}
+          </div>
+        </div>
+      </div>
+
+      ${
+        targetUid
+          ? `<div class="admin-btn-row" style="margin-top:14px;">
+               <button type="button" class="btn btn-emerald btn-sm" data-adm-add-bal="${esc(targetUid)}">ব্যালেন্স যোগ করুন</button>
+               <button type="button" id="admInspectBanBtn" class="btn ${userObj?.banned ? "btn-sky" : "btn-danger"} btn-sm">${userObj?.banned ? "Unban করুন" : "Ban করুন"}</button>
+               <button type="button" id="admInspectBackBtn" class="btn btn-outline btn-sm">ফিরে যান</button>
+             </div>`
+          : `<div class="admin-btn-row" style="margin-top:14px;"><button type="button" id="admInspectBackBtn" class="btn btn-outline btn-sm">ফিরে যান</button></div>`
+      }
+    </div>
+  `;
+
+  container.querySelectorAll("[data-adm-copy-user-val]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      copyText(btn.dataset.admCopyUserVal || "", "কপি করা হয়েছে!");
+    });
+  });
+
+  document.getElementById("admInspectBackBtn")?.addEventListener("click", () => popAdminPage());
+
+  document.getElementById("admInspectBanBtn")?.addEventListener("click", async (ev) => {
+    if (!targetUid) return;
+    ev.currentTarget.disabled = true;
+    try {
+      const nextBan = !Boolean(userObj?.banned);
+      await updateDoc(doc(db, "users", targetUid), { banned: nextBan });
+      showToast(nextBan ? "ইউজার Ban করা হয়েছে।" : "ইউজার Unban করা হয়েছে।", "info");
+      renderAdminView(true);
+    } catch (err) {
+      ev.currentTarget.disabled = false;
+      showToast("স্ট্যাটাস আপডেট ব্যর্থ: " + (err.message || ""), "error");
+    }
+  });
+}
+
+function renderAdminUserAddBalancePage(container, uid) {
+  const u = state.adminUsers.find((x) => x.uid === uid);
+  if (!u) {
+    container.innerHTML = `<div class="empty-state">ইউজার পাওয়া যায়নি।</div>`;
+    return;
+  }
+
+  container.innerHTML = `
+    <div class="card-surface" style="margin-bottom:12px;">
+      <h3 class="card-title">${esc(u.name || "Player")} (#${esc(u.numericId || "—")})</h3>
+      <p class="row-sub">বর্তমান ডিপোজিট: ৳${Number(u.depositBalance || 0)} · উইনিং: ৳${Number(u.winningBalance || 0)}</p>
+    </div>
+    <div class="card-surface">
+      <h3 class="card-title">সরাসরি ব্যালেন্স যোগ করুন</h3>
+      <form id="admDirectBalForm" class="stack-form">
+        <div class="form-group">
+          <label>ব্যালেন্স ধরন</label>
+          <select id="admBalType">
+            <option value="depositBalance">Deposit Balance</option>
+            <option value="winningBalance">Winning Balance</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>টাকার পরিমাণ (৳)</label>
+          <input id="admBalAmt" type="number" min="1" required value="50" />
+        </div>
+        <div class="admin-btn-row">
+          <button type="submit" class="btn btn-primary" style="flex:1;">ব্যালেন্স যোগ করুন</button>
+          <button type="button" id="admBalCancelBtn" class="btn btn-outline">বাতিল</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  document.getElementById("admBalCancelBtn")?.addEventListener("click", () => popAdminPage());
+
+  document.getElementById("admDirectBalForm")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const submitBtn = ev.target.querySelector('button[type="submit"]');
+    const field = document.getElementById("admBalType").value;
+    const amt = Number(document.getElementById("admBalAmt").value);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      return showToast("সঠিক ধনাত্মক টাকার পরিমাণ লিখুন।", "warning");
+    }
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await runTransaction(db, async (tx) => {
+        const uRef = doc(db, "users", u.uid);
+        const uSnap = await tx.get(uRef);
+        if (!uSnap.exists()) throw new Error("ইউজার পাওয়া যায়নি।");
+        const cur = Number(uSnap.data()[field] || 0);
+        tx.update(uRef, { [field]: cur + amt, updatedAt: serverTimestamp() });
+        const nid = `notif_adm_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+        tx.set(doc(db, "notifications", nid), {
+          id: nid,
+          uid: u.uid,
+          title: "অ্যাডমিন ব্যালেন্স আপডেট",
+          message: `আপনার অ্যাকাউন্টে অ্যাডমিন ৳${amt} যোগ করেছেন।`,
+          type: "success",
+          read: false,
+          createdAtMs: Date.now(),
+          createdAt: serverTimestamp()
+        });
+      });
+      showToast("ব্যালেন্স যোগ হয়েছে!", "success");
+      popAdminPage();
+    } catch (err) {
+      showToast(err.message || "ব্যালেন্স যোগ করতে সমস্যা হয়েছে।", "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
+
+function getSanitizedQuestsDraft() {
   const questsList = Array.isArray(state.appConfig.quests)
     ? state.appConfig.quests
     : DEFAULT_APP_CONFIG.quests;
-
   const allowedTypes = ["matches_played", "deposit_amount", "squad_wins", "kills", "referrals"];
-  const draftQuests = questsList.map((q, idx) => ({
+  return questsList.map((q, idx) => ({
     id: q.id || `q_${idx + 1}`,
     title: q.title || "",
     desc: q.desc || "",
@@ -10952,77 +14549,36 @@ function renderAdminQuests(container) {
     target: Math.max(1, Number(q.target || 1)),
     reward: Math.min(1000, Math.max(1, Number(q.reward || 5)))
   }));
+}
 
-  const sanitizeQuestPayload = (list) =>
-    list.slice(0, 20).map((q, idx) => ({
-      id: String(q.id || `q_${idx + 1}`).replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 50),
-      title: String(q.title || "").trim().slice(0, 80) || "মিশন",
-      desc: String(q.desc || "").trim().slice(0, 140) || "টার্গেট পূরণ করে বোনাস জিতুন",
-      cycle: q.cycle === "weekly" ? "weekly" : "daily",
-      type: allowedTypes.includes(q.type) ? q.type : "matches_played",
-      target: Math.min(100000, Math.max(1, Number(q.target || 1))),
-      reward: Math.min(1000, Math.max(1, Number(q.reward || 5)))
-    }));
+async function saveQuestsToDb(list, msg = "মিশন ও টাস্ক আপডেট সেভ হয়েছে!") {
+  const allowedTypes = ["matches_played", "deposit_amount", "squad_wins", "kills", "referrals"];
+  const cleaned = list.slice(0, 20).map((q, idx) => ({
+    id: String(q.id || `q_${idx + 1}`).replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 50),
+    title: String(q.title || "").trim().slice(0, 80) || "মিশন",
+    desc: String(q.desc || "").trim().slice(0, 140) || "টার্গেট পূরণ করে বোনাস জিতুন",
+    cycle: q.cycle === "weekly" ? "weekly" : "daily",
+    type: allowedTypes.includes(q.type) ? q.type : "matches_played",
+    target: Math.min(100000, Math.max(1, Number(q.target || 1))),
+    reward: Math.min(1000, Math.max(1, Number(q.reward || 5)))
+  }));
+  await setDoc(doc(db, "app_config", "public"), { quests: cleaned }, { merge: true });
+  showToast(msg, "success");
+}
 
-  const saveQuestsToDb = async (list, msg = "মিশন ও টাস্ক আপডেট সেভ হয়েছে!") => {
-    const cleaned = sanitizeQuestPayload(list);
-    await setDoc(doc(db, "app_config", "public"), { quests: cleaned }, { merge: true });
-    showToast(msg, "success");
-  };
+function renderAdminQuests(container) {
+  const draftQuests = getSanitizedQuestsDraft();
 
   container.innerHTML = `
-    <div class="card-surface" style="margin-bottom:14px;">
-      <h3 class="card-title">নতুন মিশন ও টাস্ক যোগ করুন</h3>
-      <p class="card-desc">ডেইলি বা সাপ্তাহিক মিশন—কতটি ম্যাচ খেললে, কত টাকা ডিপোজিট করলে, বা কত কিল/রেফার করলে কত টাকা বোনাস পাবে তা এখান থেকে যোগ করুন।</p>
-      <form id="admNewQuestForm" class="stack-form">
-        <div class="form-grid-2">
-          <div class="form-group">
-            <label for="newQTitle">মিশন শিরোনাম</label>
-            <input id="newQTitle" type="text" required maxlength="80" placeholder="যেমন: আজ ৫০০ টাকা ডিপোজিট করুন" />
-          </div>
-          <div class="form-group">
-            <label for="newQDesc">মিশনের বিবরণ</label>
-            <input id="newQDesc" type="text" required maxlength="140" placeholder="যেমন: আজ ৳৫০০ ডিপোজিট অ্যাপ্রুভ হলে ৳২৫ বোনাস" />
-          </div>
-        </div>
-        <div class="form-grid-2">
-          <div class="form-group">
-            <label for="newQCycle">সময়কাল (Cycle)</label>
-            <select id="newQCycle">
-              <option value="daily">ডেইলি (Daily)</option>
-              <option value="weekly">সাপ্তাহিক (Weekly)</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label for="newQType">মিশনের ধরন (Goal Type)</label>
-            <select id="newQType">
-              <option value="matches_played">ম্যাচ খেলা (Matches Played)</option>
-              <option value="deposit_amount">মোট ডিপোজিট ৳ (Deposit Amount)</option>
-              <option value="squad_wins">স্কোয়াড জয় (Squad Wins)</option>
-              <option value="kills">মোট কিল (Total Kills)</option>
-              <option value="referrals">রেফার সংখ্যা (Referrals)</option>
-            </select>
-          </div>
-        </div>
-        <div class="form-grid-2">
-          <div class="form-group">
-            <label for="newQTarget" id="newQTargetLabel">টার্গেট সংখ্যা (ম্যাচ/সংখ্যা বা ডিপোজিট ৳)</label>
-            <input id="newQTarget" type="number" min="1" max="100000" required value="3" />
-          </div>
-          <div class="form-group">
-            <label for="newQReward">বোনাস পুরস্কার (৳, সর্বোচ্চ ১০০০)</label>
-            <input id="newQReward" type="number" min="1" max="1000" required value="10" />
-          </div>
-        </div>
-        <button type="submit" class="btn btn-emerald">+ নতুন মিশন যোগ ও সেভ করুন</button>
-      </form>
+    <div style="margin-bottom:14px;">
+      <button type="button" class="btn btn-emerald btn-full" data-adm-open-page="quest_add">+ নতুন মিশন যোগ করুন</button>
     </div>
 
     <div class="card-surface">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
         <div>
           <h3 class="card-title" style="margin-bottom:2px;">সক্রিয় মিশন ও টাস্ক তালিকা (<span id="admQuestCountBadge">${draftQuests.length}</span>টি)</h3>
-          <p class="row-sub">যেকোনো মিশন এডিট করে "সব মিশন সেভ করুন" চাপুন অথবা সাথে সাথে ডিলিট করুন।</p>
+          <p class="row-sub">যেকোনো মিশন এডিট করে "সব মিশন সেভ করুন" চাপুন অথবা ডিলিট করুন।</p>
         </div>
       </div>
       <form id="admQuestsForm" class="stack-form">
@@ -11038,7 +14594,7 @@ function renderAdminQuests(container) {
     if (countEl) countEl.textContent = String(draftQuests.length);
     if (!qWrap) return;
     if (!draftQuests.length) {
-      qWrap.innerHTML = `<div class="empty-state">কোনো মিশন নেই। উপরের ফর্ম থেকে নতুন মিশন যোগ করুন।</div>`;
+      qWrap.innerHTML = `<div class="empty-state">কোনো মিশন নেই। উপরের বাটন থেকে নতুন মিশন যোগ করুন।</div>`;
       return;
     }
     qWrap.innerHTML = draftQuests
@@ -11083,43 +14639,7 @@ function renderAdminQuests(container) {
 
   renderQuestDraftRows();
 
-  document.getElementById("newQType").addEventListener("change", (e) => {
-    const lbl = document.getElementById("newQTargetLabel");
-    if (lbl) {
-      lbl.textContent = e.target.value === "deposit_amount"
-        ? "টার্গেট ডিপোজিট পরিমাণ (৳)"
-        : "টার্গেট সংখ্যা (ম্যাচ / কিল / রেফার)";
-    }
-  });
-
-  document.getElementById("admNewQuestForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    if (draftQuests.length >= 20) return showToast("সর্বোচ্চ ২০টি মিশন রাখা যাবে।", "warning");
-    const submitBtn = e.target.querySelector('button[type="submit"]');
-    const newItem = {
-      id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-      title: document.getElementById("newQTitle").value.trim(),
-      desc: document.getElementById("newQDesc").value.trim(),
-      cycle: document.getElementById("newQCycle").value === "weekly" ? "weekly" : "daily",
-      type: document.getElementById("newQType").value,
-      target: Number(document.getElementById("newQTarget").value || 1),
-      reward: Number(document.getElementById("newQReward").value || 5)
-    };
-    draftQuests.unshift(newItem);
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      await saveQuestsToDb(draftQuests, "নতুন মিশন যোগ ও সেভ হয়েছে!");
-      e.target.reset();
-      renderQuestDraftRows();
-    } catch (err) {
-      draftQuests.shift();
-      showToast("মিশন যোগ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
-    } finally {
-      if (submitBtn) submitBtn.disabled = false;
-    }
-  });
-
-  document.getElementById("admQuestRows").addEventListener("input", (e) => {
+  document.getElementById("admQuestRows")?.addEventListener("input", (e) => {
     const idx = Number(e.target.dataset.qidx);
     if (Number.isNaN(idx) || !draftQuests[idx]) return;
     if (e.target.classList.contains("adm-q-title")) draftQuests[idx].title = e.target.value;
@@ -11128,12 +14648,11 @@ function renderAdminQuests(container) {
     else if (e.target.classList.contains("adm-q-type")) {
       draftQuests[idx].type = e.target.value;
       renderQuestDraftRows();
-    }
-    else if (e.target.classList.contains("adm-q-target")) draftQuests[idx].target = Number(e.target.value || 1);
+    } else if (e.target.classList.contains("adm-q-target")) draftQuests[idx].target = Number(e.target.value || 1);
     else if (e.target.classList.contains("adm-q-reward")) draftQuests[idx].reward = Number(e.target.value || 5);
   });
 
-  document.getElementById("admQuestRows").addEventListener("click", async (e) => {
+  document.getElementById("admQuestRows")?.addEventListener("click", async (e) => {
     const delBtn = e.target.closest(".adm-q-del");
     if (!delBtn) return;
     const idx = Number(delBtn.dataset.qidx);
@@ -11150,7 +14669,7 @@ function renderAdminQuests(container) {
     }
   });
 
-  document.getElementById("admQuestsForm").addEventListener("submit", async (e) => {
+  document.getElementById("admQuestsForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const submitBtn = e.target.querySelector('button[type="submit"]');
     if (submitBtn) submitBtn.disabled = true;
@@ -11164,48 +14683,127 @@ function renderAdminQuests(container) {
   });
 }
 
-function renderAdminFaqs(container) {
+function renderAdminQuestAddPage(container) {
+  const draftQuests = getSanitizedQuestsDraft();
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">নতুন মিশন ও টাস্ক যোগ করুন</h3>
+      <p class="card-desc">ডেইলি বা সাপ্তাহিক মিশন—কতটি ম্যাচ খেললে, কত টাকা ডিপোজিট করলে, বা কত কিল/রেফার করলে কত টাকা বোনাস পাবে তা এখান থেকে যোগ করুন।</p>
+      <form id="admNewQuestForm" class="stack-form">
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="newQTitle">মিশন শিরোনাম</label>
+            <input id="newQTitle" type="text" required maxlength="80" placeholder="যেমন: আজ ৫০০ টাকা ডিপোজিট করুন" />
+          </div>
+          <div class="form-group">
+            <label for="newQDesc">মিশনের বিবরণ</label>
+            <input id="newQDesc" type="text" required maxlength="140" placeholder="যেমন: আজ ৳৫০০ ডিপোজিট অ্যাপ্রুভ হলে ৳২৫ বোনাস" />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="newQCycle">সময়কাল (Cycle)</label>
+            <select id="newQCycle">
+              <option value="daily">ডেইলি (Daily)</option>
+              <option value="weekly">সাপ্তাহিক (Weekly)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="newQType">মিশনের ধরন (Goal Type)</label>
+            <select id="newQType">
+              <option value="matches_played">ম্যাচ খেলা (Matches Played)</option>
+              <option value="deposit_amount">মোট ডিপোজিট ৳ (Deposit Amount)</option>
+              <option value="squad_wins">স্কোয়াড জয় (Squad Wins)</option>
+              <option value="kills">মোট কিল (Total Kills)</option>
+              <option value="referrals">রেফার সংখ্যা (Referrals)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="newQTarget" id="newQTargetLabel">টার্গেট সংখ্যা (ম্যাচ/সংখ্যা বা ডিপোজিট ৳)</label>
+            <input id="newQTarget" type="number" min="1" max="100000" required value="3" />
+          </div>
+          <div class="form-group">
+            <label for="newQReward">বোনাস পুরস্কার (৳, সর্বোচ্চ ১০০০)</label>
+            <input id="newQReward" type="number" min="1" max="1000" required value="10" />
+          </div>
+        </div>
+        <div class="admin-btn-row">
+          <button type="submit" class="btn btn-emerald" style="flex:1;">+ নতুন মিশন যোগ ও সেভ করুন</button>
+          <button type="button" id="admNewQuestCancelBtn" class="btn btn-outline">বাতিল</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  document.getElementById("admNewQuestCancelBtn")?.addEventListener("click", () => popAdminPage());
+  document.getElementById("newQType")?.addEventListener("change", (e) => {
+    const lbl = document.getElementById("newQTargetLabel");
+    if (lbl) {
+      lbl.textContent = e.target.value === "deposit_amount"
+        ? "টার্গেট ডিপোজিট পরিমাণ (৳)"
+        : "টার্গেট সংখ্যা (ম্যাচ / কিল / রেফার)";
+    }
+  });
+
+  document.getElementById("admNewQuestForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (draftQuests.length >= 20) return showToast("সর্বোচ্চ ২০টি মিশন রাখা যাবে।", "warning");
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    const newItem = {
+      id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      title: document.getElementById("newQTitle").value.trim(),
+      desc: document.getElementById("newQDesc").value.trim(),
+      cycle: document.getElementById("newQCycle").value === "weekly" ? "weekly" : "daily",
+      type: document.getElementById("newQType").value,
+      target: Number(document.getElementById("newQTarget").value || 1),
+      reward: Number(document.getElementById("newQReward").value || 5)
+    };
+    draftQuests.unshift(newItem);
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await saveQuestsToDb(draftQuests, "নতুন মিশন যোগ ও সেভ হয়েছে!");
+      popAdminPage();
+    } catch (err) {
+      draftQuests.shift();
+      showToast("মিশন যোগ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
+
+function getSanitizedFaqsDraft() {
   const faqList = Array.isArray(state.appConfig.faqs)
     ? state.appConfig.faqs
     : DEFAULT_APP_CONFIG.faqs;
-
-  const draftFaqs = faqList.map((f, idx) => ({
+  return faqList.map((f, idx) => ({
     id: f.id || `faq_${idx + 1}`,
     question: f.question || "",
     answer: f.answer || ""
   }));
+}
 
-  const sanitizeFaqPayload = (list) =>
-    list
-      .filter((f) => String(f.question || "").trim() || String(f.answer || "").trim())
-      .slice(0, 30)
-      .map((f, idx) => ({
-        id: String(f.id || `faq_${idx + 1}`).replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 50),
-        question: String(f.question || "").trim().slice(0, 220) || "প্রশ্ন",
-        answer: String(f.answer || "").trim().slice(0, 1200) || ""
-      }));
+async function saveFaqsToDb(list, msg = "প্রশ্ন ও উত্তর সেভ হয়েছে!") {
+  const cleaned = list
+    .filter((f) => String(f.question || "").trim() || String(f.answer || "").trim())
+    .slice(0, 30)
+    .map((f, idx) => ({
+      id: String(f.id || `faq_${idx + 1}`).replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 50),
+      question: String(f.question || "").trim().slice(0, 220) || "প্রশ্ন",
+      answer: String(f.answer || "").trim().slice(0, 1200) || ""
+    }));
+  await setDoc(doc(db, "app_config", "public"), { faqs: cleaned }, { merge: true });
+  showToast(msg, "success");
+}
 
-  const saveFaqsToDb = async (list, msg = "প্রশ্ন ও উত্তর সেভ হয়েছে!") => {
-    const cleaned = sanitizeFaqPayload(list);
-    await setDoc(doc(db, "app_config", "public"), { faqs: cleaned }, { merge: true });
-    showToast(msg, "success");
-  };
+function renderAdminFaqs(container) {
+  const draftFaqs = getSanitizedFaqsDraft();
 
   container.innerHTML = `
-    <div class="card-surface" style="margin-bottom:14px;">
-      <h3 class="card-title">নতুন প্রশ্ন ও উত্তর যোগ করুন</h3>
-      <p class="card-desc">হোম স্ক্রিনের "BooyahDesk সম্পর্কে সাধারণ প্রশ্ন (FAQ)" সেকশনে নতুন প্রশ্ন ও উত্তর যুক্ত করুন।</p>
-      <form id="admNewFaqForm" class="stack-form">
-        <div class="form-group">
-          <label for="admNewFaqQ">প্রশ্ন (Question)</label>
-          <input id="admNewFaqQ" type="text" required maxlength="220" placeholder="যেমন: ম্যাচের টাকা কত মিনিটে পাওয়া যায়?" />
-        </div>
-        <div class="form-group">
-          <label for="admNewFaqA">উত্তর (Answer)</label>
-          <textarea id="admNewFaqA" required maxlength="1200" placeholder="বিস্তারিত উত্তর এখানে লিখুন..."></textarea>
-        </div>
-        <button type="submit" class="btn btn-emerald">+ নতুন প্রশ্ন ও উত্তর যোগ করুন</button>
-      </form>
+    <div style="margin-bottom:14px;">
+      <button type="button" class="btn btn-emerald btn-full" data-adm-open-page="faq_add">+ নতুন প্রশ্ন ও উত্তর যোগ করুন</button>
     </div>
 
     <div class="card-surface">
@@ -11224,7 +14822,7 @@ function renderAdminFaqs(container) {
     if (countEl) countEl.textContent = String(draftFaqs.length);
     if (!wrap) return;
     if (!draftFaqs.length) {
-      wrap.innerHTML = `<div class="empty-state">কোনো প্রশ্ন ও উত্তর নেই। উপরের ফর্ম থেকে নতুন যুক্ত করুন।</div>`;
+      wrap.innerHTML = `<div class="empty-state">কোনো প্রশ্ন ও উত্তর নেই। উপরের বাটন থেকে নতুন যুক্ত করুন।</div>`;
       return;
     }
     wrap.innerHTML = draftFaqs
@@ -11254,37 +14852,14 @@ function renderAdminFaqs(container) {
 
   renderFaqRows();
 
-  document.getElementById("admNewFaqForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    if (draftFaqs.length >= 30) return showToast("সর্বোচ্চ ৩০টি প্রশ্ন রাখা যাবে।", "warning");
-    const submitBtn = e.target.querySelector('button[type="submit"]');
-    const newItem = {
-      id: `faq_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-      question: document.getElementById("admNewFaqQ").value.trim(),
-      answer: document.getElementById("admNewFaqA").value.trim()
-    };
-    draftFaqs.push(newItem);
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      await saveFaqsToDb(draftFaqs, "নতুন প্রশ্ন ও উত্তর যোগ হয়েছে!");
-      e.target.reset();
-      renderFaqRows();
-    } catch (err) {
-      draftFaqs.pop();
-      showToast("প্রশ্ন যোগ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
-    } finally {
-      if (submitBtn) submitBtn.disabled = false;
-    }
-  });
-
-  document.getElementById("admFaqRows").addEventListener("input", (e) => {
+  document.getElementById("admFaqRows")?.addEventListener("input", (e) => {
     const idx = Number(e.target.dataset.fidx);
     if (Number.isNaN(idx) || !draftFaqs[idx]) return;
     if (e.target.classList.contains("adm-faq-q")) draftFaqs[idx].question = e.target.value;
     else if (e.target.classList.contains("adm-faq-a")) draftFaqs[idx].answer = e.target.value;
   });
 
-  document.getElementById("admFaqRows").addEventListener("click", async (e) => {
+  document.getElementById("admFaqRows")?.addEventListener("click", async (e) => {
     const upBtn = e.target.closest(".adm-faq-up");
     if (upBtn) {
       const idx = Number(upBtn.dataset.fidx);
@@ -11319,7 +14894,7 @@ function renderAdminFaqs(container) {
     }
   });
 
-  document.getElementById("admFaqsForm").addEventListener("submit", async (e) => {
+  document.getElementById("admFaqsForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const submitBtn = e.target.querySelector('button[type="submit"]');
     if (submitBtn) submitBtn.disabled = true;
@@ -11333,54 +14908,86 @@ function renderAdminFaqs(container) {
   });
 }
 
-function renderAdminGuides(container) {
+function renderAdminFaqAddPage(container) {
+  const draftFaqs = getSanitizedFaqsDraft();
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">নতুন প্রশ্ন ও উত্তর যোগ করুন</h3>
+      <p class="card-desc">হোম স্ক্রিনের "BooyahDesk সম্পর্কে সাধারণ প্রশ্ন (FAQ)" সেকশনে নতুন প্রশ্ন ও উত্তর যুক্ত করুন।</p>
+      <form id="admNewFaqForm" class="stack-form">
+        <div class="form-group">
+          <label for="admNewFaqQ">প্রশ্ন (Question)</label>
+          <input id="admNewFaqQ" type="text" required maxlength="220" placeholder="যেমন: ম্যাচের টাকা কত মিনিটে পাওয়া যায়?" />
+        </div>
+        <div class="form-group">
+          <label for="admNewFaqA">উত্তর (Answer)</label>
+          <textarea id="admNewFaqA" required maxlength="1200" rows="5" placeholder="বিস্তারিত উত্তর এখানে লিখুন..."></textarea>
+        </div>
+        <div class="admin-btn-row">
+          <button type="submit" class="btn btn-emerald" style="flex:1;">+ নতুন প্রশ্ন ও উত্তর যোগ করুন</button>
+          <button type="button" id="admNewFaqCancelBtn" class="btn btn-outline">বাতিল</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  document.getElementById("admNewFaqCancelBtn")?.addEventListener("click", () => popAdminPage());
+
+  document.getElementById("admNewFaqForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (draftFaqs.length >= 30) return showToast("সর্বোচ্চ ৩০টি প্রশ্ন রাখা যাবে।", "warning");
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    const newItem = {
+      id: `faq_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      question: document.getElementById("admNewFaqQ").value.trim(),
+      answer: document.getElementById("admNewFaqA").value.trim()
+    };
+    draftFaqs.push(newItem);
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await saveFaqsToDb(draftFaqs, "নতুন প্রশ্ন ও উত্তর যোগ হয়েছে!");
+      popAdminPage();
+    } catch (err) {
+      draftFaqs.pop();
+      showToast("প্রশ্ন যোগ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
+
+function getSanitizedGuidesDraft() {
   const guideList = Array.isArray(state.appConfig.fullGuides)
     ? state.appConfig.fullGuides
     : DEFAULT_APP_CONFIG.fullGuides;
-
-  const draftGuides = guideList.map((g, idx) => ({
+  return guideList.map((g, idx) => ({
     id: g.id || `guide_${idx + 1}`,
     title: g.title || "",
     body: g.body || "",
     linkUrl: g.linkUrl || ""
   }));
+}
 
-  const sanitizeGuidePayload = (list) =>
-    list
-      .filter((g) => String(g.title || "").trim() || String(g.body || "").trim())
-      .slice(0, 30)
-      .map((g, idx) => ({
-        id: String(g.id || `guide_${idx + 1}`).replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 50),
-        title: String(g.title || "").trim().slice(0, 140) || "গাইড",
-        body: String(g.body || "").trim().slice(0, 1800) || "",
-        linkUrl: sanitizeSafeUrl(g.linkUrl || "") || ""
-      }));
+async function saveGuidesToDb(list, msg = "FULL GUIDE তালিকা সেভ হয়েছে!") {
+  const cleaned = list
+    .filter((g) => String(g.title || "").trim() || String(g.body || "").trim())
+    .slice(0, 30)
+    .map((g, idx) => ({
+      id: String(g.id || `guide_${idx + 1}`).replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 50),
+      title: String(g.title || "").trim().slice(0, 140) || "গাইড",
+      body: String(g.body || "").trim().slice(0, 1800) || "",
+      linkUrl: sanitizeSafeUrl(g.linkUrl || "") || ""
+    }));
+  await setDoc(doc(db, "app_config", "public"), { fullGuides: cleaned }, { merge: true });
+  showToast(msg, "success");
+}
 
-  const saveGuidesToDb = async (list, msg = "FULL GUIDE তালিকা সেভ হয়েছে!") => {
-    const cleaned = sanitizeGuidePayload(list);
-    await setDoc(doc(db, "app_config", "public"), { fullGuides: cleaned }, { merge: true });
-    showToast(msg, "success");
-  };
+function renderAdminGuides(container) {
+  const draftGuides = getSanitizedGuidesDraft();
 
   container.innerHTML = `
-    <div class="card-surface" style="margin-bottom:14px;">
-      <h3 class="card-title">নতুন গাইড যোগ করুন (FULL GUIDE)</h3>
-      <p class="card-desc">হোম স্ক্রিনের "FULL GUIDE" বাটনে ক্লিক করলে ইউজাররা যে গাইড ও টিউটোরিয়াল দেখতে পাবে তা এখান থেকে যোগ বা পরিবর্তন করুন।</p>
-      <form id="admNewGuideForm" class="stack-form">
-        <div class="form-group">
-          <label for="admNewGuideTitle">গাইডের শিরোনাম</label>
-          <input id="admNewGuideTitle" type="text" required maxlength="140" placeholder="যেমন: ১. কীভাবে ম্যাচে জয়েন করবেন" />
-        </div>
-        <div class="form-group">
-          <label for="admNewGuideBody">গাইডের বিস্তারিত বিবরণ</label>
-          <textarea id="admNewGuideBody" required maxlength="1800" placeholder="ধাপে ধাপে নিয়ম বা নির্দেশনা লিখুন..."></textarea>
-        </div>
-        <div class="form-group">
-          <label for="admNewGuideLink">ভিডিও / টিউটোরিয়াল লিংক (ঐচ্ছিক)</label>
-          <input id="admNewGuideLink" type="url" maxlength="400" placeholder="https://youtube.com/..." />
-        </div>
-        <button type="submit" class="btn btn-emerald">+ নতুন গাইড যোগ ও সেভ করুন</button>
-      </form>
+    <div style="margin-bottom:14px;">
+      <button type="button" class="btn btn-emerald btn-full" data-adm-open-page="guide_add">+ নতুন গাইড যোগ করুন (FULL GUIDE)</button>
     </div>
 
     <div class="card-surface">
@@ -11399,7 +15006,7 @@ function renderAdminGuides(container) {
     if (countEl) countEl.textContent = String(draftGuides.length);
     if (!wrap) return;
     if (!draftGuides.length) {
-      wrap.innerHTML = `<div class="empty-state">কোনো গাইড যুক্ত নেই। উপরের ফর্ম থেকে নতুন গাইড যোগ করুন।</div>`;
+      wrap.innerHTML = `<div class="empty-state">কোনো গাইড যুক্ত নেই। উপরের বাটন থেকে নতুন গাইড যোগ করুন।</div>`;
       return;
     }
     wrap.innerHTML = draftGuides
@@ -11433,35 +15040,7 @@ function renderAdminGuides(container) {
 
   renderGuideRows();
 
-  document.getElementById("admNewGuideForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    if (draftGuides.length >= 30) return showToast("সর্বোচ্চ ৩০টি গাইড রাখা যাবে।", "warning");
-    const submitBtn = e.target.querySelector('button[type="submit"]');
-    const rawLink = document.getElementById("admNewGuideLink").value.trim();
-    if (rawLink && !sanitizeSafeUrl(rawLink)) {
-      return showToast("সঠিক https:// লিংক দিন অথবা খালি রাখুন।", "warning");
-    }
-    const newItem = {
-      id: `guide_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-      title: document.getElementById("admNewGuideTitle").value.trim(),
-      body: document.getElementById("admNewGuideBody").value.trim(),
-      linkUrl: rawLink
-    };
-    draftGuides.push(newItem);
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      await saveGuidesToDb(draftGuides, "নতুন গাইড যোগ ও সেভ হয়েছে!");
-      e.target.reset();
-      renderGuideRows();
-    } catch (err) {
-      draftGuides.pop();
-      showToast("গাইড যোগ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
-    } finally {
-      if (submitBtn) submitBtn.disabled = false;
-    }
-  });
-
-  document.getElementById("admGuideRows").addEventListener("input", (e) => {
+  document.getElementById("admGuideRows")?.addEventListener("input", (e) => {
     const idx = Number(e.target.dataset.gidx);
     if (Number.isNaN(idx) || !draftGuides[idx]) return;
     if (e.target.classList.contains("adm-guide-title")) draftGuides[idx].title = e.target.value;
@@ -11469,7 +15048,7 @@ function renderAdminGuides(container) {
     else if (e.target.classList.contains("adm-guide-link")) draftGuides[idx].linkUrl = e.target.value;
   });
 
-  document.getElementById("admGuideRows").addEventListener("click", async (e) => {
+  document.getElementById("admGuideRows")?.addEventListener("click", async (e) => {
     const upBtn = e.target.closest(".adm-guide-up");
     if (upBtn) {
       const idx = Number(upBtn.dataset.gidx);
@@ -11504,7 +15083,7 @@ function renderAdminGuides(container) {
     }
   });
 
-  document.getElementById("admGuidesForm").addEventListener("submit", async (e) => {
+  document.getElementById("admGuidesForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const submitBtn = e.target.querySelector('button[type="submit"]');
     if (submitBtn) submitBtn.disabled = true;
@@ -11518,109 +15097,123 @@ function renderAdminGuides(container) {
   });
 }
 
-function renderAdminRules(container) {
+function renderAdminGuideAddPage(container) {
+  const draftGuides = getSanitizedGuidesDraft();
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">নতুন গাইড যোগ করুন (FULL GUIDE)</h3>
+      <p class="card-desc">হোম স্ক্রিনের "FULL GUIDE" বাটনে ক্লিক করলে ইউজাররা যে গাইড ও টিউটোরিয়াল দেখতে পাবে তা এখান থেকে যোগ করুন।</p>
+      <form id="admNewGuideForm" class="stack-form">
+        <div class="form-group">
+          <label for="admNewGuideTitle">গাইডের শিরোনাম</label>
+          <input id="admNewGuideTitle" type="text" required maxlength="140" placeholder="যেমন: ১. কীভাবে ম্যাচে জয়েন করবেন" />
+        </div>
+        <div class="form-group">
+          <label for="admNewGuideBody">গাইডের বিস্তারিত বিবরণ</label>
+          <textarea id="admNewGuideBody" required maxlength="1800" rows="5" placeholder="ধাপে ধাপে নিয়ম বা নির্দেশনা লিখুন..."></textarea>
+        </div>
+        <div class="form-group">
+          <label for="admNewGuideLink">ভিডিও / টিউটোরিয়াল লিংক (ঐচ্ছিক)</label>
+          <input id="admNewGuideLink" type="url" maxlength="400" placeholder="https://youtube.com/..." />
+        </div>
+        <div class="admin-btn-row">
+          <button type="submit" class="btn btn-emerald" style="flex:1;">+ নতুন গাইড যোগ ও সেভ করুন</button>
+          <button type="button" id="admNewGuideCancelBtn" class="btn btn-outline">বাতিল</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  document.getElementById("admNewGuideCancelBtn")?.addEventListener("click", () => popAdminPage());
+
+  document.getElementById("admNewGuideForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (draftGuides.length >= 30) return showToast("সর্বোচ্চ ৩০টি গাইড রাখা যাবে।", "warning");
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    const rawLink = document.getElementById("admNewGuideLink").value.trim();
+    if (rawLink && !sanitizeSafeUrl(rawLink)) {
+      return showToast("সঠিক https:// লিংক দিন অথবা খালি রাখুন।", "warning");
+    }
+    const newItem = {
+      id: `guide_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      title: document.getElementById("admNewGuideTitle").value.trim(),
+      body: document.getElementById("admNewGuideBody").value.trim(),
+      linkUrl: rawLink
+    };
+    draftGuides.push(newItem);
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await saveGuidesToDb(draftGuides, "নতুন গাইড যোগ ও সেভ হয়েছে!");
+      popAdminPage();
+    } catch (err) {
+      draftGuides.pop();
+      showToast("গাইড যোগ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
+
+
+function getSanitizedRulesDraft() {
   const sourceRules = Array.isArray(state.appConfig?.gameRules) && state.appConfig.gameRules.length
     ? state.appConfig.gameRules
     : DEFAULT_APP_CONFIG.gameRules;
 
-  const draftRules = sourceRules.map((r, idx) => ({
+  return sourceRules.map((r, idx) => ({
     id: r.id || `rule_${idx + 1}`,
     name: r.name || "",
     subtitle: r.subtitle || "Game rules and regulations",
     imageUrl: r.imageUrl || "./cat-br.jpg",
     rules: r.rules || ""
   }));
+}
 
-  const sanitizeRulesPayload = (list) =>
-    list
-      .filter((r) => String(r.name || "").trim() || String(r.rules || "").trim())
-      .slice(0, 25)
-      .map((r, idx) => ({
-        id: String(r.id || `rule_${idx + 1}`).replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 50),
-        name: String(r.name || "").trim().slice(0, 60) || "GAME RULES",
-        subtitle: String(r.subtitle || "").trim().slice(0, 100) || "Game rules and regulations",
-        imageUrl: sanitizeSafeUrl(r.imageUrl || "", true) || "./cat-br.jpg",
-        rules: String(r.rules || "").trim().slice(0, 3000) || "সততার সাথে খেলুন।"
-      }));
+async function saveRulesToDb(list, msg = "গেম রুলস সেভ হয়েছে!") {
+  const cleaned = (list || [])
+    .filter((r) => String(r.name || "").trim() || String(r.rules || "").trim())
+    .slice(0, 25)
+    .map((r, idx) => ({
+      id: String(r.id || `rule_${idx + 1}`).replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 50),
+      name: String(r.name || "").trim().slice(0, 60) || "GAME RULES",
+      subtitle: String(r.subtitle || "").trim().slice(0, 100) || "Game rules and regulations",
+      imageUrl: sanitizeSafeUrl(r.imageUrl || "", true) || "./cat-br.jpg",
+      rules: String(r.rules || "").trim().slice(0, 3000) || "সততার সাথে খেলুন।"
+    }));
+  await setDoc(doc(db, "app_config", "public"), { gameRules: cleaned }, { merge: true });
+  state.appConfig.gameRules = cleaned;
+  showToast(msg, "success");
+}
 
-  const saveRulesToDb = async (list, msg = "গেম রুলস সেভ হয়েছে!") => {
-    const cleaned = sanitizeRulesPayload(list);
-    await setDoc(doc(db, "app_config", "public"), { gameRules: cleaned }, { merge: true });
-    showToast(msg, "success");
-  };
+function renderAdminRules(container) {
+  const draftRules = getSanitizedRulesDraft();
+  const cmCfg = getCreateMatchRulesConfig();
 
   container.innerHTML = `
-    <div class="card-surface" style="margin-bottom:14px;">
-      <h3 class="card-title">গেম Rules যোগ ও এডিট করুন</h3>
-      <p class="card-desc">ইউজার প্রোফাইলের <strong>Rules</strong> পেজে যে গেম লিস্ট কার্ড ও বিস্তারিত নিয়মাবলী দেখাবে, এখান থেকে সেগুলো কন্ট্রোল করুন।</p>
-      <form id="admRuleForm" class="stack-form">
-        <input type="hidden" id="admRuleEditIdx" value="" />
-        <div class="form-grid-2">
-          <div class="form-group">
-            <label for="admRuleName">গেমের নাম (যেমন: BR MATCH)</label>
-            <input id="admRuleName" type="text" required maxlength="60" placeholder="BR MATCH / CLASH SQUAD" />
-          </div>
-          <div class="form-group">
-            <label for="admRuleSub">সাবটাইটেল</label>
-            <input id="admRuleSub" type="text" maxlength="100" value="Game rules and regulations" placeholder="Game rules and regulations" />
+    <div class="adm-menu-stack" style="margin-bottom:14px;">
+      <button type="button" class="adm-menu-card adm-create-match-rule-card" data-adm-open-page="rule_create_match">
+        <div class="adm-menu-card-left">
+          <span class="adm-menu-card-icon" aria-hidden="true">📜</span>
+          <div class="adm-menu-card-copy">
+            <strong>Create Match Rules (1v1 / 2v2 / 4v4)</strong>
+            <span>${esc(cmCfg.subtitle || "Create / তৈরী ম্যাচ কার্ডের রুলস এখান থেকে পরিবর্তন করুন")}</span>
           </div>
         </div>
-        <div class="form-group">
-          <label>গেমের ছবি (URL বা গ্যালারি থেকে ফাইল)</label>
-          <input id="admRuleImg" value="./cat-br.jpg" placeholder="https://... বা ./cat-br.jpg" />
-          <input type="hidden" id="admRuleImgData" value="" />
-          <div class="adm-img-upload-row">
-            <img id="admRuleImgPreview" class="adm-img-preview-thumb" src="./cat-br.jpg" alt="Rule Game Preview" referrerpolicy="no-referrer" />
-            <label class="btn btn-sky btn-xs" for="admRuleImgFile" style="cursor:pointer;">ফাইল থেকে ছবি</label>
-            <input id="admRuleImgFile" type="file" accept="image/*" class="hidden" />
-            <button type="button" id="admRuleImgClear" class="btn btn-outline btn-xs hidden">রিসেট</button>
-          </div>
-          <span class="adm-img-size-hint">রেকমেন্ডেড সাইজ: 360×360 px (বর্গাকার 1:1)</span>
-        </div>
-        <div class="form-group">
-          <label for="admRuleBody">বিস্তারিত নিয়মাবলী (Expandable Details)</label>
-          <textarea id="admRuleBody" required maxlength="3000" rows="5" placeholder="১. নিয়ম এক...&#10;২. নিয়ম দুই..."></textarea>
-        </div>
-        <div class="admin-btn-row">
-          <button type="submit" id="admRuleSubmitBtn" class="btn btn-emerald">+ নতুন গেম Rules যোগ করুন</button>
-          <button type="button" id="admRuleCancelEdit" class="btn btn-outline hidden">রিসেট</button>
-        </div>
-      </form>
+        <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
+      </button>
     </div>
 
     <div class="card-surface">
-      <h3 class="card-title">বর্তমান গেম Rules তালিকা (<span id="admRuleCountBadge">${draftRules.length}</span>টি)</h3>
-      <p class="row-sub" style="margin-bottom:10px;">যেকোনো কার্ডের "এডিট" চাপুন, উপরে-নিচে সাজান অথবা ডিলিট করুন।</p>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <div>
+          <h3 class="card-title" style="margin-bottom:2px;">গেম Rules তালিকা (<span id="admRuleCountBadge">${draftRules.length}</span>টি)</h3>
+          <p class="row-sub" style="margin:0;">প্রতিটি গেমের নিয়মাবলী ও ক্রম পরিবর্তন করুন।</p>
+        </div>
+        <button type="button" class="btn btn-emerald btn-xs" data-adm-open-rule-form="new">+ নতুন Rules</button>
+      </div>
       <div id="admRulesListWrap"></div>
     </div>
   `;
-
-  wireAdminMediaField({
-    urlInputId: "admRuleImg",
-    dataInputId: "admRuleImgData",
-    fileInputId: "admRuleImgFile",
-    previewImgId: "admRuleImgPreview",
-    clearBtnId: "admRuleImgClear",
-    fallbackUrl: "./cat-br.jpg",
-    maxDim: 360,
-    quality: 0.72,
-    maxLength: 50000
-  });
-
-  const resetRuleForm = () => {
-    const editIdxEl = document.getElementById("admRuleEditIdx");
-    if (editIdxEl) editIdxEl.value = "";
-    const nameEl = document.getElementById("admRuleName");
-    if (nameEl) nameEl.value = "";
-    const subEl = document.getElementById("admRuleSub");
-    if (subEl) subEl.value = "Game rules and regulations";
-    const bodyEl = document.getElementById("admRuleBody");
-    if (bodyEl) bodyEl.value = "";
-    populateAdminMediaField("admRuleImg", "admRuleImgData", "admRuleImgPreview", "admRuleImgClear", "./cat-br.jpg", "./cat-br.jpg");
-    const subBtn = document.getElementById("admRuleSubmitBtn");
-    if (subBtn) subBtn.textContent = "+ নতুন গেম Rules যোগ করুন";
-    document.getElementById("admRuleCancelEdit")?.classList.add("hidden");
-  };
 
   const renderRuleRows = () => {
     const wrap = document.getElementById("admRulesListWrap");
@@ -11628,7 +15221,7 @@ function renderAdminRules(container) {
     if (countEl) countEl.textContent = String(draftRules.length);
     if (!wrap) return;
     if (!draftRules.length) {
-      wrap.innerHTML = `<div class="empty-state">কোনো গেম রুলস নেই। উপরের ফর্ম থেকে নতুন যোগ করুন।</div>`;
+      wrap.innerHTML = `<div class="empty-state">কোনো গেম রুলস নেই। উপরের "+ নতুন Rules" বাটনে চাপ দিয়ে যোগ করুন।</div>`;
       return;
     }
     wrap.innerHTML = draftRules
@@ -11644,7 +15237,7 @@ function renderAdminRules(container) {
           <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
             <button type="button" class="btn btn-outline btn-xs adm-rule-up" data-ridx="${idx}" ${idx === 0 ? "disabled" : ""}>&#8593;</button>
             <button type="button" class="btn btn-outline btn-xs adm-rule-down" data-ridx="${idx}" ${idx === draftRules.length - 1 ? "disabled" : ""}>&#8595;</button>
-            <button type="button" class="btn btn-sky btn-xs adm-rule-edit" data-ridx="${idx}">এডিট</button>
+            <button type="button" class="btn btn-sky btn-xs" data-adm-open-rule-form="${idx}">এডিট</button>
             <button type="button" class="btn btn-danger btn-xs adm-rule-del" data-ridx="${idx}">বাদ দিন</button>
           </div>
         </div>`;
@@ -11654,61 +15247,7 @@ function renderAdminRules(container) {
 
   renderRuleRows();
 
-  document.getElementById("admRuleCancelEdit")?.addEventListener("click", () => {
-    resetRuleForm();
-  });
-
-  document.getElementById("admRuleForm")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const editIdxStr = document.getElementById("admRuleEditIdx").value;
-    const isEditing = editIdxStr !== "" && Number(editIdxStr) >= 0 && Number(editIdxStr) < draftRules.length;
-    if (!isEditing && draftRules.length >= 25) {
-      return showToast("সর্বোচ্চ ২৫টি গেম রুলস কার্ড যোগ করা যাবে।", "warning");
-    }
-    const submitBtn = document.getElementById("admRuleSubmitBtn");
-    const prev = isEditing ? draftRules[Number(editIdxStr)] : null;
-    const item = {
-      id: prev?.id || `rule_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-      name: document.getElementById("admRuleName").value.trim(),
-      subtitle: document.getElementById("admRuleSub").value.trim() || "Game rules and regulations",
-      imageUrl: resolveAdminMediaValue("admRuleImg", "admRuleImgData", "./cat-br.jpg"),
-      rules: document.getElementById("admRuleBody").value.trim()
-    };
-
-    const nextList = [...draftRules];
-    if (isEditing) nextList[Number(editIdxStr)] = item;
-    else nextList.push(item);
-
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      await saveRulesToDb(nextList, isEditing ? "গেম Rules আপডেট হয়েছে!" : "নতুন গেম Rules যোগ হয়েছে!");
-      draftRules.splice(0, draftRules.length, ...nextList);
-      resetRuleForm();
-      renderRuleRows();
-    } catch (err) {
-      showToast("Rules সেভ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
-    } finally {
-      if (submitBtn) submitBtn.disabled = false;
-    }
-  });
-
   document.getElementById("admRulesListWrap")?.addEventListener("click", async (e) => {
-    const editBtn = e.target.closest(".adm-rule-edit");
-    if (editBtn) {
-      const idx = Number(editBtn.dataset.ridx);
-      const r = draftRules[idx];
-      if (!r) return;
-      document.getElementById("admRuleEditIdx").value = String(idx);
-      document.getElementById("admRuleName").value = r.name || "";
-      document.getElementById("admRuleSub").value = r.subtitle || "Game rules and regulations";
-      document.getElementById("admRuleBody").value = r.rules || "";
-      populateAdminMediaField("admRuleImg", "admRuleImgData", "admRuleImgPreview", "admRuleImgClear", r.imageUrl || "./cat-br.jpg", "./cat-br.jpg");
-      document.getElementById("admRuleSubmitBtn").textContent = "Rules আপডেট করুন";
-      document.getElementById("admRuleCancelEdit")?.classList.remove("hidden");
-      document.getElementById("admRuleForm")?.scrollIntoView({ behavior: "smooth", block: "center" });
-      return;
-    }
-
     const upBtn = e.target.closest(".adm-rule-up");
     if (upBtn) {
       const idx = Number(upBtn.dataset.ridx);
@@ -11752,12 +15291,179 @@ function renderAdminRules(container) {
       try {
         await saveRulesToDb(nextList, "গেম Rules ডিলিট হয়েছে!");
         draftRules.splice(0, draftRules.length, ...nextList);
-        if (document.getElementById("admRuleEditIdx")?.value === String(idx)) resetRuleForm();
         renderRuleRows();
       } catch (err) {
         delBtn.disabled = false;
         showToast("ডিলিট ব্যর্থ হয়েছে: " + (err.message || ""), "error");
       }
+    }
+  });
+}
+
+function renderAdminCreateMatchRulePage(container) {
+  const cfg = getCreateMatchRulesConfig();
+
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">Create Match Rules (1v1 / 2v2 / 4v4)</h3>
+      <p class="card-desc">ইউজার প্যানেলের <strong>Create / তৈরী</strong> সেকশনে ম্যাচ কার্ডের <strong>📜 রুলস</strong> বাটনে চাপ দিলে এই নিয়মগুলো দেখাবে।</p>
+      <form id="admCreateMatchRuleForm" class="stack-form">
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="admCmRuleTitle">শিরোনাম (Title)</label>
+            <input id="admCmRuleTitle" type="text" required maxlength="80" value="${esc(cfg.title || "Create Match Rules")}" placeholder="Create Match Rules" />
+          </div>
+          <div class="form-group">
+            <label for="admCmRuleSub">সাবটাইটেল (Subtitle)</label>
+            <input id="admCmRuleSub" type="text" maxlength="120" value="${esc(cfg.subtitle || "")}" placeholder="1v1 / 2v2 / 4v4 কাস্টম চ্যালেঞ্জ নিয়মাবলী" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="admCmRuleBody">বিস্তারিত নিয়মাবলী</label>
+          <textarea id="admCmRuleBody" required maxlength="4000" rows="9" placeholder="১. নিয়ম এক...&#10;২. নিয়ম দুই...">${esc(cfg.rules || "")}</textarea>
+        </div>
+        <div class="admin-btn-row">
+          <button type="submit" id="admCmRuleSaveBtn" class="btn btn-primary">Create Match Rules সেভ করুন</button>
+          <button type="button" id="admCmRulePreviewBtn" class="btn btn-sky">প্রিভিউ দেখুন</button>
+          <button type="button" id="admCmRuleBackBtn" class="btn btn-outline">ফিরে যান</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  document.getElementById("admCmRuleBackBtn")?.addEventListener("click", () => popAdminPage());
+
+  document.getElementById("admCmRulePreviewBtn")?.addEventListener("click", () => {
+    const title = document.getElementById("admCmRuleTitle")?.value.trim() || "Create Match Rules";
+    const sub = document.getElementById("admCmRuleSub")?.value.trim();
+    const rulesText = document.getElementById("admCmRuleBody")?.value.trim() || "";
+    const body = [sub, rulesText].filter(Boolean).join("\n\n");
+    pushAdminPage({ type: "text_preview", title, body });
+  });
+
+  document.getElementById("admCreateMatchRuleForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById("admCmRuleSaveBtn");
+    const title = document.getElementById("admCmRuleTitle").value.trim() || "Create Match Rules";
+    const subtitle = document.getElementById("admCmRuleSub").value.trim() || "1v1 / 2v2 / 4v4 কাস্টম চ্যালেঞ্জ নিয়মাবলী";
+    const rules = document.getElementById("admCmRuleBody").value.trim();
+    if (!rules) return showToast("বিস্তারিত নিয়মাবলী লিখুন।", "warning");
+
+    if (btn) btn.disabled = true;
+    try {
+      const payload = { title, subtitle, rules };
+      const draftRules = getSanitizedRulesDraft();
+      let syncedGameRules = false;
+      const updatedGameRules = draftRules.map((r) => {
+        if (r.id === "rule_create_match" || r.id === "rule_custom_challenge") {
+          syncedGameRules = true;
+          return { ...r, name: title, subtitle, rules };
+        }
+        return r;
+      });
+      const dbPatch = syncedGameRules
+        ? { createMatchRules: payload, gameRules: updatedGameRules }
+        : { createMatchRules: payload };
+
+      await setDoc(doc(db, "app_config", "public"), dbPatch, { merge: true });
+      state.appConfig.createMatchRules = payload;
+      if (syncedGameRules) state.appConfig.gameRules = updatedGameRules;
+      showToast("Create Match Rules আপডেট ও সেভ হয়েছে!", "success");
+      popAdminPage();
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      showToast("সেভ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
+    }
+  });
+}
+
+function renderAdminRuleFormPage(container, ruleIdx = -1) {
+  const draftRules = getSanitizedRulesDraft();
+  const idx = Number(ruleIdx);
+  const isEditing = Number.isInteger(idx) && idx >= 0 && idx < draftRules.length;
+  const r = isEditing ? draftRules[idx] : null;
+  const initialImg = r?.imageUrl || "./cat-br.jpg";
+
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">${isEditing ? `Rules এডিট: ${esc(r.name)}` : "নতুন গেম Rules যোগ করুন"}</h3>
+      <p class="card-desc">ইউজার প্রোফাইলের <strong>Rules</strong> পেজে যে গেম লিস্ট কার্ড ও বিস্তারিত নিয়মাবলী দেখাবে, এখান থেকে সেগুলো সেট করুন।</p>
+      <form id="admRuleForm" class="stack-form">
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="admRuleName">গেমের নাম (যেমন: BR MATCH)</label>
+            <input id="admRuleName" type="text" required maxlength="60" value="${esc(r?.name || "")}" placeholder="BR MATCH / CLASH SQUAD" />
+          </div>
+          <div class="form-group">
+            <label for="admRuleSub">সাবটাইটেল</label>
+            <input id="admRuleSub" type="text" maxlength="100" value="${esc(r?.subtitle || "Game rules and regulations")}" placeholder="Game rules and regulations" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>গেমের ছবি (URL বা গ্যালারি থেকে ফাইল)</label>
+          <input id="admRuleImg" value="${esc(initialImg.startsWith("data:") ? "" : initialImg)}" placeholder="https://... বা ./cat-br.jpg" />
+          <input type="hidden" id="admRuleImgData" value="${initialImg.startsWith("data:") ? esc(initialImg) : ""}" />
+          <div class="adm-img-upload-row">
+            <img id="admRuleImgPreview" class="adm-img-preview-thumb" src="${esc(sanitizeSafeUrl(initialImg, true) || "./cat-br.jpg")}" alt="Rule Game Preview" referrerpolicy="no-referrer" />
+            <label class="btn btn-sky btn-xs" for="admRuleImgFile" style="cursor:pointer;">ফাইল থেকে ছবি</label>
+            <input id="admRuleImgFile" type="file" accept="image/*" class="hidden" />
+            <button type="button" id="admRuleImgClear" class="btn btn-outline btn-xs hidden">রিসেট</button>
+          </div>
+          <span class="adm-img-size-hint">রেকমেন্ডেড সাইজ: 360×360 px (বর্গাকার 1:1)</span>
+        </div>
+        <div class="form-group">
+          <label for="admRuleBody">বিস্তারিত নিয়মাবলী (Expandable Details)</label>
+          <textarea id="admRuleBody" required maxlength="3000" rows="8" placeholder="১. নিয়ম এক...&#10;২. নিয়ম দুই...">${esc(r?.rules || "")}</textarea>
+        </div>
+        <div class="admin-btn-row">
+          <button type="submit" id="admRuleSubmitBtn" class="btn btn-emerald">${isEditing ? "Rules আপডেট করুন" : "+ নতুন গেম Rules যোগ করুন"}</button>
+          <button type="button" id="admRuleCancelBtn" class="btn btn-outline">বাতিল</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  wireAdminMediaField({
+    urlInputId: "admRuleImg",
+    dataInputId: "admRuleImgData",
+    fileInputId: "admRuleImgFile",
+    previewImgId: "admRuleImgPreview",
+    clearBtnId: "admRuleImgClear",
+    fallbackUrl: "./cat-br.jpg",
+    maxDim: 360,
+    quality: 0.72,
+    maxLength: 50000
+  });
+
+  populateAdminMediaField("admRuleImg", "admRuleImgData", "admRuleImgPreview", "admRuleImgClear", initialImg, "./cat-br.jpg");
+
+  document.getElementById("admRuleCancelBtn")?.addEventListener("click", () => popAdminPage());
+
+  document.getElementById("admRuleForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!isEditing && draftRules.length >= 25) {
+      return showToast("সর্বোচ্চ ২৫টি গেম রুলস কার্ড যোগ করা যাবে।", "warning");
+    }
+    const submitBtn = document.getElementById("admRuleSubmitBtn");
+    const item = {
+      id: r?.id || `rule_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      name: document.getElementById("admRuleName").value.trim(),
+      subtitle: document.getElementById("admRuleSub").value.trim() || "Game rules and regulations",
+      imageUrl: resolveAdminMediaValue("admRuleImg", "admRuleImgData", "./cat-br.jpg"),
+      rules: document.getElementById("admRuleBody").value.trim()
+    };
+
+    const nextList = [...draftRules];
+    if (isEditing) nextList[idx] = item;
+    else nextList.push(item);
+
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await saveRulesToDb(nextList, isEditing ? "গেম Rules আপডেট হয়েছে!" : "নতুন গেম Rules যোগ হয়েছে!");
+      popAdminPage();
+    } catch (err) {
+      if (submitBtn) submitBtn.disabled = false;
+      showToast("Rules সেভ করতে সমস্যা হয়েছে: " + (err.message || ""), "error");
     }
   });
 }
@@ -11818,58 +15524,342 @@ function renderAdminSupport(container) {
 }
 
 function renderAdminPrivacyPolicy(container) {
-  const pp = state.appConfig?.privacyPolicy || {};
-  const curTitle = pp.title || "Privacy Policy & Fair Play Rules";
-  const curText =
-    pp.text ??
-    state.appConfig?.socialLinks?.privacyPolicyText ??
-    DEFAULT_APP_CONFIG.socialLinks.privacyPolicyText;
+  const pp = getPrivacyPolicyConfig();
+  const draftRows = pp.sec2Rows.map((r) => ({ ...r }));
+  const draftCards = pp.sec6Cards.map((c) => ({ ...c }));
+
+  const g0 = pp.sec1Groups[0] || { heading: "Account information", items: [] };
+  const g1 = pp.sec1Groups[1] || { heading: "Payment and wallet information", items: [] };
+  const g2 = pp.sec1Groups[2] || { heading: "Match and activity information", items: [] };
 
   container.innerHTML = `
-    <div class="card-surface">
-      <h3 class="card-title">Privacy Policy কাস্টমাইজেশন</h3>
-      <p class="card-desc">প্রোফাইলের <strong>Privacy Policy</strong> ও হোম ফুটারে থাকা <strong>Privacy Policy & Rules</strong>-এর শিরোনাম এবং সম্পূর্ণ লেখা এখান থেকে পরিবর্তন করুন।</p>
-      <form id="admPrivacyPolicyForm" class="stack-form">
-        <div class="form-group">
-          <label for="admPpTitle">পপআপ শিরোনাম (Title)</label>
-          <input id="admPpTitle" type="text" required maxlength="120" value="${esc(curTitle)}" placeholder="Privacy Policy & Fair Play Rules" />
-        </div>
-        <div class="form-group">
-          <label for="admPpText">Privacy Policy বিস্তারিত লেখা</label>
-          <textarea id="admPpText" required maxlength="6000" rows="9" placeholder="আপনার অ্যাপের প্রাইভেসি ও ফেয়ার-প্লে নীতিমালা লিখুন...">${esc(curText)}</textarea>
-        </div>
-        <div class="admin-btn-row">
-          <button type="submit" class="btn btn-primary">Privacy Policy সেভ করুন</button>
-          <button type="button" id="admPpPreviewBtn" class="btn btn-sky">প্রিভিউ দেখুন</button>
-        </div>
-      </form>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+      <p class="row-sub" style="margin:0;">Privacy Policy পেজের প্রতিটি সেকশন, টেবিল, কার্ড এবং কন্টাক্ট বাটন এখান থেকে কন্ট্রোল করুন।</p>
+      <button type="button" id="admPpLiveViewBtn" class="btn btn-sky btn-xs">লাইভ পেজ দেখুন</button>
     </div>
+
+    <form id="admPrivacyPolicyForm" class="stack-form">
+      <div class="card-surface">
+        <h3 class="card-title">১. হেডার ও ব্র্যান্ডিং</h3>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="admPpTitle">পেজ শিরোনাম (Heading)</label>
+            <input id="admPpTitle" type="text" required maxlength="80" value="${esc(pp.title)}" placeholder="Privacy Policy" />
+          </div>
+          <div class="form-group">
+            <label for="admPpUpdated">Last updated তারিখ</label>
+            <input id="admPpUpdated" type="text" required maxlength="60" value="${esc(pp.lastUpdated)}" placeholder="November 2026" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="admPpBrand">অ্যাপ / ব্র্যান্ডের নাম</label>
+          <input id="admPpBrand" type="text" required maxlength="60" value="${esc(pp.brandName)}" placeholder="BooyahDesk" />
+        </div>
+        <div class="form-group">
+          <label for="admPpTagline">ফুটার সংক্ষিপ্ত বিবরণ (Short Description)</label>
+          <textarea id="admPpTagline" maxlength="400" rows="2">${esc(pp.tagline)}</textarea>
+        </div>
+        <div class="form-group">
+          <label for="admPpIntro">উপরের ভূমিকা (Intro Paragraph)</label>
+          <textarea id="admPpIntro" required maxlength="1500" rows="4">${esc(pp.introText)}</textarea>
+        </div>
+      </div>
+
+      <div class="card-surface">
+        <h3 class="card-title">২. Section 1 — Information we collect</h3>
+        <div class="form-group">
+          <label for="admPpSec1Title">Section 1 শিরোনাম</label>
+          <input id="admPpSec1Title" type="text" required maxlength="100" value="${esc(pp.sec1Title)}" />
+        </div>
+        <div class="form-group">
+          <label for="admPpG0Head">সাব-সেকশন ১ শিরোনাম</label>
+          <input id="admPpG0Head" type="text" maxlength="80" value="${esc(g0.heading)}" />
+        </div>
+        <div class="form-group">
+          <label for="admPpG0Items">সাব-সেকশন ১ পয়েন্টসমূহ (প্রতি লাইনে একটি পয়েন্ট)</label>
+          <textarea id="admPpG0Items" maxlength="2000" rows="4">${esc(g0.items.join("\n"))}</textarea>
+        </div>
+        <div class="form-group">
+          <label for="admPpG1Head">সাব-সেকশন ২ শিরোনাম</label>
+          <input id="admPpG1Head" type="text" maxlength="80" value="${esc(g1.heading)}" />
+        </div>
+        <div class="form-group">
+          <label for="admPpG1Items">সাব-সেকশন ২ পয়েন্টসমূহ (প্রতি লাইনে একটি পয়েন্ট)</label>
+          <textarea id="admPpG1Items" maxlength="2000" rows="4">${esc(g1.items.join("\n"))}</textarea>
+        </div>
+        <div class="form-group">
+          <label for="admPpG2Head">সাব-সেকশন ৩ শিরোনাম</label>
+          <input id="admPpG2Head" type="text" maxlength="80" value="${esc(g2.heading)}" />
+        </div>
+        <div class="form-group">
+          <label for="admPpG2Items">সাব-সেকশন ৩ পয়েন্টসমূহ (প্রতি লাইনে একটি পয়েন্ট)</label>
+          <textarea id="admPpG2Items" maxlength="2000" rows="4">${esc(g2.items.join("\n"))}</textarea>
+        </div>
+      </div>
+
+      <div class="card-surface">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <h3 class="card-title" style="margin:0;">৩. Section 2 — তথ্য ব্যবহার টেবিল</h3>
+          <button type="button" id="admPpAddRowBtn" class="btn btn-emerald btn-xs">+ নতুন সারি</button>
+        </div>
+        <div class="form-group">
+          <label for="admPpSec2Title">Section 2 শিরোনাম</label>
+          <input id="admPpSec2Title" type="text" required maxlength="100" value="${esc(pp.sec2Title)}" />
+        </div>
+        <div id="admPpSec2RowsWrap"></div>
+      </div>
+
+      <div class="card-surface">
+        <h3 class="card-title">৪. Section 3, 4 ও 5 — Sharing, Security ও Retention</h3>
+        <div class="form-group">
+          <label for="admPpSec3Title">Section 3 শিরোনাম</label>
+          <input id="admPpSec3Title" type="text" maxlength="100" value="${esc(pp.sec3Title)}" />
+        </div>
+        <div class="form-group">
+          <label for="admPpSec3Items">Section 3 পয়েন্টসমূহ (প্রতি লাইনে একটি; খালি রাখলে লুকাবে)</label>
+          <textarea id="admPpSec3Items" maxlength="2000" rows="3">${esc(pp.sec3Items.join("\n"))}</textarea>
+        </div>
+        <div class="form-group">
+          <label for="admPpSec4Title">Section 4 শিরোনাম</label>
+          <input id="admPpSec4Title" type="text" required maxlength="100" value="${esc(pp.sec4Title)}" />
+        </div>
+        <div class="form-group">
+          <label for="admPpSec4Items">Security পয়েন্টসমূহ (প্রতি লাইনে একটি পয়েন্ট)</label>
+          <textarea id="admPpSec4Items" required maxlength="3000" rows="5">${esc(pp.sec4Items.join("\n"))}</textarea>
+        </div>
+        <div class="form-group">
+          <label for="admPpSec4Alert">হলুদ সতর্কবার্তা বক্স (Security Callout)</label>
+          <textarea id="admPpSec4Alert" maxlength="800" rows="3">${esc(pp.sec4Alert)}</textarea>
+        </div>
+        <div class="form-group">
+          <label for="admPpSec5Title">Section 5 শিরোনাম</label>
+          <input id="admPpSec5Title" type="text" maxlength="100" value="${esc(pp.sec5Title)}" />
+        </div>
+        <div class="form-group">
+          <label for="admPpSec5Items">Data Retention পয়েন্টসমূহ (প্রতি লাইনে একটি)</label>
+          <textarea id="admPpSec5Items" maxlength="2000" rows="3">${esc(pp.sec5Items.join("\n"))}</textarea>
+        </div>
+      </div>
+
+      <div class="card-surface">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <h3 class="card-title" style="margin:0;">৫. Section 6 — Your rights and choices</h3>
+          <button type="button" id="admPpAddCardBtn" class="btn btn-emerald btn-xs">+ নতুন কার্ড</button>
+        </div>
+        <div class="form-group">
+          <label for="admPpSec6Title">Section 6 শিরোনাম</label>
+          <input id="admPpSec6Title" type="text" maxlength="100" value="${esc(pp.sec6Title)}" />
+        </div>
+        <div id="admPpSec6CardsWrap"></div>
+      </div>
+
+      <div class="card-surface">
+        <h3 class="card-title">৬. Section 7, 8 ও 9 — Storage, Updates ও Contact</h3>
+        <div class="form-group">
+          <label for="admPpSec7Title">Section 7 শিরোনাম</label>
+          <input id="admPpSec7Title" type="text" maxlength="100" value="${esc(pp.sec7Title)}" />
+        </div>
+        <div class="form-group">
+          <label for="admPpSec7Text">Section 7 বিস্তারিত</label>
+          <textarea id="admPpSec7Text" maxlength="1500" rows="3">${esc(pp.sec7Text)}</textarea>
+        </div>
+        <div class="form-group">
+          <label for="admPpSec8Title">Section 8 শিরোনাম</label>
+          <input id="admPpSec8Title" type="text" maxlength="100" value="${esc(pp.sec8Title)}" />
+        </div>
+        <div class="form-group">
+          <label for="admPpSec8Text">Section 8 বিস্তারিত</label>
+          <textarea id="admPpSec8Text" maxlength="1500" rows="3">${esc(pp.sec8Text)}</textarea>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="admPpSec9Title">Section 9 শিরোনাম</label>
+            <input id="admPpSec9Title" type="text" maxlength="100" value="${esc(pp.sec9Title)}" />
+          </div>
+          <div class="form-group">
+            <label for="admPpContactPrompt">যোগাযোগের নির্দেশনা</label>
+            <input id="admPpContactPrompt" type="text" maxlength="180" value="${esc(pp.contactPrompt)}" />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="admPpTelegram">Telegram Support লিংক</label>
+            <input id="admPpTelegram" type="text" maxlength="300" value="${esc(pp.telegramUrl)}" placeholder="https://t.me/..." />
+          </div>
+          <div class="form-group">
+            <label for="admPpEmail">Support Email</label>
+            <input id="admPpEmail" type="email" maxlength="140" value="${esc(pp.contactEmail)}" placeholder="support@booyahdesk.com" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="admPpSupportLabel">তৃতীয় বাটনের লেখা (Support page)</label>
+          <input id="admPpSupportLabel" type="text" maxlength="60" value="${esc(pp.supportPageLabel)}" placeholder="Support page" />
+        </div>
+        <div class="admin-btn-row" style="margin-top:12px;">
+          <button type="submit" id="admPpSaveBtn" class="btn btn-primary" style="flex:1;">Privacy Policy সেভ করুন</button>
+          <button type="button" id="admPpResetDefaultBtn" class="btn btn-outline">ডিফল্ট রিসেট</button>
+        </div>
+      </div>
+    </form>
   `;
 
-  document.getElementById("admPpPreviewBtn")?.addEventListener("click", () => {
-    const t = document.getElementById("admPpTitle").value.trim() || "Privacy Policy & Fair Play Rules";
-    const body = document.getElementById("admPpText").value.trim();
-    document.getElementById("infoModalTitle").textContent = t;
-    document.getElementById("infoModalBody").innerHTML = `<p style="white-space:pre-line;line-height:1.65;">${esc(body)}</p>`;
-    openModal("infoModal");
+  const renderTableRowsEditor = () => {
+    const wrap = document.getElementById("admPpSec2RowsWrap");
+    if (!wrap) return;
+    wrap.innerHTML = draftRows
+      .map(
+        (r, i) => `
+      <div class="adm-pp-pair-row">
+        <div class="form-group"><label>Purpose #${i + 1}</label><input type="text" class="adm-pp-r-purpose" data-idx="${i}" maxlength="160" value="${esc(r.purpose)}" /></div>
+        <div class="form-group"><label>Information used</label><input type="text" class="adm-pp-r-info" data-idx="${i}" maxlength="220" value="${esc(r.infoUsed)}" /></div>
+        <button type="button" class="btn btn-danger btn-xs adm-pp-r-del" data-idx="${i}">&#10005;</button>
+      </div>`
+      )
+      .join("");
+  };
+
+  const renderRightsCardsEditor = () => {
+    const wrap = document.getElementById("admPpSec6CardsWrap");
+    if (!wrap) return;
+    wrap.innerHTML = draftCards
+      .map(
+        (c, i) => `
+      <div class="adm-pp-pair-row">
+        <div class="form-group"><label>অধিকার শিরোনাম #${i + 1}</label><input type="text" class="adm-pp-c-title" data-idx="${i}" maxlength="80" value="${esc(c.title)}" /></div>
+        <div class="form-group"><label>বর্ণনা</label><input type="text" class="adm-pp-c-desc" data-idx="${i}" maxlength="260" value="${esc(c.desc)}" /></div>
+        <button type="button" class="btn btn-danger btn-xs adm-pp-c-del" data-idx="${i}">&#10005;</button>
+      </div>`
+      )
+      .join("");
+  };
+
+  renderTableRowsEditor();
+  renderRightsCardsEditor();
+
+  document.getElementById("admPpSec2RowsWrap")?.addEventListener("input", (e) => {
+    const i = Number(e.target.dataset.idx);
+    if (Number.isNaN(i) || !draftRows[i]) return;
+    if (e.target.classList.contains("adm-pp-r-purpose")) draftRows[i].purpose = e.target.value;
+    else if (e.target.classList.contains("adm-pp-r-info")) draftRows[i].infoUsed = e.target.value;
+  });
+
+  document.getElementById("admPpSec2RowsWrap")?.addEventListener("click", (e) => {
+    const del = e.target.closest(".adm-pp-r-del");
+    if (!del) return;
+    const i = Number(del.dataset.idx);
+    if (!Number.isNaN(i) && draftRows.length > 1) {
+      draftRows.splice(i, 1);
+      renderTableRowsEditor();
+    }
+  });
+
+  document.getElementById("admPpAddRowBtn")?.addEventListener("click", () => {
+    if (draftRows.length >= 20) return showToast("সর্বোচ্চ ২০টি সারি যোগ করা যাবে।", "warning");
+    draftRows.push({ purpose: "", infoUsed: "" });
+    renderTableRowsEditor();
+  });
+
+  document.getElementById("admPpSec6CardsWrap")?.addEventListener("input", (e) => {
+    const i = Number(e.target.dataset.idx);
+    if (Number.isNaN(i) || !draftCards[i]) return;
+    if (e.target.classList.contains("adm-pp-c-title")) draftCards[i].title = e.target.value;
+    else if (e.target.classList.contains("adm-pp-c-desc")) draftCards[i].desc = e.target.value;
+  });
+
+  document.getElementById("admPpSec6CardsWrap")?.addEventListener("click", (e) => {
+    const del = e.target.closest(".adm-pp-c-del");
+    if (!del) return;
+    const i = Number(del.dataset.idx);
+    if (!Number.isNaN(i)) {
+      draftCards.splice(i, 1);
+      renderRightsCardsEditor();
+    }
+  });
+
+  document.getElementById("admPpAddCardBtn")?.addEventListener("click", () => {
+    if (draftCards.length >= 15) return showToast("সর্বোচ্চ ১৫টি কার্ড যোগ করা যাবে।", "warning");
+    draftCards.push({ title: "", desc: "" });
+    renderRightsCardsEditor();
+  });
+
+  document.getElementById("admPpLiveViewBtn")?.addEventListener("click", () => {
+    state.privacyReturnView = "admin";
+    navigateTo("privacy");
+  });
+
+  document.getElementById("admPpResetDefaultBtn")?.addEventListener("click", async () => {
+    const btn = document.getElementById("admPpResetDefaultBtn");
+    if (btn) btn.disabled = true;
+    try {
+      const defPp = structuredClone(DEFAULT_APP_CONFIG.privacyPolicy);
+      await setDoc(doc(db, "app_config", "public"), { privacyPolicy: defPp }, { merge: true });
+      state.appConfig.privacyPolicy = defPp;
+      renderAdminPrivacyPolicy(container);
+      showToast("Privacy Policy ডিফল্ট ফরম্যাটে রিসেট হয়েছে!", "success");
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      showToast("রিসেট ব্যর্থ: " + (err.message || ""), "error");
+    }
   });
 
   document.getElementById("admPrivacyPolicyForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const submitBtn = e.target.querySelector('button[type="submit"]');
+    const submitBtn = document.getElementById("admPpSaveBtn");
     if (submitBtn) submitBtn.disabled = true;
     try {
-      const title = document.getElementById("admPpTitle").value.trim() || "Privacy Policy & Fair Play Rules";
-      const text = document.getElementById("admPpText").value.trim();
+      const splitLines = (id) =>
+        (document.getElementById(id)?.value || "")
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean);
+
+      const sec1Groups = [
+        { heading: document.getElementById("admPpG0Head").value.trim() || "Account information", items: splitLines("admPpG0Items") },
+        { heading: document.getElementById("admPpG1Head").value.trim() || "Payment and wallet information", items: splitLines("admPpG1Items") },
+        { heading: document.getElementById("admPpG2Head").value.trim() || "Match and activity information", items: splitLines("admPpG2Items") }
+      ].filter((g) => g.items.length > 0);
+
+      const payload = {
+        title: document.getElementById("admPpTitle").value.trim() || "Privacy Policy",
+        lastUpdated: document.getElementById("admPpUpdated").value.trim() || "November 2026",
+        brandName: document.getElementById("admPpBrand").value.trim() || "BooyahDesk",
+        tagline: document.getElementById("admPpTagline").value.trim(),
+        introText: document.getElementById("admPpIntro").value.trim(),
+        sec1Title: document.getElementById("admPpSec1Title").value.trim() || "Information we collect",
+        sec1Groups: sec1Groups.length ? sec1Groups : structuredClone(DEFAULT_APP_CONFIG.privacyPolicy.sec1Groups),
+        sec2Title: document.getElementById("admPpSec2Title").value.trim() || "How we use your information",
+        sec2Rows: draftRows.filter((r) => r.purpose.trim() || r.infoUsed.trim()),
+        sec3Title: document.getElementById("admPpSec3Title").value.trim() || "Who we share information with",
+        sec3Items: splitLines("admPpSec3Items"),
+        sec4Title: document.getElementById("admPpSec4Title").value.trim() || "Data security",
+        sec4Items: splitLines("admPpSec4Items"),
+        sec4Alert: document.getElementById("admPpSec4Alert").value.trim(),
+        sec5Title: document.getElementById("admPpSec5Title").value.trim() || "Data retention",
+        sec5Items: splitLines("admPpSec5Items"),
+        sec6Title: document.getElementById("admPpSec6Title").value.trim() || "Your rights and choices",
+        sec6Cards: draftCards.filter((c) => c.title.trim() || c.desc.trim()),
+        sec7Title: document.getElementById("admPpSec7Title").value.trim() || "Cookies and local storage",
+        sec7Text: document.getElementById("admPpSec7Text").value.trim(),
+        sec8Title: document.getElementById("admPpSec8Title").value.trim() || "Changes to this policy",
+        sec8Text: document.getElementById("admPpSec8Text").value.trim(),
+        sec9Title: document.getElementById("admPpSec9Title").value.trim() || "Contact us",
+        contactPrompt: document.getElementById("admPpContactPrompt").value.trim() || "Questions or requests about this policy can be sent to:",
+        telegramUrl: normalizeBannerUrl(document.getElementById("admPpTelegram").value.trim()),
+        contactEmail: document.getElementById("admPpEmail").value.trim(),
+        supportPageLabel: document.getElementById("admPpSupportLabel").value.trim() || "Support page",
+        text: document.getElementById("admPpIntro").value.trim()
+      };
+
       const prevSl = state.appConfig?.socialLinks || {};
       await setDoc(
         doc(db, "app_config", "public"),
         {
-          privacyPolicy: { title, text },
-          socialLinks: { ...prevSl, privacyPolicyText: text }
+          privacyPolicy: payload,
+          socialLinks: { ...prevSl, privacyPolicyText: payload.introText }
         },
         { merge: true }
       );
+      state.appConfig.privacyPolicy = payload;
       showToast("Privacy Policy আপডেট ও সেভ হয়েছে!", "success");
     } catch (err) {
       showToast("Privacy Policy সেভ ব্যর্থ: " + (err.message || ""), "error");
@@ -11965,11 +15955,7 @@ function renderAdminDeveloperInfo(container) {
   });
 
   document.getElementById("admDevPreviewBtn")?.addEventListener("click", () => {
-    const prev = collectDevPayload();
-    const prevAppConfigDev = state.appConfig.developerInfo;
-    state.appConfig.developerInfo = prev;
-    openDeveloperInfoModal();
-    state.appConfig.developerInfo = prevAppConfigDev;
+    pushAdminPage({ type: "dev_preview", data: collectDevPayload() });
   });
 
   document.getElementById("admDeveloperInfoForm")?.addEventListener("submit", async (e) => {
@@ -12103,11 +16089,87 @@ function renderAdminPaymentSettings(container) {
   });
 }
 
-// Admin click delegates (Deposit, Withdraw, Matches Room/Result/Roster, Categories, Popups/Banners, Users)
+function renderAdminImagePreviewPage(container, src, title = "ছবির প্রিভিউ") {
+  const safeSrc = sanitizeSafeUrl(src, true);
+  container.innerHTML = `
+    <div class="card-surface">
+      <div class="adm-fullpage-image-box">
+        ${
+          safeSrc
+            ? `<img src="${esc(safeSrc)}" alt="${esc(title)}" referrerpolicy="no-referrer" />`
+            : `<div class="empty-state">ছবি পাওয়া যায়নি।</div>`
+        }
+      </div>
+      <div class="admin-btn-row" style="margin-top:14px;">
+        <button type="button" id="admImgPreviewBackBtn" class="btn btn-outline btn-full">ফিরে যান</button>
+      </div>
+    </div>
+  `;
+  document.getElementById("admImgPreviewBackBtn")?.addEventListener("click", () => popAdminPage());
+}
+
+function renderAdminTextPreviewPage(container, title, body) {
+  container.innerHTML = `
+    <div class="card-surface">
+      <div class="ch-rules-modal-box">
+        <p class="ch-rules-modal-sub">${esc(title || "প্রিভিউ")}</p>
+        <div class="ch-rules-modal-body">${esc(body || "")}</div>
+      </div>
+      <div class="admin-btn-row" style="margin-top:14px;">
+        <button type="button" id="admTextPreviewBackBtn" class="btn btn-outline btn-full">ফিরে যান</button>
+      </div>
+    </div>
+  `;
+  document.getElementById("admTextPreviewBackBtn")?.addEventListener("click", () => popAdminPage());
+}
+
+function renderAdminDevPreviewPage(container, data) {
+  const dev = {
+    ...DEFAULT_APP_CONFIG.developerInfo,
+    ...(state.appConfig?.developerInfo || {}),
+    ...(data || {})
+  };
+  const infoRows = [
+    dev.developerName ? `<div><strong>Developer:</strong> ${esc(dev.developerName)}</div>` : "",
+    dev.platform ? `<div><strong>Platform:</strong> ${esc(dev.platform)}</div>` : "",
+    dev.website ? `<div><strong>Website:</strong> ${esc(dev.website)}</div>` : "",
+    dev.coreEngine ? `<div><strong>Core Engine:</strong> ${esc(dev.coreEngine)}</div>` : "",
+    dev.version ? `<div><strong>Version:</strong> ${esc(dev.version)}</div>` : "",
+    dev.contactEmail ? `<div><strong>Contact:</strong> ${esc(dev.contactEmail)}</div>` : ""
+  ]
+    .filter(Boolean)
+    .join("");
+
+  container.innerHTML = `
+    <div class="card-surface">
+      <div class="stack-form">
+        <div class="admin-item-card" style="margin:0;">
+          ${dev.brandTitle ? `<h4 class="card-title" style="margin-bottom:4px;">${esc(dev.brandTitle)}</h4>` : ""}
+          ${dev.subtitle ? `<p class="row-sub" style="white-space:pre-line;">${esc(dev.subtitle)}</p>` : ""}
+          ${infoRows ? `<div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;" class="row-sub">${infoRows}</div>` : ""}
+        </div>
+        ${
+          dev.extraHeading || dev.extraText
+            ? `<div class="admin-item-card" style="margin:0;">
+                 ${dev.extraHeading ? `<strong>${esc(dev.extraHeading)}</strong>` : ""}
+                 ${dev.extraText ? `<p class="row-sub" style="margin-top:4px;white-space:pre-line;">${esc(dev.extraText)}</p>` : ""}
+               </div>`
+            : ""
+        }
+      </div>
+      <div class="admin-btn-row" style="margin-top:14px;">
+        <button type="button" id="admDevPreviewBackBtn" class="btn btn-outline btn-full">ফিরে যান</button>
+      </div>
+    </div>
+  `;
+  document.getElementById("admDevPreviewBackBtn")?.addEventListener("click", () => popAdminPage());
+}
+
+// Admin click delegates (Full-Screen Hub + Page Stack Navigation & Actions)
 function setupAdminDelegation() {
-  // Delegated click animation on action buttons & pill accordions inside Admin Panel
+  // Delegated click animation on action buttons & cards inside Admin Panel
   document.getElementById("view-admin")?.addEventListener("click", (e) => {
-    const targetBtn = e.target.closest(".btn, .adm-accordion-btn");
+    const targetBtn = e.target.closest(".btn, .adm-accordion-btn, .adm-hub-card, .adm-menu-card");
     if (!targetBtn) return;
     targetBtn.classList.remove("is-adm-clicked");
     void targetBtn.offsetWidth;
@@ -12115,11 +16177,12 @@ function setupAdminDelegation() {
     setTimeout(() => targetBtn.classList.remove("is-adm-clicked"), 420);
   });
 
-  document.getElementById("adminPasscodeForm").addEventListener("submit", (e) => {
+  document.getElementById("adminPasscodeForm")?.addEventListener("submit", (e) => {
     e.preventDefault();
     const entered = document.getElementById("adminPasscodeInput").value.trim();
     if (entered === state.adminPasscode) {
       state.adminUnlocked = true;
+      state.adminPageStack = [];
       document.getElementById("adminPasscodeInput").value = "";
       renderAdminView(true);
       showToast("অ্যাডমিন প্যানেল আনলক হয়েছে!", "success");
@@ -12129,145 +16192,108 @@ function setupAdminDelegation() {
     }
   });
 
-  document.getElementById("lockAdminBtn").addEventListener("click", () => {
+  document.getElementById("adminExitToAppBtn")?.addEventListener("click", () => {
+    closeAdminFullscreenTextEditor(false);
+    state.adminPageStack = [];
+    navigateTo("profile");
+  });
+
+  document.getElementById("adminSubPageBackBtn")?.addEventListener("click", () => {
+    popAdminPage();
+  });
+
+  document.getElementById("lockAdminBtn")?.addEventListener("click", () => {
+    closeAdminFullscreenTextEditor(false);
     state.adminUnlocked = false;
+    state.adminPageStack = [];
     renderAdminView(true);
   });
 
-  const openAdminQuickMenu = () => {
-    const cfg = state.appConfig || DEFAULT_APP_CONFIG;
-    const isMaint = Boolean(cfg.maintenanceMode);
-    const isDailyOn = cfg.limits?.dailyBonusEnabled !== false;
-    const dailyAmt = Number(cfg.limits?.dailyBonusAmount ?? 5);
+  const admTabContent = document.getElementById("adminTabContent");
+  admTabContent?.addEventListener("focusin", (e) => {
+    const ta = e.target.closest("textarea");
+    if (ta && admTabContent.contains(ta)) {
+      openAdminFullscreenTextEditor(ta);
+    }
+  });
+  admTabContent?.addEventListener("click", (e) => {
+    const ta = e.target.closest("textarea");
+    if (ta && admTabContent.contains(ta)) {
+      openAdminFullscreenTextEditor(ta);
+    }
+  });
 
-    const openDisputeCount = (state.adminDisputes || []).filter((d) => d.status === "open").length;
-    const curTab = state.adminTab;
+  document.getElementById("admFullTextInput")?.addEventListener("input", () => {
+    const input = document.getElementById("admFullTextInput");
+    const targetEl = adminTextEditorSession.targetEl;
+    if (input && targetEl && targetEl.value !== input.value) {
+      targetEl.value = input.value;
+      targetEl.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    updateAdminTextEditorFooterUI();
+  });
 
-    document.getElementById("infoModalTitle").textContent = "অ্যাডমিন ৩-লাইন মেনু";
-    document.getElementById("infoModalBody").innerHTML = `
-      <div class="adm-quick-menu-wrap">
-        <div class="adm-quick-menu-section">
-          <h4>দ্রুত কন্ট্রোল ও সুইচ</h4>
-          <div class="adm-quick-toggle-list">
-            <div class="adm-quick-toggle-row">
-              <div class="adm-quick-toggle-info">
-                <strong>মেইনটেন্যান্স মোড</strong>
-                <span>${isMaint ? "অ্যাপ বর্তমানে মেইনটেন্যান্সে আছে" : "অ্যাপ স্বাভাবিকভাবে চালু আছে"}</span>
-              </div>
-              <button type="button" id="qmToggleMaintBtn" class="btn ${isMaint ? "btn-danger" : "btn-emerald"} btn-xs">${isMaint ? "চালু (বন্ধ করুন)" : "বন্ধ (চালু করুন)"}</button>
-            </div>
-            <div class="adm-quick-toggle-row">
-              <div class="adm-quick-toggle-info">
-                <strong>ডেইলি বোনাস (৳${dailyAmt})</strong>
-                <span>${isDailyOn ? "ইউজাররা প্রতিদিন বোনাস ক্লেইম করতে পারবে" : "ডেইলি বোনাস সাময়িক বন্ধ"}</span>
-              </div>
-              <button type="button" id="qmToggleDailyBtn" class="btn ${isDailyOn ? "btn-emerald" : "btn-secondary"} btn-xs">${isDailyOn ? "চালু" : "বন্ধ"}</button>
-            </div>
-            <div class="adm-quick-toggle-row">
-              <div class="adm-quick-toggle-info">
-                <strong>ডিপোজিট ও অ্যালার্ট সাউন্ড</strong>
-                <span>টাকা অ্যাড হলে অটোমেটিক সাউন্ড বাজবে</span>
-              </div>
-              <button type="button" id="qmTestSoundBtn" class="btn btn-sky btn-xs">সাউন্ড টেস্ট</button>
-            </div>
-          </div>
-        </div>
+  document.getElementById("admFullTextBackBtn")?.addEventListener("click", () => {
+    closeAdminFullscreenTextEditor(true);
+  });
 
-        <div class="adm-quick-menu-section">
-          <h4>সেকশন২</h4>
-          <div class="adm-quick-nav-grid">
-            <button type="button" class="adm-quick-nav-btn ${curTab === "overview" ? "is-active" : ""}" data-qm-tab="overview"><span>ড্যাশবোর্ড</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "disputes" ? "is-active" : ""}" data-qm-tab="disputes"><span>ডিসপিউট ${openDisputeCount > 0 ? `<span class="mini-count">${openDisputeCount}</span>` : ""}</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "topup_settings" ? "is-active" : ""}" data-qm-tab="topup_settings"><span>টপ আপ সেটিং</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "create_settings" ? "is-active" : ""}" data-qm-tab="create_settings"><span>Create / তৈরী সেটিং</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "community_chat" ? "is-active" : ""}" data-qm-tab="community_chat"><span>কমিউনিটি চ্যাট</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "content" ? "is-active" : ""}" data-qm-tab="content"><span>স্লাইডার ও নোটিশ</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "settings" ? "is-active" : ""}" data-qm-tab="settings"><span>সেটিংস ও প্রোমো</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "quests" ? "is-active" : ""}" data-qm-tab="quests"><span>মিশন ও টাস্ক</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "faqs" ? "is-active" : ""}" data-qm-tab="faqs"><span>প্রশ্ন ও উত্তর</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "guides" ? "is-active" : ""}" data-qm-tab="guides"><span>FULL GUIDE</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "rules" ? "is-active" : ""}" data-qm-tab="rules"><span>rules</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "support" ? "is-active" : ""}" data-qm-tab="support"><span>support</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "privacy_policy" ? "is-active" : ""}" data-qm-tab="privacy_policy"><span>Privacy policy</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "developer_info" ? "is-active" : ""}" data-qm-tab="developer_info"><span>developer info</span><span>&#8250;</span></button>
-            <button type="button" class="adm-quick-nav-btn ${curTab === "payment" ? "is-active" : ""}" data-qm-tab="payment"><span>payment</span><span>&#8250;</span></button>
-          </div>
-        </div>
-      </div>
-    `;
-    openModal("infoModal");
+  document.getElementById("admFullTextDoneBtn")?.addEventListener("click", () => {
+    closeAdminFullscreenTextEditor(true);
+  });
 
-    document.getElementById("qmToggleMaintBtn")?.addEventListener("click", async (ev) => {
-      const b = ev.currentTarget;
-      b.disabled = true;
-      try {
-        const nextVal = !Boolean(state.appConfig?.maintenanceMode);
-        await setDoc(doc(db, "app_config", "public"), { maintenanceMode: nextVal }, { merge: true });
-        showToast(nextVal ? "মেইনটেন্যান্স মোড চালু হয়েছে।" : "মেইনটেন্যান্স মোড বন্ধ হয়েছে।", "success");
-        openAdminQuickMenu();
-      } catch (err) {
-        b.disabled = false;
-        showToast("আপডেট ব্যর্থ: " + (err.message || ""), "error");
-      }
-    });
+  document.getElementById("admFullTextResetBtn")?.addEventListener("click", () => {
+    const input = document.getElementById("admFullTextInput");
+    const targetEl = adminTextEditorSession.targetEl;
+    if (!input) return;
+    input.value = adminTextEditorSession.initialValue;
+    if (targetEl) {
+      targetEl.value = input.value;
+      targetEl.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    updateAdminTextEditorFooterUI();
+    input.focus({ preventScroll: true });
+  });
 
-    document.getElementById("qmToggleDailyBtn")?.addEventListener("click", async (ev) => {
-      const b = ev.currentTarget;
-      b.disabled = true;
-      try {
-        const nextVal = state.appConfig?.limits?.dailyBonusEnabled === false;
-        await setDoc(
-          doc(db, "app_config", "public"),
-          { limits: { ...state.appConfig.limits, dailyBonusEnabled: nextVal } },
-          { merge: true }
-        );
-        showToast(nextVal ? "ডেইলি বোনাস চালু হয়েছে।" : "ডেইলি বোনাস বন্ধ করা হয়েছে।", "success");
-        openAdminQuickMenu();
-      } catch (err) {
-        b.disabled = false;
-        showToast("আপডেট ব্যর্থ: " + (err.message || ""), "error");
-      }
-    });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && isAdminTextEditorOpen()) {
+      e.preventDefault();
+      closeAdminFullscreenTextEditor(true);
+    }
+  });
 
-    document.getElementById("qmTestSoundBtn")?.addEventListener("click", () => {
-      playUiSound("deposit");
-      showToast("ডিপোজিট ক্রেডিট সাউন্ড বাজানো হয়েছে!", "success");
-    });
+  document.getElementById("adminHubBody")?.addEventListener("click", (e) => {
+    const hubCard = e.target.closest("[data-adm-hub-open]");
+    if (!hubCard) return;
+    const type = hubCard.dataset.admHubOpen;
+    if (type) pushAdminPage({ type });
+  });
 
-    document.querySelectorAll("[data-qm-tab]").forEach((navBtn) => {
-      navBtn.addEventListener("click", () => {
-        const targetTab = navBtn.dataset.qmTab;
-        const targetAcc = navBtn.dataset.qmAcc || null;
-        if (targetTab === "settings" && targetAcc) {
-          state.adminSettingsAccordion = targetAcc;
-        }
-        state.adminMatchFormOpen = false;
-        state.adminTab = targetTab;
-        document.querySelectorAll("[data-admin-tab]").forEach((b) => b.classList.toggle("active", b.dataset.adminTab === targetTab));
-        closeModal("infoModal");
-        renderAdminView(true);
+  document.getElementById("adminSubPageAction")?.addEventListener("click", (e) => {
+    const goHub = e.target.closest("[data-adm-go-hub]");
+    if (goHub) {
+      resetAdminPages();
+      return;
+    }
+    const openMatchFormBtn = e.target.closest("[data-adm-open-match-form]");
+    if (openMatchFormBtn) {
+      pushAdminPage({
+        type: "match_form",
+        categoryId: openMatchFormBtn.dataset.admOpenMatchForm || "all",
+        matchId: ""
       });
-    });
-  };
-
-  document.getElementById("adminMenuBtn")?.addEventListener("click", () => {
-    openAdminQuickMenu();
+      return;
+    }
+    const openRuleFormBtn = e.target.closest("[data-adm-open-rule-form]");
+    if (openRuleFormBtn) {
+      const raw = openRuleFormBtn.dataset.admOpenRuleForm;
+      pushAdminPage({
+        type: "rule_form",
+        ruleIdx: raw === "new" ? -1 : Number(raw)
+      });
+    }
   });
 
-  document.querySelectorAll("[data-admin-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const nextTab = btn.dataset.adminTab;
-      if (nextTab === "matches" && state.adminTab === "matches") {
-        state.adminMatchCategory = null;
-      }
-      state.adminMatchFormOpen = false;
-      state.adminTab = nextTab;
-      document.querySelectorAll("[data-admin-tab]").forEach((b) => b.classList.toggle("active", b === btn));
-      renderAdminView(true);
-    });
-  });
-
-  document.getElementById("adminTabContent").addEventListener("click", async (e) => {
+  document.getElementById("adminTabContent")?.addEventListener("click", async (e) => {
     // Admin Custom Challenge Filters & Auto-Seen on Unread Cards
     const admChFilterBtn = e.target.closest("[data-adm-ch-filter]");
     if (admChFilterBtn) {
@@ -12290,40 +16316,88 @@ function setupAdminDelegation() {
       }
     }
 
-    // Admin Matches -> Category Grid click
-    const matchCatBtn = e.target.closest("[data-adm-match-cat]");
-    if (matchCatBtn) {
-      state.adminMatchCategory = matchCatBtn.dataset.admMatchCat;
-      state.adminMatchFormOpen = false;
-      renderAdminView(true);
+    // Generic full-screen sub-page openers (Content, Settings, Top-Up Settings, Create Match Rules, etc.)
+    const openPageBtn = e.target.closest("[data-adm-open-page]");
+    if (openPageBtn) {
+      const targetType = openPageBtn.dataset.admOpenPage;
+      if (targetType) pushAdminPage({ type: targetType });
       return;
     }
-    // Collapsible long pill accordion toggle
-    const accBtn = e.target.closest("[data-adm-accordion]");
-    if (accBtn) {
-      const [scope, key] = String(accBtn.dataset.admAccordion || "").split(":");
-      const currentItem = accBtn.closest(".adm-accordion-item");
-      const willOpen = !currentItem?.classList.contains("is-open");
-      if (scope === "content") {
-        state.adminContentAccordion = willOpen ? key : null;
-      } else if (scope === "settings") {
-        state.adminSettingsAccordion = willOpen ? key : null;
-      }
-      const listWrap = accBtn.closest(".adm-accordion-list");
-      listWrap?.querySelectorAll(".adm-accordion-item").forEach((item) => {
-        item.classList.toggle("is-open", willOpen && item === currentItem);
+
+    // Admin Matches -> Category Grid click -> Full-Screen Category Matches Page
+    const matchCatBtn = e.target.closest("[data-adm-match-cat]");
+    if (matchCatBtn) {
+      pushAdminPage({ type: "matches_cat", categoryId: matchCatBtn.dataset.admMatchCat || "all" });
+      return;
+    }
+
+    // Admin Matches -> "+ নতুন ম্যাচ" -> Full-Screen Match Form Page
+    const openMatchFormBtn = e.target.closest("[data-adm-open-match-form]");
+    if (openMatchFormBtn) {
+      pushAdminPage({
+        type: "match_form",
+        categoryId: openMatchFormBtn.dataset.admOpenMatchForm || "all",
+        matchId: ""
       });
       return;
     }
-    // View full-size proof screenshot safely in modal
+
+    // Category Card -> Full-Screen Category Add/Edit Page
+    const catOpen = e.target.closest("[data-adm-cat-open]");
+    if (catOpen) {
+      pushAdminPage({ type: "category_form", catId: catOpen.dataset.admCatOpen || "new" });
+      return;
+    }
+
+    // Game Rules -> Full-Screen Add/Edit Rule Page
+    const ruleFormBtn = e.target.closest("[data-adm-open-rule-form]");
+    if (ruleFormBtn) {
+      const raw = ruleFormBtn.dataset.admOpenRuleForm;
+      pushAdminPage({ type: "rule_form", ruleIdx: raw === "new" ? -1 : Number(raw) });
+      return;
+    }
+
+    // Popups & Banners -> Full-Screen Form Pages
+    const editPopBtn = e.target.closest("[data-adm-edit-popup]");
+    if (editPopBtn) {
+      pushAdminPage({ type: "content_popup_form", editIdx: Number(editPopBtn.dataset.admEditPopup) });
+      return;
+    }
+    const addPopBtn = e.target.closest("[data-adm-add-popup-btn]");
+    if (addPopBtn) {
+      pushAdminPage({ type: "content_popup_form", editIdx: -1 });
+      return;
+    }
+    const editBanBtn = e.target.closest("[data-adm-edit-banner]");
+    if (editBanBtn) {
+      pushAdminPage({ type: "content_banner_form", editIdx: Number(editBanBtn.dataset.admEditBanner) });
+      return;
+    }
+    const addBanBtn = e.target.closest("[data-adm-add-banner-btn]");
+    if (addBanBtn) {
+      pushAdminPage({ type: "content_banner_form", editIdx: -1 });
+      return;
+    }
+
+    // View full-size proof screenshot safely in Full-Screen Page
     const proofImg = e.target.closest("[data-view-proof-img]");
     if (proofImg) {
       const safeSrc = sanitizeSafeUrl(proofImg.dataset.viewProofImg, true);
       if (safeSrc) {
-        document.getElementById("infoModalTitle").textContent = "চ্যালেঞ্জ জয়ের স্ক্রিনশট";
-        document.getElementById("infoModalBody").innerHTML = `<img src="${esc(safeSrc)}" alt="Full proof" style="width:100%;max-height:70vh;object-fit:contain;border-radius:10px;" />`;
-        openModal("infoModal");
+        pushAdminPage({ type: "image_preview", src: safeSrc, title: "চ্যালেঞ্জ জয়ের স্ক্রিনশট" });
       }
+      return;
+    }
+
+    // Inspect user info (ID code, Username, Gmail) -> Full-Screen User Inspect Page
+    const inspectUserBtn = e.target.closest("[data-adm-inspect-user]");
+    if (inspectUserBtn) {
+      pushAdminPage({
+        type: "user_inspect",
+        uid: String(inspectUserBtn.dataset.admInspectUser || "").trim(),
+        fallbackName: String(inspectUserBtn.dataset.fallbackName || "Player").trim(),
+        fallbackNumId: String(inspectUserBtn.dataset.fallbackNumid || "").trim()
+      });
       return;
     }
 
@@ -12363,47 +16437,14 @@ function setupAdminDelegation() {
         depApprove.disabled = false;
         showToast(err.message || "ডিপোজিট অনুমোদন করতে সমস্যা হয়েছে।", "error");
       }
+      return;
     }
 
-    // Deposit Reject
+    // Deposit Reject -> Full-Screen Reject Reason Page
     const depReject = e.target.closest("[data-adm-dep-reject]");
     if (depReject) {
-      const d = state.adminDeposits.find((x) => x.id === depReject.dataset.admDepReject);
-      if (!d) return;
-      document.getElementById("infoModalTitle").textContent = "ডিপোজিট রিজেক্ট কারণ";
-      document.getElementById("infoModalBody").innerHTML = `
-        <form id="rejectDepForm" class="stack-form">
-          <div class="form-group"><label>কারণ লিখুন</label><input id="rejDepReason" required value="TrxID বা পরিমাণ সঠিক নয়" /></div>
-          <button type="submit" class="btn btn-danger btn-full">রিজেক্ট কনফার্ম করুন</button>
-        </form>`;
-      openModal("infoModal");
-      document.getElementById("rejectDepForm").addEventListener("submit", async (ev) => {
-        ev.preventDefault();
-        const submitBtn = ev.target.querySelector('button[type="submit"]');
-        const reason = document.getElementById("rejDepReason").value.trim();
-        if (submitBtn) submitBtn.disabled = true;
-        try {
-          await runTransaction(db, async (tx) => {
-            const depRef = doc(db, "deposits", d.id);
-            const depSnap = await tx.get(depRef);
-            if (!depSnap.exists() || depSnap.data().status !== "pending") {
-              throw new Error("এই ডিপোজিটটি ইতিমধ্যে প্রসেস করা হয়েছে।");
-            }
-            tx.update(depRef, { status: "rejected", rejectReason: reason, processedAt: serverTimestamp() });
-            const nid = `notif_rej_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
-            tx.set(doc(db, "notifications", nid), {
-              id: nid, uid: d.uid, title: "ডিপোজিট বাতিল হয়েছে", message: `৳${d.amount} ডিপোজিট বাতিল হয়েছে। কারণ: ${reason}`,
-              type: "warning", read: false, createdAtMs: Date.now(), createdAt: serverTimestamp()
-            });
-          });
-          closeModal("infoModal");
-          showToast("ডিপোজিট রিজেক্ট করা হয়েছে।", "info");
-        } catch (err) {
-          showToast(err.message || "ডিপোজিট রিজেক্ট ব্যর্থ হয়েছে।", "error");
-        } finally {
-          if (submitBtn) submitBtn.disabled = false;
-        }
-      });
+      pushAdminPage({ type: "deposit_reject", depositId: depReject.dataset.admDepReject });
+      return;
     }
 
     // Withdraw Paid
@@ -12441,6 +16482,7 @@ function setupAdminDelegation() {
         wdPaid.disabled = false;
         showToast(err.message || "উইথড্র আপডেট করতে সমস্যা হয়েছে।", "error");
       }
+      return;
     }
 
     // Withdraw Reject & Auto Refund
@@ -12478,6 +16520,7 @@ function setupAdminDelegation() {
         wdReject.disabled = false;
         showToast(err.message || "উইথড্র রিফান্ড ব্যর্থ হয়েছে।", "error");
       }
+      return;
     }
 
     // Diamond Top-Up Complete / Reject & Auto Refund
@@ -12515,6 +16558,7 @@ function setupAdminDelegation() {
         topupDone.disabled = false;
         showToast(err.message || "অর্ডার আপডেট করতে সমস্যা হয়েছে।", "error");
       }
+      return;
     }
 
     const topupRej = e.target.closest("[data-adm-topup-reject]");
@@ -12570,6 +16614,7 @@ function setupAdminDelegation() {
         topupRej.disabled = false;
         showToast(err.message || "অর্ডার রিফান্ড ব্যর্থ হয়েছে।", "error");
       }
+      return;
     }
 
     // Disputes Resolve / Dismiss
@@ -12596,6 +16641,7 @@ function setupAdminDelegation() {
         dispResolve.disabled = false;
         showToast("ডিসপিউট আপডেট করতে সমস্যা: " + (err.message || ""), "error");
       }
+      return;
     }
 
     const dispDismiss = e.target.closest("[data-adm-disp-dismiss]");
@@ -12621,594 +16667,42 @@ function setupAdminDelegation() {
         dispDismiss.disabled = false;
         showToast("ডিসপিউট আপডেট করতে সমস্যা: " + (err.message || ""), "error");
       }
-    }
-
-    // Room ID & Password Modal + Notify Joined Players
-    const admRoom = e.target.closest("[data-adm-room]");
-    if (admRoom) {
-      const mid = admRoom.dataset.admRoom;
-      const roomSnap = await getDoc(doc(db, "matches", mid, "private", "room"));
-      const cur = roomSnap.exists() ? roomSnap.data() : { roomId: "", roomPassword: "" };
-      document.getElementById("infoModalTitle").textContent = "Room ID ও Password আপডেট";
-      document.getElementById("infoModalBody").innerHTML = `
-        <form id="admRoomForm" class="stack-form">
-          <div class="form-group"><label>Room ID</label><input id="admRoomIdIn" required value="${esc(cur.roomId || "")}" /></div>
-          <div class="form-group"><label>Room Password</label><input id="admRoomPassIn" required value="${esc(cur.roomPassword || "")}" /></div>
-          <button type="submit" class="btn btn-primary btn-full">সেভ করুন ও প্লেয়ারদের নোটিফাই করুন</button>
-        </form>`;
-      openModal("infoModal");
-      document.getElementById("admRoomForm").addEventListener("submit", async (ev) => {
-        ev.preventDefault();
-        const submitBtn = ev.target.querySelector('button[type="submit"]');
-        const roomId = document.getElementById("admRoomIdIn").value.trim();
-        const roomPassword = document.getElementById("admRoomPassIn").value.trim();
-        if (submitBtn) submitBtn.disabled = true;
-        try {
-          await setDoc(doc(db, "matches", mid, "private", "room"), { roomId, roomPassword, updatedAt: serverTimestamp() });
-          const regs = await getDocs(query(collection(db, "registrations"), where("matchId", "==", mid)));
-          const joinedRegs = regs.docs.filter((r) => r.data().status === "joined");
-          const mObj = state.matches.find((x) => x.id === mid);
-          const nowMs = Date.now();
-          await Promise.all(
-            joinedRegs.map((r) => {
-              const safeRid = String(r.id || r.data().uid || "p").replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 120);
-              const nid = `notif_room_${nowMs}_${safeRid}`;
-              localCreatedNotifIds.add(nid);
-              return setDoc(doc(db, "notifications", nid), {
-                id: nid,
-                uid: r.data().uid,
-                title: `রুম আইডি ও পাসওয়ার্ড রেডি: ${mObj?.title || "Match"}`,
-                message: `Room ID: ${roomId} | Password: ${roomPassword}`,
-                type: "room",
-                read: false,
-                createdAtMs: nowMs,
-                createdAt: serverTimestamp()
-              });
-            })
-          );
-          closeModal("infoModal");
-          showToast("Room ID/Pass আপডেট ও প্লেয়ারদের নোটিফাই করা হয়েছে!", "success");
-        } catch (err) {
-          showToast("Room ID আপডেট করতে সমস্যা: " + (err.message || ""), "error");
-        } finally {
-          if (submitBtn) submitBtn.disabled = false;
-        }
-      });
-    }
-
-    // Match Result & Auto Prize Distributor
-    const admRes = e.target.closest("[data-adm-result]");
-    if (admRes) {
-      const mid = admRes.dataset.admResult;
-      const mObj = state.matches.find((x) => x.id === mid);
-      const regsSnap = await getDocs(query(collection(db, "registrations"), where("matchId", "==", mid)));
-      const regs = regsSnap.docs
-        .map((d) => d.data())
-        .filter((r) => r.status === "joined")
-        .sort((a, b) => Number(a.slotNumber || 0) - Number(b.slotNumber || 0));
-
-      document.getElementById("infoModalTitle").textContent = `রেজাল্ট ও প্রাইজ: ${mObj?.title || ""}`;
-      document.querySelector("#infoModal .modal-card")?.classList.add("modal-lg");
-      if (!regs.length) {
-        document.getElementById("infoModalBody").innerHTML = `<p>এই ম্যাচে কোনো জয়েন করা প্লেয়ার নেই।</p>`;
-        openModal("infoModal");
-        return;
-      }
-
-      const modeCount = getMatchModePlayerCount(mObj?.gameMode);
-      const rowsHtml = regs
-        .map((r) => {
-          const slotKey = String(r.slotNumber || "");
-          const slotProf = (mObj?.slotProfiles && mObj.slotProfiles[slotKey]) || null;
-          const uObj =
-            (state.adminUsers || []).find((u) => u.uid === r.uid) ||
-            findPublicUserByUid(r.uid) ||
-            null;
-          const ignList = extractSlotPlayerIgns(
-            Array.isArray(r.players) && r.players.length ? r.players : slotProf?.players,
-            r.teamName || uObj?.ign || r.userName || "",
-            modeCount
-          );
-          const displayIgn = ignList.join(", ") || r.teamName || uObj?.ign || r.userName || `Slot #${r.slotNumber}`;
-          const primaryName = ignList[0] || r.teamName || uObj?.ign || r.userName || `Slot #${r.slotNumber}`;
-          const avatarObj = {
-            name: uObj?.name || slotProf?.name || r.userName || primaryName,
-            photoURL: uObj?.photoURL || slotProf?.photoURL || "",
-            avatarId: uObj?.avatarId || slotProf?.avatarId || "initial"
-          };
-          return `
-            <div class="adm-res-row" data-res-uid="${esc(r.uid)}" data-res-reg="${esc(r.id)}" data-res-slot="${r.slotNumber}" data-res-name="${esc(primaryName)}">
-              <div class="adm-res-player">
-                <div class="adm-res-avatar">${buildAvatarInnerHtml(avatarObj)}</div>
-                <div class="adm-res-info">
-                  <strong class="adm-res-ign" title="${esc(displayIgn)}">${esc(displayIgn)}</strong>
-                  <span class="adm-res-sub">Slot #${r.slotNumber}</span>
-                </div>
-              </div>
-              <div class="adm-res-inputs">
-                <label class="adm-res-field">
-                  <span>Kill</span>
-                  <input type="number" class="res-kills" value="0" min="0" inputmode="numeric" />
-                </label>
-                <label class="adm-res-field">
-                  <span>Rank</span>
-                  <input type="number" class="res-rank" value="0" min="0" inputmode="numeric" />
-                </label>
-                <label class="adm-res-field prize">
-                  <span>Total Prize</span>
-                  <input type="number" class="res-prize" value="0" min="0" inputmode="numeric" />
-                </label>
-              </div>
-            </div>`;
-        })
-        .join("");
-
-      document.getElementById("infoModalBody").innerHTML = `
-        <p class="card-desc">প্রতি স্লটের Kill, Rank ও Total Prize (প্রতি কিল ৳${mObj?.perKill || 0}) লিখে পাবলিশ করুন:</p>
-        <form id="admDistResultForm" class="stack-form">
-          <div class="adm-res-list">${rowsHtml}</div>
-          <button type="submit" class="btn btn-emerald btn-full">রেজাল্ট পাবলিশ ও Winning Balance-এ পাঠান</button>
-        </form>`;
-      openModal("infoModal");
-
-      document.getElementById("admDistResultForm").addEventListener("submit", async (ev) => {
-        ev.preventDefault();
-        const submitBtn = ev.target.querySelector('button[type="submit"]');
-        if (submitBtn) submitBtn.disabled = true;
-        try {
-          const cards = [...document.querySelectorAll("[data-res-uid]")];
-          if (!cards.length) throw new Error("কোনো প্লেয়ার সারি পাওয়া যায়নি।");
-          const resultsArr = [];
-          let settledCount = 0;
-          for (const card of cards) {
-            const uid = card.dataset.resUid;
-            const regId = card.dataset.resReg;
-            const slot = Number(card.dataset.resSlot);
-            const teamName = card.dataset.resName;
-            const rawKills = Number(card.querySelector(".res-kills").value);
-            const rawRank = Number(card.querySelector(".res-rank").value);
-            const rawPrize = Number(card.querySelector(".res-prize").value);
-            const kills = Number.isFinite(rawKills) ? Math.max(0, Math.round(rawKills)) : 0;
-            const rank = Number.isFinite(rawRank) ? Math.max(0, Math.round(rawRank)) : 0;
-            const prize = Number.isFinite(rawPrize) ? Math.max(0, Math.round(rawPrize * 100) / 100) : 0;
-
-            const settled = await runTransaction(db, async (tx) => {
-              const uRef = doc(db, "users", uid);
-              const lRef = doc(db, "leaderboard", uid);
-              const regRef = doc(db, "registrations", regId);
-              const [uSnap, lSnap, regSnap] = await Promise.all([tx.get(uRef), tx.get(lRef), tx.get(regRef)]);
-              if (!uSnap.exists()) return false;
-              if (!regSnap.exists() || regSnap.data().status !== "joined") return false;
-              const uData = uSnap.data();
-
-              const curMonth = getCurrentMonthKey();
-              const prevLb = lSnap.exists() ? lSnap.data() : {};
-              const sameUserMonth = uData.monthlyKey === curMonth;
-              const nextTotalKills = Number(uData.totalKills || 0) + kills;
-              const nextTotalWins = Number(uData.totalWins || 0) + (rank === 1 ? 1 : 0);
-              const nextTotalEarned = Number(uData.totalEarned || 0) + prize;
-              const nextMonthlyEarned = (sameUserMonth ? Number(uData.monthlyEarned || 0) : 0) + prize;
-              const nextMonthlyWins = (sameUserMonth ? Number(uData.monthlyWins || 0) : 0) + (rank === 1 ? 1 : 0);
-              const nextMatchesPlayed = Number(uData.matchesPlayed || prevLb.matchesPlayed || 0);
-              const nowMs = Date.now();
-
-              tx.update(uRef, {
-                winningBalance: Number(uData.winningBalance || 0) + prize,
-                totalKills: nextTotalKills,
-                totalWins: nextTotalWins,
-                totalEarned: nextTotalEarned,
-                monthlyKey: curMonth,
-                monthlyEarned: nextMonthlyEarned,
-                monthlyWins: nextMonthlyWins,
-                updatedAt: serverTimestamp()
-              });
-              tx.set(
-                lRef,
-                {
-                  uid,
-                  numericId: uData.numericId,
-                  name: uData.name,
-                  ign: uData.ign || teamName,
-                  username: uData.username || `player_${uData.numericId || ""}`,
-                  photoURL: String(uData.photoURL || "").slice(0, 150000),
-                  avatarId: String(uData.avatarId || "initial").slice(0, 24),
-                  totalKills: nextTotalKills,
-                  totalWins: nextTotalWins,
-                  totalEarned: nextTotalEarned,
-                  matchesPlayed: nextMatchesPlayed,
-                  monthlyKey: curMonth,
-                  monthlyEarned: nextMonthlyEarned,
-                  monthlyWins: nextMonthlyWins,
-                  monthlyMatches: prevLb.monthlyKey === curMonth ? Number(prevLb.monthlyMatches || 0) : Number(uData.monthlyMatches || 1),
-                  lastEarnedAtMs: nowMs
-                },
-                { merge: true }
-              );
-              tx.update(regRef, { status: "completed", kills, rank, prizeWon: prize, completedAtMs: nowMs });
-              if (prize > 0) {
-                const txId = `tx_win_${nowMs}_${uid.slice(0, 5)}_${Math.random().toString(36).slice(2, 5)}`;
-                tx.set(doc(db, "transactions", txId), {
-                  id: txId, uid, type: "match_win", amount: prize,
-                  title: `ম্যাচ জয়: ${mObj.title}`, description: `Rank #${rank} · ${kills} কিল`,
-                  balanceType: "winning", createdAtMs: nowMs, createdAt: serverTimestamp()
-                });
-                const nid = `notif_win_${nowMs}_${uid.slice(0, 5)}_${Math.random().toString(36).slice(2, 5)}`;
-                tx.set(doc(db, "notifications", nid), {
-                  id: nid, uid, title: "অভিনন্দন! ম্যাচ প্রাইজ পেয়েছেন",
-                  message: `${mObj.title} থেকে ৳${prize} আপনার Winning Balance-এ যোগ হয়েছে!`,
-                  type: "success", read: false, createdAtMs: nowMs, createdAt: serverTimestamp()
-                });
-              }
-              return true;
-            });
-
-            if (settled) {
-              settledCount += 1;
-              resultsArr.push({ uid, slot, teamName, kills, rank, prize });
-            }
-          }
-          if (settledCount === 0) {
-            throw new Error("কোনো জয়েন করা প্লেয়ারের রেজাল্ট প্রসেস করা যায়নি (ইতিমধ্যে পাবলিশ হয়ে থাকতে পারে)।");
-          }
-          const existingResults = Array.isArray(mObj?.results) ? mObj.results : [];
-          const mergedResults = existingResults.length
-            ? [
-                ...existingResults.filter((er) => !resultsArr.some((nr) => nr.uid === er.uid && Number(nr.slot) === Number(er.slot))),
-                ...resultsArr
-              ]
-            : resultsArr;
-          await updateDoc(doc(db, "matches", mid), { status: "completed", results: mergedResults, updatedAt: serverTimestamp() });
-          const topWinner = [...resultsArr].sort((a, b) => (b.prize || 0) - (a.prize || 0))[0];
-          if (topWinner && Number(topWinner.prize || 0) > 0) {
-            const feedId = `feed_win_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-            await setDoc(doc(db, "live_feed", feedId), {
-              id: feedId,
-              type: "match_win",
-              text: `${topWinner.teamName} "${mObj.title}" জিতে পুরস্কার পেলেন`,
-              amount: Number(topWinner.prize || 0),
-              createdAtMs: Date.now(),
-              createdAt: serverTimestamp()
-            });
-          }
-          closeModal("infoModal");
-          showToast("রেজাল্ট ও প্রাইজ সফলভাবে বণ্টন করা হয়েছে!", "success");
-        } catch (err) {
-          showToast("রেজাল্ট পাবলিশ করতে সমস্যা: " + (err.message || ""), "error");
-        } finally {
-          if (submitBtn) submitBtn.disabled = false;
-        }
-      });
-    }
-
-    // Match Slot Preview Modal (Who joined which slot)
-    const admPreview = e.target.closest("[data-adm-preview-match]");
-    if (admPreview) {
-      const mid = admPreview.dataset.admPreviewMatch;
-      const mObj = state.matches.find((x) => x.id === mid);
-      if (!mObj) return;
-      document.getElementById("infoModalTitle").textContent = `স্লট প্রিভিউ: ${mObj.title}`;
-      document.querySelector("#infoModal .modal-card")?.classList.add("modal-lg");
-      const infoBody = document.getElementById("infoModalBody");
-      infoBody.innerHTML = `<p class="row-sub">স্লট তথ্য লোড হচ্ছে...</p>`;
-      openModal("infoModal");
-
-      let joinedRegs = [];
-      try {
-        const regsSnap = await getDocs(query(collection(db, "registrations"), where("matchId", "==", mid)));
-        joinedRegs = regsSnap.docs.map((d) => d.data()).filter((r) => r.status === "joined");
-      } catch {}
-
-      const regsBySlot = new Map();
-      joinedRegs.forEach((r) => {
-        const sNum = Number(r.slotNumber || 0);
-        if (!regsBySlot.has(sNum)) regsBySlot.set(sNum, []);
-        regsBySlot.get(sNum).push(r);
-      });
-
-      const maxSlots = Math.max(1, Number(mObj.maxSlots || 48));
-      const modeCount = getMatchModePlayerCount(mObj.gameMode);
-
-      let filledCount = 0;
-      const slotItems = [];
-      for (let slotNum = 1; slotNum <= maxSlots; slotNum++) {
-        const regsForSlot = regsBySlot.get(slotNum) || [];
-        const isTaken = regsForSlot.length > 0 || isSlotOccupied(mObj, slotNum);
-        if (isTaken) {
-          filledCount++;
-          const { entries, isPartial, filledInSlot, modeCount: slotModeCount } = buildSlotPlayerEntries(mObj, slotNum, {
-            isMySlot: false,
-            regsForSlot,
-            adminUsers: state.adminUsers || []
-          });
-          const playerRowsHtml = entries.map((entry) => renderSlotPlayerRowHtml(entry)).join("");
-
-          slotItems.push({
-            taken: true,
-            html: `
-              <div class="md-team-card filled${isPartial ? " partial" : ""}" data-adm-slot-state="filled">
-                <div class="md-slot-head">
-                  <div class="md-team-left">
-                    <span class="md-team-num-badge">Slot #${slotNum}</span>
-                  </div>
-                  <span class="md-slot-mode-meta">${esc(mObj.gameMode || "Solo")}${isPartial ? ` · ${filledInSlot}/${slotModeCount} Random` : ""}</span>
-                </div>
-                <div class="md-slot-players-list${modeCount > 1 ? " multi" : ""}">${playerRowsHtml}</div>
-              </div>`
-          });
-        } else {
-          slotItems.push({
-            taken: false,
-            html: `
-              <div class="md-team-card" data-adm-slot-state="open">
-                <div class="md-team-left">
-                  <span class="md-team-num-badge">Slot #${slotNum}</span>
-                  <div class="md-player-avatar" aria-hidden="true">+</div>
-                  <div class="md-player-info">
-                    <span class="md-open-slot-label">Open slot</span>
-                  </div>
-                </div>
-              </div>`
-          });
-        }
-      }
-
-      const displayFilled = Math.max(filledCount, Number(mObj.filledSlots || 0));
-      const previewPct = maxSlots > 0 ? Math.min(100, Math.round((displayFilled / maxSlots) * 100)) : 0;
-      const openCount = Math.max(0, maxSlots - filledCount);
-
-      infoBody.innerHTML = `
-        <div class="adm-preview-summary">
-          <div class="adm-preview-meta">
-            <span>মোড: <strong>${esc(mObj.gameMode || "Solo")}</strong></span>
-            <span class="tabular">জয়েন: <strong>${filledCount}/${maxSlots}</strong></span>
-          </div>
-          <div class="adm-slot-progress-bar" style="margin-top:7px;">
-            <div class="slot-progress-fill" style="width:${previewPct}%"></div>
-            <span class="adm-slot-progress-text tabular">${filledCount}/${maxSlots}</span>
-          </div>
-          <div class="adm-preview-filters">
-            <button type="button" class="btn btn-primary btn-xs active" data-adm-prev-filter="all">সব (${maxSlots})</button>
-            <button type="button" class="btn btn-secondary btn-xs" data-adm-prev-filter="filled">জয়েন করা (${filledCount})</button>
-            <button type="button" class="btn btn-secondary btn-xs" data-adm-prev-filter="open">খালি (${openCount})</button>
-          </div>
-        </div>
-        <div class="md-teams-grid" id="admPreviewSlotsGrid">${slotItems.map((s) => s.html).join("")}</div>
-      `;
-
-      infoBody.onclick = (ev) => {
-        const filterBtn = ev.target.closest("[data-adm-prev-filter]");
-        if (!filterBtn) return;
-        const mode = filterBtn.dataset.admPrevFilter;
-        infoBody.querySelectorAll("[data-adm-prev-filter]").forEach((b) => {
-          const isAct = b === filterBtn;
-          b.classList.toggle("btn-primary", isAct);
-          b.classList.toggle("btn-secondary", !isAct);
-          b.classList.toggle("active", isAct);
-        });
-        infoBody.querySelectorAll("[data-adm-slot-state]").forEach((card) => {
-          const st = card.dataset.admSlotState;
-          const show = mode === "all" || mode === st;
-          card.classList.toggle("hidden", !show);
-        });
-      };
       return;
     }
 
-    // Match Roster / Refund 1 or Cancel All
+    // Match Full-Screen Sub-Pages (Room, Result, Preview, Roster, Edit)
+    const admRoom = e.target.closest("[data-adm-room]");
+    if (admRoom) {
+      pushAdminPage({ type: "match_room", matchId: admRoom.dataset.admRoom });
+      return;
+    }
+    const admRes = e.target.closest("[data-adm-result]");
+    if (admRes) {
+      pushAdminPage({ type: "match_result", matchId: admRes.dataset.admResult });
+      return;
+    }
+    const admPreview = e.target.closest("[data-adm-preview-match]");
+    if (admPreview) {
+      pushAdminPage({ type: "match_preview", matchId: admPreview.dataset.admPreviewMatch });
+      return;
+    }
     const admRoster = e.target.closest("[data-adm-roster]");
     if (admRoster) {
-      const mid = admRoster.dataset.admRoster;
-      const mObj = state.matches.find((x) => x.id === mid);
-      const regsSnap = await getDocs(query(collection(db, "registrations"), where("matchId", "==", mid)));
-      const regs = regsSnap.docs.map((d) => d.data()).filter((r) => r.status === "joined");
-      const infoBody = document.getElementById("infoModalBody");
-      document.getElementById("infoModalTitle").textContent = `প্লেয়ার তালিকা: ${mObj?.title || ""}`;
-      infoBody.innerHTML = `
-        ${regs.length ? `<button type="button" class="btn btn-danger btn-full" id="cancelAllMatchBtn" style="margin-bottom:12px;">পুরো ম্যাচ ক্যানসেল ও সবাইকে রিফান্ড</button>` : `<p>কোনো জয়েন করা প্লেয়ার নেই।</p>`}
-        ${regs
-          .map(
-            (r) => `
-          <div class="history-row" style="margin-bottom:8px;">
-            <div><strong>স্লট #${r.slotNumber} · ${esc(r.teamName)}</strong><p class="row-sub">ID #${r.userNumericId} · ৳${r.entryFeePaid}</p></div>
-            <button type="button" class="btn btn-danger btn-xs" data-refund-one="${esc(r.id)}">রিফান্ড</button>
-          </div>`
-          )
-          .join("")}
-      `;
-      openModal("infoModal");
-
-      const refundSingle = async (reg) => {
-        await runTransaction(db, async (tx) => {
-          const uRef = doc(db, "users", reg.uid);
-          const regRef = doc(db, "registrations", reg.id);
-          const mRef = doc(db, "matches", mid);
-          const lRef = doc(db, "leaderboard", reg.uid);
-          const [uSnap, regSnap, mSnap, lSnap] = await Promise.all([tx.get(uRef), tx.get(regRef), tx.get(mRef), tx.get(lRef)]);
-          if (!regSnap.exists() || regSnap.data().status !== "joined") return;
-
-          const regData = regSnap.data();
-          const refundAmt = Math.max(0, Number(regData.entryFeePaid || reg.entryFeePaid || 0));
-          const nowMs = Date.now();
-          const mData = mSnap.exists() ? mSnap.data() : null;
-
-          if (uSnap.exists()) {
-            const uData = uSnap.data();
-            const userPatch = {
-              depositBalance: Number(uData.depositBalance || 0) + refundAmt,
-              updatedAt: serverTimestamp()
-            };
-            if (!mData || mData.status !== "completed") {
-              const decMatches = Math.max(0, Number(uData.matchesPlayed || 0) - 1);
-              userPatch.matchesPlayed = decMatches;
-              if (lSnap.exists()) {
-                tx.set(lRef, { matchesPlayed: decMatches }, { merge: true });
-              }
-            }
-            tx.update(uRef, userPatch);
-          }
-
-          if (mSnap.exists() && mData) {
-            const sNum = Number(regData.slotNumber || reg.slotNumber || 0);
-            const k = String(sNum);
-            const nextTaken = (Array.isArray(mData.takenSlots) ? mData.takenSlots : []).map((n) => Number(n));
-            const nextSlotTeams = { ...(mData.slotTeams || {}) };
-            const nextSlotProfiles = { ...(mData.slotProfiles || {}) };
-            let nextFilledSlots = Math.max(0, Number(mData.filledSlots || 0));
-
-            const curProf = nextSlotProfiles[k];
-            const modeCount = getMatchModePlayerCount(mData.gameMode);
-            if (curProf && Array.isArray(curProf.members) && curProf.members.length > 1) {
-              const remMembers = curProf.members.filter((mb) => String(mb?.uid || "") !== String(reg.uid));
-              if (remMembers.length > 0) {
-                const remIgns = remMembers.map((mb) => String(mb?.ign || mb?.name || "").trim()).filter(Boolean);
-                const pairTitle = remIgns.join(" & ").slice(0, 50) || remMembers[0].name || `Slot ${k}`;
-                nextSlotTeams[k] = pairTitle;
-                nextSlotProfiles[k] = {
-                  ...curProf,
-                  isPartialSolo: remMembers.length < modeCount,
-                  members: remMembers,
-                  players: remIgns,
-                  teamName: pairTitle
-                };
-              } else {
-                delete nextSlotTeams[k];
-                delete nextSlotProfiles[k];
-                nextFilledSlots = Math.max(0, nextFilledSlots - 1);
-              }
-            } else {
-              delete nextSlotTeams[k];
-              delete nextSlotProfiles[k];
-              const filteredTaken = nextTaken.filter((n) => n !== sNum);
-              nextTaken.length = 0;
-              nextTaken.push(...filteredTaken);
-              nextFilledSlots = Math.max(0, nextFilledSlots - 1);
-            }
-
-            tx.update(mRef, {
-              filledSlots: nextFilledSlots,
-              takenSlots: nextTaken,
-              slotTeams: nextSlotTeams,
-              slotProfiles: nextSlotProfiles,
-              updatedAt: serverTimestamp()
-            });
-          }
-
-          tx.delete(regRef);
-          const txId = `tx_mref_${nowMs}_${reg.uid.slice(0, 4)}_${Math.random().toString(36).slice(2, 5)}`;
-          tx.set(doc(db, "transactions", txId), {
-            id: txId, uid: reg.uid, type: "refund", amount: refundAmt,
-            title: `ম্যাচ রিফান্ড: ${mObj?.title || "Match"}`, description: `স্লট #${regData.slotNumber || reg.slotNumber} রিফান্ড`,
-            balanceType: "deposit", createdAtMs: nowMs, createdAt: serverTimestamp()
-          });
-          const nid = `notif_mref_${nowMs}_${reg.uid.slice(0, 4)}_${Math.random().toString(36).slice(2, 5)}`;
-          tx.set(doc(db, "notifications", nid), {
-            id: nid, uid: reg.uid, title: "ম্যাচ এন্ট্রি ফি রিফান্ড",
-            message: `${mObj?.title || "ম্যাচ"}-এর ৳${refundAmt} আপনার ব্যালেন্সে রিফান্ড করা হয়েছে।`,
-            type: "info", read: false, createdAtMs: nowMs, createdAt: serverTimestamp()
-          });
-        });
-      };
-
-      infoBody.onclick = async (ev) => {
-        const one = ev.target.closest("[data-refund-one]");
-        if (one && !one.disabled) {
-          const targetReg = regs.find((r) => r.id === one.dataset.refundOne);
-          if (targetReg) {
-            one.disabled = true;
-            try {
-              await refundSingle(targetReg);
-              closeModal("infoModal");
-              showToast("প্লেয়ারকে রিফান্ড ও স্লট খালি করা হয়েছে!", "success");
-            } catch (err) {
-              one.disabled = false;
-              showToast("রিফান্ড করতে সমস্যা: " + (err.message || ""), "error");
-            }
-          }
-        }
-        if (ev.target.id === "cancelAllMatchBtn" && !ev.target.disabled) {
-          ev.target.disabled = true;
-          try {
-            for (const r of regs) await refundSingle(r);
-            await updateDoc(doc(db, "matches", mid), {
-              status: "cancelled",
-              filledSlots: 0,
-              takenSlots: [],
-              slotTeams: {},
-              slotProfiles: {},
-              updatedAt: serverTimestamp()
-            });
-            closeModal("infoModal");
-            showToast("ম্যাচ ক্যানসেল ও সবাইকে রিফান্ড সম্পন্ন হয়েছে!", "success");
-          } catch (err) {
-            ev.target.disabled = false;
-            showToast("ম্যাচ ক্যানসেল করতে সমস্যা: " + (err.message || ""), "error");
-          }
-        }
-      };
+      pushAdminPage({ type: "match_roster", matchId: admRoster.dataset.admRoster });
+      return;
     }
-
-    // Edit / Clone / Delete Match
     const editM = e.target.closest("[data-adm-edit-match]");
     if (editM) {
       const m = state.matches.find((x) => x.id === editM.dataset.admEditMatch);
-      if (m) {
-        state.adminMatchFormOpen = true;
-        const formWrap = document.getElementById("admMatchFormWrap");
-        if (formWrap) formWrap.classList.remove("hidden");
-        document.getElementById("admMatchEditId").value = m.id;
-        document.getElementById("admMTitle").value = m.title;
-        document.getElementById("admMCat").value = m.categoryId;
-        document.getElementById("admMMode").value = m.gameMode;
-        const randWrap = document.getElementById("admMRandomPlayerWrap");
-        const randChk = document.getElementById("admMRandomPlayer");
-        const randState = document.getElementById("admMRandomPlayerState");
-        const randTitle = document.getElementById("admMRandomPlayerTitle");
-        const randSub = document.getElementById("admMRandomPlayerSub");
-        const isTeamRandomMode = m.gameMode === "Duo" || m.gameMode === "Squad";
-        randWrap?.classList.toggle("hidden", !isTeamRandomMode);
-        if (randTitle) {
-          randTitle.textContent = m.gameMode === "Squad" ? "Random Player (Solo/Squad অপশন)" : "Random Player (Solo/Duo অপশন)";
-        }
-        if (randSub) {
-          randSub.textContent =
-            m.gameMode === "Squad"
-              ? "ON করলে Squad ম্যাচে ইউজার Solo (১/৪ অংশ ফি) অথবা Squad (পুরো স্লট ফি) সিলেক্ট করে জয়েন করতে পারবে এবং Solo প্লেয়াররা অটো-পেয়ার হবে।"
-              : "ON করলে Duo ম্যাচে ইউজার Solo (অর্ধেক ফি) অথবা Duo (পুরো স্লট ফি) সিলেক্ট করে জয়েন করতে পারবে এবং Solo প্লেয়াররা অটো-পেয়ার হবে।";
-        }
-        if (randChk) {
-          randChk.checked = isTeamRandomMode && Boolean(m.randomPlayer);
-          randChk.closest(".adm-switch")?.classList.toggle("is-on", randChk.checked);
-        }
-        if (randState) randState.textContent = isTeamRandomMode && m.randomPlayer ? "ON" : "OFF";
-        const mapSel = document.getElementById("admMMap");
-        const targetMap = m.map || "Bermuda";
-        if (mapSel && ![...mapSel.options].some((o) => o.value === targetMap)) {
-          const opt = document.createElement("option");
-          opt.value = targetMap;
-          opt.textContent = targetMap;
-          mapSel.appendChild(opt);
-        }
-        if (mapSel) mapSel.value = targetMap;
-        document.getElementById("admMFee").value = Number(m.entryFee || 0) <= 0 ? "" : m.entryFee;
-        document.getElementById("admMPrize").value = m.totalPrize;
-        document.getElementById("admMKill").value = Number(m.perKill || 0) <= 0 ? "" : m.perKill;
-        document.getElementById("admMSlots").value = m.maxSlots;
-        document.getElementById("admMStatus").value = getEffectiveMatchStatus(m);
-        if (m.startTime) {
-          const dtVal = new Date(Number(m.startTime));
-          dtVal.setMinutes(dtVal.getMinutes() - dtVal.getTimezoneOffset());
-          document.getElementById("admMStart").value = dtVal.toISOString().slice(0, 16);
-        }
-        populateAdminMediaField("admMThumb", "admMThumbData", "admMThumbPreview", "admMThumbClear", m.thumbnailUrl || "", "./cat-br.jpg");
-        syncPriceMoneyTriggerDisplay(extractMatchTopPrizes(m));
-        document.getElementById("admMYt").value = m.youtubeStreamUrl || "";
-        syncAdminMatchRuleSelect(m.ruleId || "", m.rules || "");
-        const subBtn = document.querySelector('#admMatchForm button[type="submit"]');
-        if (subBtn) subBtn.textContent = "ম্যাচ আপডেট করুন";
-        (formWrap || document.getElementById("admMatchForm"))?.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
+      pushAdminPage({
+        type: "match_form",
+        categoryId: m?.categoryId || "all",
+        matchId: editM.dataset.admEditMatch
+      });
+      return;
     }
 
+    // Clone & Delete Match
     const cloneM = e.target.closest("[data-adm-clone-match]");
     if (cloneM) {
       const m = state.matches.find((x) => x.id === cloneM.dataset.admCloneMatch);
@@ -13248,6 +16742,7 @@ function setupAdminDelegation() {
           showToast("ক্লোন করতে সমস্যা: " + (err.message || ""), "error");
         }
       }
+      return;
     }
 
     const delM = e.target.closest("[data-adm-del-match]");
@@ -13266,89 +16761,51 @@ function setupAdminDelegation() {
       } catch (err) {
         showToast("ডিলিট ব্যর্থ: " + (err.message || ""), "error");
       }
+      return;
     }
 
-    // Visual Category Grid Open (Add New or Edit/Delete Modal)
-    const catOpen = e.target.closest("[data-adm-cat-open]");
-    if (catOpen) {
-      const targetId = catOpen.dataset.admCatOpen;
-      if (targetId === "new") {
-        openAdminCategoryModal(null);
-      } else {
-        const c = state.categories.find((x) => x.id === targetId);
-        if (c) openAdminCategoryModal(c);
+    // Delete Popup / Banner / Promo
+    const delPop = e.target.closest("[data-adm-del-popup]");
+    if (delPop) {
+      const idx = Number(delPop.dataset.admDelPopup);
+      const next = (state.appConfig.popups || []).filter((_, i) => i !== idx);
+      try {
+        await setDoc(doc(db, "app_config", "public"), { popups: next }, { merge: true });
+        state.appConfig.popups = next;
+        showToast("পপআপ বার্তা ডিলিট হয়েছে।", "info");
+        renderAdminView(true);
+      } catch (err) {
+        showToast("ডিলিট ব্যর্থ: " + (err.message || ""), "error");
+      }
+      return;
+    }
+    const delBan = e.target.closest("[data-adm-del-banner]");
+    if (delBan) {
+      const idx = Number(delBan.dataset.admDelBanner);
+      const next = (state.appConfig.banners || []).filter((_, i) => i !== idx);
+      try {
+        await setDoc(doc(db, "app_config", "public"), { banners: next }, { merge: true });
+        state.appConfig.banners = next;
+        showToast("ব্যানার ডিলিট হয়েছে।", "info");
+        renderAdminView(true);
+      } catch (err) {
+        showToast("ডিলিট ব্যর্থ: " + (err.message || ""), "error");
+      }
+      return;
+    }
+    const delPr = e.target.closest("[data-adm-del-promo]");
+    if (delPr) {
+      try {
+        await deleteDoc(doc(db, "promo_codes", delPr.dataset.admDelPromo));
+        showToast("প্রোমো কোড ডিলিট হয়েছে।", "info");
+        renderAdminView(true);
+      } catch (err) {
+        showToast("ডিলিট ব্যর্থ: " + (err.message || ""), "error");
       }
       return;
     }
 
-    // Edit / Delete Popup / Banner / Promo
-    const editPop = e.target.closest("[data-adm-edit-popup]");
-    if (editPop) {
-      const idx = Number(editPop.dataset.admEditPopup);
-      const p = (state.appConfig.popups || [])[idx];
-      if (p && document.getElementById("admPopEditIdx")) {
-        state.adminContentAccordion = "popup";
-        document.querySelector('[data-adm-acc-item="content:popup"]')?.classList.add("is-open");
-        document.getElementById("admPopEditIdx").value = String(idx);
-        document.getElementById("admPopBadge").value = p.badge || "ঘোষণা";
-        document.getElementById("admPopTitle").value = p.title || "";
-        populateAdminMediaField("admPopImg", "admPopImgData", "admPopImgPreview", "admPopImgClear", p.imageUrl || "./popup-rules.jpg", "./popup-rules.jpg");
-        document.getElementById("admPopCta").value = p.ctaText || "ম্যাচ দেখুন";
-        document.getElementById("admPopLinkUrl").value = p.linkUrl || "";
-        const popTabSel = document.getElementById("admPopCtaTab");
-        popTabSel.value = IN_APP_ACTION_LABELS[p.ctaTab] ? p.ctaTab : "matches";
-        const popCatSel = document.getElementById("admPopCatId");
-        if (popCatSel && p.ctaCatId) popCatSel.value = p.ctaCatId;
-        document.getElementById("admPopCatGroup")?.classList.toggle("hidden", popTabSel.value !== "category");
-        document.getElementById("admPopMsg").value = p.message || "";
-        document.getElementById("admPopSubmitBtn").textContent = "পপআপ বার্তা আপডেট করুন";
-        document.getElementById("admPopCancelEdit").classList.remove("hidden");
-        document.getElementById("admAddPopupForm").scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-    }
-    const delPop = e.target.closest("[data-adm-del-popup]");
-    if (delPop) {
-      state.adminContentAccordion = "popup";
-      const idx = Number(delPop.dataset.admDelPopup);
-      const next = (state.appConfig.popups || []).filter((_, i) => i !== idx);
-      await setDoc(doc(db, "app_config", "public"), { popups: next }, { merge: true }).catch(() => {});
-    }
-    const editBan = e.target.closest("[data-adm-edit-banner]");
-    if (editBan) {
-      const idx = Number(editBan.dataset.admEditBanner);
-      const b = (state.appConfig.banners || [])[idx];
-      if (b && document.getElementById("admBanEditIdx")) {
-        state.adminContentAccordion = "banner";
-        document.querySelector('[data-adm-acc-item="content:banner"]')?.classList.add("is-open");
-        document.getElementById("admBanEditIdx").value = String(idx);
-        populateAdminMediaField("admBanImg", "admBanImgData", "admBanImgPreview", "admBanImgClear", b.imageUrl || "./hero-arena.jpg", "./hero-arena.jpg");
-        document.getElementById("admBanTitle").value = b.title || "";
-        document.getElementById("admBanSub").value = b.subtitle || "";
-        document.getElementById("admBanLinkUrl").value = b.linkUrl || "";
-        const banTabSel = document.getElementById("admBanLinkTab");
-        banTabSel.value = IN_APP_ACTION_LABELS[b.linkTab] ? b.linkTab : "matches";
-        const banCatSel = document.getElementById("admBanCatId");
-        if (banCatSel && b.linkCatId) banCatSel.value = b.linkCatId;
-        document.getElementById("admBanCatGroup")?.classList.toggle("hidden", banTabSel.value !== "category");
-        document.getElementById("admBanSubmitBtn").textContent = "ব্যানার আপডেট করুন";
-        document.getElementById("admBanCancelEdit").classList.remove("hidden");
-        document.getElementById("admAddBannerForm").scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-    }
-    const delBan = e.target.closest("[data-adm-del-banner]");
-    if (delBan) {
-      state.adminContentAccordion = "banner";
-      const idx = Number(delBan.dataset.admDelBanner);
-      const next = (state.appConfig.banners || []).filter((_, i) => i !== idx);
-      await setDoc(doc(db, "app_config", "public"), { banners: next }, { merge: true }).catch(() => {});
-    }
-    const delPr = e.target.closest("[data-adm-del-promo]");
-    if (delPr) {
-      state.adminSettingsAccordion = "promo";
-      await deleteDoc(doc(db, "promo_codes", delPr.dataset.admDelPromo)).catch(() => {});
-    }
-
-    // User Ban & Direct Balance Credit
+    // User Ban & Direct Balance Add Full-Screen Page
     const banBtn = e.target.closest("[data-adm-ban-user]");
     if (banBtn) {
       const u = state.adminUsers.find((x) => x.uid === banBtn.dataset.admBanUser);
@@ -13360,53 +16817,15 @@ function setupAdminDelegation() {
           showToast("স্ট্যাটাস আপডেট ব্যর্থ: " + (err.message || ""), "error");
         }
       }
+      return;
     }
     const addBalBtn = e.target.closest("[data-adm-add-bal]");
     if (addBalBtn) {
-      const u = state.adminUsers.find((x) => x.uid === addBalBtn.dataset.admAddBal);
-      if (!u) return;
-      document.getElementById("infoModalTitle").textContent = `ব্যালেন্স যোগ: ${u.name}`;
-      document.getElementById("infoModalBody").innerHTML = `
-        <form id="admDirectBalForm" class="stack-form">
-          <div class="form-group"><label>ব্যালেন্স ধরন</label><select id="admBalType"><option value="depositBalance">Deposit Balance</option><option value="winningBalance">Winning Balance</option></select></div>
-          <div class="form-group"><label>টাকার পরিমাণ (৳)</label><input id="admBalAmt" type="number" min="1" required value="50" /></div>
-          <button type="submit" class="btn btn-primary btn-full">ব্যালেন্স যোগ করুন</button>
-        </form>`;
-      openModal("infoModal");
-      document.getElementById("admDirectBalForm").addEventListener("submit", async (ev) => {
-        ev.preventDefault();
-        const submitBtn = ev.target.querySelector('button[type="submit"]');
-        const field = document.getElementById("admBalType").value;
-        const amt = Number(document.getElementById("admBalAmt").value);
-        if (!Number.isFinite(amt) || amt <= 0) {
-          return showToast("সঠিক ধনাত্মক টাকার পরিমাণ লিখুন।", "warning");
-        }
-        if (submitBtn) submitBtn.disabled = true;
-        try {
-          await runTransaction(db, async (tx) => {
-            const uRef = doc(db, "users", u.uid);
-            const uSnap = await tx.get(uRef);
-            if (!uSnap.exists()) throw new Error("ইউজার পাওয়া যায়নি।");
-            const cur = Number(uSnap.data()[field] || 0);
-            tx.update(uRef, { [field]: cur + amt, updatedAt: serverTimestamp() });
-            const nid = `notif_adm_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
-            tx.set(doc(db, "notifications", nid), {
-              id: nid, uid: u.uid, title: "অ্যাডমিন ব্যালেন্স আপডেট",
-              message: `আপনার অ্যাকাউন্টে অ্যাডমিন ৳${amt} যোগ করেছেন।`,
-              type: "success", read: false, createdAtMs: Date.now(), createdAt: serverTimestamp()
-            });
-          });
-          closeModal("infoModal");
-          showToast("ব্যালেন্স যোগ হয়েছে!", "success");
-        } catch (err) {
-          showToast(err.message || "ব্যালেন্স যোগ করতে সমস্যা হয়েছে।", "error");
-        } finally {
-          if (submitBtn) submitBtn.disabled = false;
-        }
-      });
+      pushAdminPage({ type: "user_add_balance", uid: addBalBtn.dataset.admAddBal });
+      return;
     }
 
-    // Admin Custom Challenges: Approve Winner / Refund / Room ID
+    // Admin Custom Challenges: Approve Winner / Refund / Ban & Refund / Room ID
     const admChWin = e.target.closest("[data-adm-ch-win]");
     if (admChWin && !admChWin.disabled) {
       const [cid, winnerUid] = admChWin.dataset.admChWin.split(":");
@@ -13523,6 +16942,7 @@ function setupAdminDelegation() {
         admChWin.disabled = false;
         showToast(err.message || "উইনার অনুমোদন করতে সমস্যা হয়েছে।", "error");
       }
+      return;
     }
 
     const admChRefund = e.target.closest("[data-adm-ch-refund]");
@@ -13587,34 +17007,43 @@ function setupAdminDelegation() {
         admChRefund.disabled = false;
         showToast(err.message || "রিফান্ড করতে সমস্যা হয়েছে।", "error");
       }
+      return;
     }
 
-    const admChBan = e.target.closest("[data-adm-ch-ban]");
-    if (admChBan) {
-      const targetUid = admChBan.dataset.admChBan;
-      if (targetUid) {
+    const admChBanRefund = e.target.closest("[data-adm-ch-ban-refund]");
+    if (admChBanRefund) {
+      const [cid, targetUid] = String(admChBanRefund.dataset.admChBanRefund || "").split(":");
+      if (!targetUid) return;
+
+      const uObj = state.adminUsers.find((x) => x.uid === targetUid);
+      let curBanned = Boolean(uObj?.banned);
+      if (!uObj) {
         try {
-          const uObj = state.adminUsers.find((x) => x.uid === targetUid);
-          let curBanned = Boolean(uObj?.banned);
-          if (!uObj) {
-            const uSnap = await getDoc(doc(db, "users", targetUid));
-            if (uSnap.exists()) curBanned = Boolean(uSnap.data().banned);
-          }
-          const nextBanned = !curBanned;
+          const uSnap = await getDoc(doc(db, "users", targetUid));
+          if (uSnap.exists()) curBanned = Boolean(uSnap.data().banned);
+        } catch {}
+      }
+
+      if (curBanned) {
+        try {
           await updateDoc(doc(db, "users", targetUid), {
-            banned: nextBanned,
+            banned: false,
             updatedAt: serverTimestamp()
           });
-          showToast(nextBanned ? "ইউজার ID ব্যান করা হয়েছে!" : "ইউজার ID আনব্যান করা হয়েছে!", "info");
+          showToast("ইউজার ID আনব্যান করা হয়েছে!", "info");
         } catch (err) {
-          showToast("ব্যান আপডেট ব্যর্থ: " + (err.message || ""), "error");
+          showToast("আনব্যান আপডেট ব্যর্থ: " + (err.message || ""), "error");
         }
+        return;
       }
+
+      pushAdminPage({ type: "challenge_ban_refund", cid, targetUid });
+      return;
     }
 
     const admChRoom = e.target.closest("[data-adm-ch-room]");
     if (admChRoom) {
-      return openChallengeRoomModal(admChRoom.dataset.admChRoom, true);
+      pushAdminPage({ type: "challenge_room", cid: admChRoom.dataset.admChRoom });
     }
   });
 }
@@ -13641,7 +17070,10 @@ function renderAll() {
   renderProfileView();
   renderReferView();
   renderRulesView();
+  renderPrivacyPolicyView();
   renderAdminView();
+  syncLangSwitchButtons();
+  applyDomLanguage(document.body, getAppLang());
 }
 
 function setupGlobalEvents() {
@@ -13785,6 +17217,24 @@ function setupGlobalEvents() {
     });
   });
 
+  // Profile topbar Bangla / English language switch
+  document.getElementById("profileLangSwitch")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-set-lang]");
+    if (!btn) return;
+    const nextLang = btn.dataset.setLang === "en" ? "en" : "bn";
+    if (getAppLang() === nextLang) return;
+    setAppLang(nextLang, { applyNow: false });
+    const seo = VIEW_SEO_META[state.activeView] || VIEW_SEO_META.home;
+    document.title = translateText(seo.title, nextLang);
+    const descEl = document.querySelector('meta[name="description"]');
+    if (descEl) descEl.setAttribute("content", translateText(seo.desc, nextLang));
+    renderAll();
+    showToast(
+      nextLang === "en" ? "Language switched to English" : "অ্যাপের ভাষা বাংলা করা হয়েছে",
+      "success"
+    );
+  });
+
   // Categories & Matches navigation
   document.getElementById("viewAllMatchesBtn").addEventListener("click", () => {
     state.activeCategory = null;
@@ -13808,6 +17258,9 @@ function setupGlobalEvents() {
   });
   document.getElementById("rulesBackBtn")?.addEventListener("click", () => {
     navigateTo(state.rulesReturnView || "profile");
+  });
+  document.getElementById("communityChatBackBtn")?.addEventListener("click", () => {
+    navigateTo(state.chatReturnView || "home");
   });
   document.getElementById("homeCategoryGrid").addEventListener("click", (e) => {
     const card = e.target.closest("[data-open-category]");
@@ -14517,11 +17970,14 @@ setupProfileForms();
 setupChallengeHandlers();
 setupAdminDelegation();
 setupGlobalEvents();
+setAppLang(getAppLang(), { applyNow: true });
+startLanguageObserver();
 attachPublicListeners();
 
 onAuthStateChanged(auth, async (user) => {
   state.user = user;
   state.isAdmin = isStrictAdminUser(user);
+  syncLiveTickerAuthScope(user?.uid || "");
   if (user) {
     attachUserListeners(user);
     try {

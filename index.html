@@ -373,7 +373,7 @@
       <footer class="home-bottom-footer">
         <div class="footer-legal-row">
           <span>© 2026 BooyahDesk · booyahdesk.com</span>
-          <button type="button" id="openPrivacyBtn" class="text-link">Privacy Policy & Rules</button>
+          <button type="button" id="openPrivacyBtn" class="text-link">Privacy Policy</button>
         </div>
       </footer>
     </section>
@@ -557,13 +557,6 @@
 
             <form id="withdrawForm" class="stack-form">
               <div class="form-group">
-                <label for="wdAccountType">অ্যাকাউন্টের ধরন</label>
-                <select id="wdAccountType">
-                  <option value="Personal">Personal</option>
-                  <option value="Agent">Agent</option>
-                </select>
-              </div>
-              <div class="form-group">
                 <label for="wdPhone">রিসিভার মোবাইল নম্বর (১১ ডিজিট)</label>
                 <input id="wdPhone" type="tel" maxlength="11" required placeholder="017XXXXXXXX" />
               </div>
@@ -596,6 +589,10 @@
         <div class="matches-title-wrap">
           <h2 class="matches-page-title">প্রোফাইল</h2>
           <p class="matches-page-sub">অ্যাকাউন্ট তথ্য, প্রোমো কোড ও কমিউনিটি</p>
+        </div>
+        <div id="profileLangSwitch" class="profile-lang-switch" role="group" aria-label="Language switch" data-i18n-skip="true">
+          <button type="button" class="lang-switch-btn active" data-set-lang="bn" aria-pressed="true">বাংলা</button>
+          <button type="button" class="lang-switch-btn" data-set-lang="en" aria-pressed="false">English</button>
         </div>
       </div>
 
@@ -1059,7 +1056,7 @@
               </div>
               <div class="form-grid-2">
                 <div class="form-group">
-                  <label for="chCreatorIgn">আপনার Free Fire IGN</label>
+                  <label for="chCreatorIgn">আপনার Free Fire ID Name</label>
                   <input id="chCreatorIgn" type="text" required maxlength="60" placeholder="যেমন: BD_SNIPER" />
                 </div>
                 <div class="form-group">
@@ -1086,10 +1083,32 @@
       </div>
     </section>
 
+    <!-- ==================== VIEW: COMMUNITY CHAT (FULL SCREEN) ==================== -->
+    <section id="view-community-chat" class="view-section chat-fullpage-view">
+      <div class="chat-fullpage-shell">
+        <div class="chat-fullpage-topbar">
+          <button type="button" id="communityChatBackBtn" class="icon-btn back-btn" aria-label="ফিরে যান">&#10094;</button>
+          <div class="chat-fullpage-title-wrap">
+            <h2 class="chat-fullpage-title">Community Chat</h2>
+            <p class="chat-fullpage-sub">লাইভ প্লেয়ার চ্যাট · টেক্সট, ছবি ও ভয়েস</p>
+          </div>
+        </div>
+        <div class="chat-fullpage-notice">
+          টেক্সট, ছবি বা ভয়েস মেসেজে খেলোয়াড়দের সাথে ভদ্রভাবে কথা বলুন। স্প্যাম বা গালাগালি করলে অ্যাকাউন্ট ব্যান হবে।
+        </div>
+        <div id="communityChatPageHost" class="chat-fullpage-host"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW: PRIVACY POLICY (FULL SCREEN) ==================== -->
+    <section id="view-privacy" class="view-section pp-fullpage-view" data-i18n-skip="true">
+      <div id="privacyPageHost" class="pp-fullpage-shell"></div>
+    </section>
+
     <!-- ==================== VIEW: ADMIN PANEL ==================== -->
     <section id="view-admin" class="view-section">
-      <div class="matches-hero-header subpage-topbar">
-        <button type="button" class="icon-btn back-btn" data-nav="home" aria-label="হোমে ফিরুন">&#10094;</button>
+      <div id="adminGateHeader" class="matches-hero-header subpage-topbar">
+        <button type="button" class="icon-btn back-btn" data-nav="profile" aria-label="ফিরে যান">&#10094;</button>
         <div class="matches-title-wrap">
           <h2 class="matches-page-title">BooyahDesk Admin Panel</h2>
           <p class="matches-page-sub">টুর্নামেন্ট, ওয়ালেট, শপ ও ইউজার কন্ট্রোল সেন্টার</p>
@@ -1112,36 +1131,56 @@
         </form>
       </div>
 
-      <!-- Admin Workspace -->
-      <div id="adminWorkspace" class="hidden">
-        <div class="admin-topbar">
-          <div class="admin-topbar-title">
-            <h2 class="section-h2">BooyahDesk Admin Panel</h2>
-            <p class="section-sub">অ্যাপের প্রতিটি সেকশন এখান থেকে কন্ট্রোল করুন</p>
-          </div>
-          <div class="admin-topbar-actions">
-            <button type="button" id="lockAdminBtn" class="btn btn-outline btn-xs admin-lock-btn">লক করুন</button>
-            <button type="button" id="adminMenuBtn" class="admin-hamburger-btn" aria-label="অ্যাডমিন ৩-লাইন মেনু" aria-expanded="false">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16"/>
-              </svg>
-              <span>মেনু</span>
-            </button>
-          </div>
+      <!-- Full-Screen Admin Workspace -->
+      <div id="adminWorkspace" class="adm-workspace-fullscreen hidden">
+        <!-- Level 0: Admin Full-Screen Hub -->
+        <div id="adminHubView" class="adm-hub-shell">
+          <header class="adm-fullpage-topbar">
+            <button type="button" id="adminExitToAppBtn" class="icon-btn back-btn" aria-label="অ্যাপে ফিরে যান">&#10094;</button>
+            <div class="adm-fullpage-title-wrap">
+              <h2 class="adm-fullpage-title">BooyahDesk Admin Panel</h2>
+              <p class="adm-fullpage-sub">অ্যাপের প্রতিটি সেকশন এখান থেকে কন্ট্রোল করুন</p>
+            </div>
+            <div class="adm-fullpage-actions">
+              <button type="button" id="lockAdminBtn" class="btn btn-outline btn-xs admin-lock-btn">লক করুন</button>
+            </div>
+          </header>
+          <div id="adminHubBody" class="adm-hub-body"></div>
         </div>
 
-        <div class="admin-section-label">সেকশন</div>
-        <div class="admin-nav-scroll" id="adminTabNav">
-          <button type="button" class="admin-tab active" data-admin-tab="categories">ক্যাটাগরি</button>
-          <button type="button" class="admin-tab" data-admin-tab="matches">ম্যাচ ও রেজাল্ট</button>
-          <button type="button" class="admin-tab" data-admin-tab="challenges">কাস্টম চ্যালেঞ্জ <span id="admPendingChallengeBadge" class="mini-count">0</span></button>
-          <button type="button" class="admin-tab" data-admin-tab="deposits">ডিপোজিট <span id="admPendingDepBadge" class="mini-count">0</span></button>
-          <button type="button" class="admin-tab" data-admin-tab="withdrawals">উইথড্র <span id="admPendingWdBadge" class="mini-count">0</span></button>
-          <button type="button" class="admin-tab" data-admin-tab="topups">টপ-আপ <span id="admPendingTopupBadge" class="mini-count">0</span></button>
-          <button type="button" class="admin-tab" data-admin-tab="users">ইউজার</button>
+        <!-- Level 1+: Admin Full-Screen Sub-Page Stack -->
+        <div id="adminSubPageView" class="adm-subpage-shell hidden">
+          <header id="adminSubPageTopbar" class="adm-fullpage-topbar">
+            <button type="button" id="adminSubPageBackBtn" class="icon-btn back-btn" aria-label="আগের পেজে ফিরে যান">&#10094;</button>
+            <div class="adm-fullpage-title-wrap">
+              <h2 id="adminSubPageTitle" class="adm-fullpage-title">অ্যাডমিন পেজ</h2>
+              <p id="adminSubPageSub" class="adm-fullpage-sub"></p>
+            </div>
+            <div id="adminSubPageAction" class="adm-fullpage-actions"></div>
+          </header>
+          <div id="adminTabContent" class="adm-subpage-body"></div>
         </div>
 
-        <div id="adminTabContent" class="admin-tab-content"></div>
+        <!-- Dedicated Full-Screen Multi-Line Text Editor Overlay -->
+        <div id="adminTextEditorOverlay" class="adm-text-editor-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="admFullTextTitle">
+          <header class="adm-fullpage-topbar">
+            <button type="button" id="admFullTextBackBtn" class="icon-btn back-btn" aria-label="ফিরে যান">&#10094;</button>
+            <div class="adm-fullpage-title-wrap">
+              <h2 id="admFullTextTitle" class="adm-fullpage-title">বিস্তারিত লিখুন</h2>
+              <p id="admFullTextSub" class="adm-fullpage-sub"></p>
+            </div>
+            <div class="adm-fullpage-actions">
+              <button type="button" id="admFullTextDoneBtn" class="btn btn-emerald btn-xs adm-text-editor-done-btn">সম্পন্ন &#10003;</button>
+            </div>
+          </header>
+          <div class="adm-text-editor-body">
+            <textarea id="admFullTextInput" class="adm-text-editor-textarea" placeholder="এখানে বিস্তারিত লিখুন..."></textarea>
+          </div>
+          <footer class="adm-text-editor-footer">
+            <span id="admFullTextCounter" class="adm-text-editor-counter tabular">0 অক্ষর</span>
+            <button type="button" id="admFullTextResetBtn" class="btn btn-outline btn-xs hidden">আগের লেখা</button>
+          </footer>
+        </div>
       </div>
     </section>
 
@@ -1209,10 +1248,10 @@
       <div class="modal-body">
         <button type="button" id="googleSignInBtn" class="btn-google">
           <svg viewBox="0 0 24 24" class="icon-sm"><path fill="#EA4335" d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.7 3.4 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.9 9.1-9.3 0-.6-.1-1.1-.2-1.6H12z"/></svg>
-          <span>Google দিয়ে সাইন-ইন করুন</span>
+          <span id="googleSignInBtnText">Google দিয়ে সাইন-ইন করুন</span>
         </button>
 
-        <div class="divider-or"><span>অথবা Email দিয়ে</span></div>
+        <div class="divider-or"><span id="authDividerText">অথবা Email দিয়ে</span></div>
 
         <div class="segment-tabs auth-mode-tabs">
           <button type="button" class="segment-tab active" data-auth-mode="login">লগইন</button>
@@ -1221,22 +1260,48 @@
         </div>
 
         <form id="authEmailForm" class="stack-form">
-          <div class="form-group hidden" id="authNameGroup">
-            <label for="authNameInput">আপনার নাম</label>
-            <input id="authNameInput" type="text" placeholder="যেমন: রাকিব হাসান" />
+          <div class="form-grid-2 auth-name-grid hidden" id="authFirstLastGroup">
+            <div class="form-group">
+              <label for="authFirstNameInput">First Name</label>
+              <input id="authFirstNameInput" type="text" maxlength="40" autocomplete="given-name" placeholder="First name" />
+            </div>
+            <div class="form-group">
+              <label for="authLastNameInput">Last Name</label>
+              <input id="authLastNameInput" type="text" maxlength="40" autocomplete="family-name" placeholder="Last name" />
+            </div>
           </div>
-          <div class="form-group">
-            <label for="authEmailInput">ইমেইল</label>
-            <input id="authEmailInput" type="email" required placeholder="name@gmail.com" />
+
+          <div class="form-group" id="authEmailGroup">
+            <label id="authEmailLabel" for="authEmailInput">ইমেইল</label>
+            <input id="authEmailInput" type="email" required autocomplete="email" placeholder="name@gmail.com" />
           </div>
+
+          <div class="form-group hidden" id="authUsernameGroup">
+            <label for="authUsernameInput">Username (Unique)</label>
+            <input id="authUsernameInput" type="text" minlength="3" maxlength="32" autocomplete="username" placeholder="e.g. bd_sniper99 (letters, numbers, _ or -)" />
+          </div>
+
           <div class="form-group" id="authPasswordGroup">
-            <label for="authPasswordInput">পাসওয়ার্ড</label>
-            <input id="authPasswordInput" type="password" minlength="6" placeholder="কমপক্ষে ৬ অক্ষর" />
+            <label id="authPasswordLabel" for="authPasswordInput">পাসওয়ার্ড</label>
+            <div class="password-input-wrap">
+              <input id="authPasswordInput" type="password" minlength="6" autocomplete="current-password" placeholder="কমপক্ষে ৬ অক্ষর" />
+              <button type="button" class="password-eye-btn" data-toggle-pass="authPasswordInput" aria-label="Show password" aria-pressed="false"></button>
+            </div>
           </div>
+
+          <div class="form-group hidden" id="authConfirmPasswordGroup">
+            <label for="authConfirmPasswordInput">Confirm Password</label>
+            <div class="password-input-wrap">
+              <input id="authConfirmPasswordInput" type="password" minlength="6" autocomplete="new-password" placeholder="Re-enter password" />
+              <button type="button" class="password-eye-btn" data-toggle-pass="authConfirmPasswordInput" aria-label="Show confirm password" aria-pressed="false"></button>
+            </div>
+          </div>
+
           <div class="form-group hidden" id="authReferGroup">
-            <label for="authReferInput">রেফার কোড (ঐচ্ছিক)</label>
-            <input id="authReferInput" type="text" placeholder="রেফার কোড থাকলে লিখুন" />
+            <label id="authReferLabel" for="authReferInput">Referral Code (Optional)</label>
+            <input id="authReferInput" type="text" maxlength="24" placeholder="Enter referral code if you have one" />
           </div>
+
           <button type="submit" id="authSubmitBtn" class="btn btn-primary btn-full">লগইন করুন</button>
         </form>
       </div>
