@@ -1,0 +1,2267 @@
+// ============================================================================
+// BooyahDesk - Real-Time 1v1 Ludo Game Module (Others -> Ludo)
+// Pure Vanilla ES Module + Firebase Firestore Transactions
+// ============================================================================
+
+export const DEFAULT_LUDO_COMMISSION_PERCENT = 10;
+
+export const DEFAULT_LUDO_TIERS = [
+  { id: "newbie", name: "Newbie", betAmount: 10, winAmount: 18, active: true, order: 1 },
+  { id: "rookie", name: "Rookie", betAmount: 25, winAmount: 45, active: true, order: 2 },
+  { id: "primary", name: "Primary", betAmount: 50, winAmount: 90, active: true, order: 3 },
+  { id: "master", name: "Master", betAmount: 100, winAmount: 180, active: true, order: 4 },
+  { id: "epic", name: "Epic", betAmount: 250, winAmount: 450, active: true, order: 5 },
+  { id: "lord", name: "Lord", betAmount: 500, winAmount: 900, active: true, order: 6 },
+  { id: "king", name: "King", betAmount: 1000, winAmount: 1800, active: true, order: 7 },
+  { id: "legend", name: "Legend", betAmount: 2500, winAmount: 4500, active: true, order: 8 }
+];
+
+const MATCHMAKING_DURATION_MS = 60000;
+const STAKING_DEADLINE_MS = 6000;
+const TURN_DURATION_MS = 20000;
+
+// 52 outer track coordinates [row, col] clockwise around 15x15 Ludo board
+// Index 0 = [13,6] (P1 Red Bottom-Left Start), Index 26 = [1,8] (P2 Emerald Top-Right Start)
+const OUTER_TRACK_COORDS = [
+  [13, 6], [12, 6], [11, 6], [10, 6], [9, 6], // 0..4
+  [8, 5], [8, 4], [8, 3], [8, 2], [8, 1], [8, 0], // 5..10
+  [7, 0], // 11
+  [6, 0], [6, 1], [6, 2], [6, 3], [6, 4], [6, 5], // 12..17
+  [5, 6], [4, 6], [3, 6], [2, 6], [1, 6], [0, 6], // 18..23
+  [0, 7], // 24
+  [0, 8], // 25
+  [1, 8], [2, 8], [3, 8], [4, 8], [5, 8], // 26..30
+  [6, 9], [6, 10], [6, 11], [6, 12], [6, 13], [6, 14], // 31..36
+  [7, 14], // 37
+  [8, 14], [8, 13], [8, 12], [8, 11], [8, 10], [8, 9], // 38..43
+  [9, 8], [10, 8], [11, 8], [12, 8], [13, 8], [14, 8], // 44..49
+  [14, 7], // 50
+  [14, 6]  // 51
+];
+
+const SAFE_GLOBAL_INDICES = new Set([0, 8, 13, 21, 26, 34, 39, 47]);
+
+const P1_HOME_LANE = [
+  [13, 7], [12, 7], [11, 7], [10, 7], [9, 7]
+];
+const P2_HOME_LANE = [
+  [1, 7], [2, 7], [3, 7], [4, 7], [5, 7]
+];
+
+const P1_YARD_SLOTS = [
+  [10.7, 1.7], [10.7, 3.8], [12.8, 1.7], [12.8, 3.8]
+];
+const P2_YARD_SLOTS = [
+  [1.7, 10.7], [1.7, 12.8], [3.8, 10.7], [3.8, 12.8]
+];
+
+const P1_GOAL_SLOTS = [
+  [8.05, 6.45], [8.05, 7.55], [7.65, 7.0], [8.35, 7.0]
+];
+const P2_GOAL_SLOTS = [
+  [5.95, 6.45], [5.95, 7.55], [6.35, 7.0], [5.65, 7.0]
+];
+
+const DICE_PIPS_MAP = {
+  0: [],
+  1: [4],
+  2: [0, 8],
+  3: [0, 4, 8],
+  4: [0, 2, 6, 8],
+  5: [0, 2, 4, 6, 8],
+  6: [0, 2, 3, 5, 6, 8]
+};
+
+let ctxRef = null;
+const ludoState = {
+  screen: "lobby", // 'lobby' | 'matching' | 'reconnecting' | 'playing' | 'finished'
+  searchingTier: null,
+  queueExpiresAtMs: 0,
+  queueUnsub: null,
+  matchId: "",
+  matchData: null,
+  matchUnsub: null,
+  tickTimer: null,
+  heartbeatTimer: null,
+  reconnectTimer: null,
+  isRollingAnim: false,
+  actionBusy: false,
+  leaveConfirmOpen: false,
+  claimedMatchIds: new Set(),
+  refundedMatchIds: new Set(),
+  stakingInFlightIds: new Set(),
+  lastTimeoutSeqAttempt: -1,
+  lastTurnMsg: "",
+  boardHtmlCacheMatchId: "",
+  resultHtmlCacheMatchId: "",
+  needsLobbyScrollToBottom: true,
+  lastCountdownTickSec: -1,
+  lastWinSfxAtMs: 0,
+  lastLoseSfxAtMs: 0,
+  lastMatchFoundSfxAtMs: 0,
+  lastMatchStartSfxAtMs: 0,
+  winFlightTriggeredMatchIds: new Set(),
+  balanceAnimActive: false,
+  balanceAnimRaf: 0,
+  suppressNextTapClick: false
+};
+
+function getEsc() {
+  return ctxRef?.helpers?.esc || ((s) => String(s || ""));
+}
+
+function getSafePhoto(raw) {
+  const s = String(raw || "").trim();
+  if (s && (s.startsWith("data:image/") || /^https?:\/\//i.test(s))) {
+    return s;
+  }
+  return "";
+}
+
+function ensureLudoAudioCtx() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!playLudoSfx._ctx) {
+      playLudoSfx._ctx = new AudioCtx();
+    }
+    const ac = playLudoSfx._ctx;
+    if (ac.state === "suspended") {
+      ac.resume().catch(() => {});
+    }
+    return ac;
+  } catch {
+    return null;
+  }
+}
+
+function playLudoSfx(kind = "step", opts = {}) {
+  try {
+    const ac = ensureLudoAudioCtx();
+    if (!ac) return;
+    const now = ac.currentTime;
+
+    const tone = (freq, startOffset, dur, vol = 0.12, type = "triangle", endFreq = null, cutoff = 2800) => {
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      const filter = ac.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(cutoff, now + startOffset);
+      osc.type = type;
+      const t0 = now + startOffset;
+      osc.frequency.setValueAtTime(freq, t0);
+      if (endFreq) osc.frequency.exponentialRampToValueAtTime(Math.max(40, endFreq), t0 + dur);
+      gain.gain.setValueAtTime(0.0008, t0);
+      gain.gain.exponentialRampToValueAtTime(vol, t0 + Math.min(0.012, dur * 0.3));
+      gain.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(ac.destination);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.025);
+    };
+
+    if (kind === "tap") {
+      tone(540, 0, 0.048, 0.085, "sine", 740, 2200);
+    } else if (kind === "select") {
+      tone(440, 0, 0.06, 0.095, "triangle", 660, 2800);
+      tone(880, 0.04, 0.085, 0.08, "sine", 1174.66, 3400);
+    } else if (kind === "tick") {
+      const urgent = Boolean(opts?.urgent);
+      if (urgent) {
+        tone(1120, 0, 0.032, 0.07, "triangle", 760, 2600);
+        tone(1480, 0.015, 0.028, 0.035, "sine", 980, 3200);
+      } else {
+        tone(880, 0, 0.026, 0.05, "sine", 620, 2100);
+      }
+    } else if (kind === "matchmaking") {
+      tone(392, 0, 0.1, 0.08, "sine", 523.25);
+      tone(587.33, 0.09, 0.14, 0.085, "triangle", 659.25);
+    } else if (kind === "match_found") {
+      const tMs = Date.now();
+      if (tMs - ludoState.lastMatchFoundSfxAtMs < 1000) return;
+      ludoState.lastMatchFoundSfxAtMs = tMs;
+      tone(523.25, 0, 0.09, 0.11, "triangle");
+      tone(659.25, 0.075, 0.12, 0.12, "sine", 783.99);
+    } else if (kind === "match_start") {
+      const tMs = Date.now();
+      if (tMs - ludoState.lastMatchStartSfxAtMs < 1200) return;
+      ludoState.lastMatchStartSfxAtMs = tMs;
+      tone(440, 0, 0.09, 0.11, "triangle");
+      tone(554.37, 0.075, 0.09, 0.11, "triangle");
+      tone(659.25, 0.15, 0.1, 0.12, "triangle");
+      tone(880, 0.23, 0.22, 0.14, "sine", 1046.5, 3600);
+    } else if (kind === "dice") {
+      tone(270, 0, 0.04, 0.08, "triangle", 410);
+      tone(390, 0.05, 0.04, 0.085, "triangle", 540);
+      tone(510, 0.1, 0.045, 0.09, "triangle", 660);
+      tone(690, 0.155, 0.075, 0.105, "sine", 840);
+    } else if (kind === "step") {
+      const hopIdx = Number(opts?.hopIndex || 0);
+      const pitchBoost = Math.min(180, hopIdx * 28);
+      tone(460 + pitchBoost, 0, 0.052, 0.09, "sine", 660 + pitchBoost, 2400);
+    } else if (kind === "capture") {
+      tone(820, 0, 0.085, 0.135, "sawtooth", 210, 2600);
+      tone(520, 0.07, 0.11, 0.12, "triangle", 880, 3200);
+      tone(1046.5, 0.15, 0.15, 0.11, "sine", 1174.66, 3600);
+    } else if (kind === "home") {
+      tone(523.25, 0, 0.1, 0.11, "triangle");
+      tone(659.25, 0.075, 0.1, 0.11, "triangle");
+      tone(783.99, 0.15, 0.2, 0.13, "sine", 1046.5);
+    } else if (kind === "coin") {
+      const pitchShift = (Number(opts?.index || 0) % 4) * 65;
+      tone(1174.66 + pitchShift, 0, 0.065, 0.065, "sine", 1567.98 + pitchShift, 4200);
+      tone(1567.98 + pitchShift, 0.035, 0.08, 0.045, "triangle", 2093, 4400);
+    } else if (kind === "win") {
+      const tMs = Date.now();
+      if (tMs - ludoState.lastWinSfxAtMs < 1500) return;
+      ludoState.lastWinSfxAtMs = tMs;
+      tone(523.25, 0, 0.11, 0.12, "triangle");
+      tone(659.25, 0.09, 0.11, 0.12, "triangle");
+      tone(783.99, 0.18, 0.12, 0.13, "triangle");
+      tone(1046.5, 0.27, 0.22, 0.14, "sine", 1174.66, 3800);
+      tone(1318.5, 0.39, 0.36, 0.15, "sine", 1567.98, 4200);
+    } else if (kind === "lose") {
+      const tMs = Date.now();
+      if (tMs - ludoState.lastLoseSfxAtMs < 1500) return;
+      ludoState.lastLoseSfxAtMs = tMs;
+      tone(440, 0, 0.15, 0.1, "triangle", 392, 2200);
+      tone(349.23, 0.14, 0.16, 0.095, "triangle", 311.13, 2000);
+      tone(293.66, 0.29, 0.28, 0.09, "sine", 220, 1800);
+    }
+  } catch {
+    // Ignore audio context errors
+  }
+}
+
+function playTokenStepSequence(stepsCount = 1, followSfx = "") {
+  const hops = Math.min(6, Math.max(1, Math.round(Number(stepsCount) || 1)));
+  for (let i = 0; i < hops; i++) {
+    setTimeout(() => playLudoSfx("step", { hopIndex: i }), i * 60);
+  }
+  if (followSfx) {
+    setTimeout(() => playLudoSfx(followSfx), hops * 60 + 25);
+  }
+}
+
+export function buildLudoTierMap(tiers) {
+  const map = {};
+  (Array.isArray(tiers) ? tiers : DEFAULT_LUDO_TIERS).forEach((t, idx) => {
+    const id = String(t?.id || `tier_${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40);
+    if (!id) return;
+    map[id] = {
+      id,
+      name: String(t?.name || id).slice(0, 40),
+      betAmount: Math.max(5, Math.round(Number(t?.betAmount || 10))),
+      winAmount: Math.max(0, Math.round(Number(t?.winAmount || 18))),
+      active: t?.active !== false
+    };
+  });
+  return map;
+}
+
+export function getConfiguredLudoTiers(appConfig) {
+  const raw = Array.isArray(appConfig?.ludoTiers) && appConfig.ludoTiers.length
+    ? appConfig.ludoTiers
+    : DEFAULT_LUDO_TIERS;
+  return raw
+    .map((t, idx) => ({
+      id: String(t?.id || `tier_${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40) || `tier_${idx + 1}`,
+      name: String(t?.name || `Tier ${idx + 1}`).slice(0, 40),
+      betAmount: Math.max(5, Math.round(Number(t?.betAmount || 10))),
+      winAmount: Math.max(0, Math.round(Number(t?.winAmount || 18))),
+      active: t?.active !== false,
+      order: Number(t?.order ?? idx + 1)
+    }))
+    .sort((a, b) => a.order - b.order);
+}
+
+export function getLudoCommissionPercent(appConfig) {
+  const pct = Number(appConfig?.ludoCommissionPercent ?? DEFAULT_LUDO_COMMISSION_PERCENT);
+  return Number.isFinite(pct) ? Math.min(50, Math.max(0, pct)) : DEFAULT_LUDO_COMMISSION_PERCENT;
+}
+
+function getCryptoDiceRoll() {
+  if (window.crypto && window.crypto.getRandomValues) {
+    const arr = new Uint32Array(1);
+    window.crypto.getRandomValues(arr);
+    return (arr[0] % 6) + 1;
+  }
+  return Math.floor(Math.random() * 6) + 1;
+}
+
+function getTokenGlobalIndex(playerKey, pos) {
+  if (pos < 0 || pos > 50) return -1;
+  const offset = playerKey === "p1" ? 0 : 26;
+  return (offset + pos) % 52;
+}
+
+function getLegalMoveIndices(tokensArr, diceVal) {
+  if (!Array.isArray(tokensArr) || diceVal < 1 || diceVal > 6) return [];
+  const res = [];
+  for (let i = 0; i < 4; i++) {
+    const pos = Number(tokensArr[i] ?? -1);
+    if (pos === -1 && diceVal === 6) {
+      res.push(i);
+    } else if (pos >= 0 && pos + diceVal <= 56) {
+      res.push(i);
+    }
+  }
+  return res;
+}
+
+function getRawBoardCoords(playerKey, tokenIdx, pos) {
+  if (pos < 0) {
+    const slots = playerKey === "p1" ? P1_YARD_SLOTS : P2_YARD_SLOTS;
+    return slots[tokenIdx] || slots[0];
+  }
+  if (pos <= 50) {
+    const gIdx = getTokenGlobalIndex(playerKey, pos);
+    return OUTER_TRACK_COORDS[gIdx] || [7, 7];
+  }
+  if (pos <= 55) {
+    const lane = playerKey === "p1" ? P1_HOME_LANE : P2_HOME_LANE;
+    return lane[pos - 51] || [7, 7];
+  }
+  const goals = playerKey === "p1" ? P1_GOAL_SLOTS : P2_GOAL_SLOTS;
+  return goals[tokenIdx] || goals[0];
+}
+
+function renderMiniAvatar(profileLike) {
+  const esc = getEsc();
+  const buildAvatarInnerHtml = ctxRef?.helpers?.buildAvatarInnerHtml;
+  if (typeof buildAvatarInnerHtml === "function") {
+    return buildAvatarInnerHtml(profileLike);
+  }
+  const photo = getSafePhoto(profileLike?.photoURL);
+  if (photo) {
+    return `<img src="${esc(photo)}" alt="${esc(profileLike?.name || "Player")}" referrerpolicy="no-referrer" onerror="this.remove();" />`;
+  }
+  return esc(String(profileLike?.name || "P").trim().charAt(0).toUpperCase() || "P");
+}
+
+function updateTopBar() {
+  const { state } = ctxRef;
+  const avatarEl = document.getElementById("ludoTopAvatar");
+  const nameEl = document.getElementById("ludoTopName");
+  const balEl = document.getElementById("ludoTopBalanceVal");
+
+  if (!state.user || !state.profile) {
+    if (avatarEl) avatarEl.textContent = "G";
+    if (nameEl) nameEl.textContent = "লগইন করুন";
+    if (balEl && !ludoState.balanceAnimActive) balEl.textContent = "0";
+    return;
+  }
+
+  const p = state.profile;
+  const totalBal = Math.max(0, Math.round(Number(p.depositBalance || 0) + Number(p.winningBalance || 0)));
+  if (avatarEl) {
+    avatarEl.innerHTML = renderMiniAvatar(p);
+  }
+  if (nameEl) {
+    nameEl.textContent = p.name || p.ign || p.username || "Player";
+  }
+  if (balEl && !ludoState.balanceAnimActive) {
+    balEl.textContent = totalBal.toLocaleString("en-US");
+  }
+}
+
+function stopLudoTimers() {
+  if (ludoState.tickTimer) {
+    clearInterval(ludoState.tickTimer);
+    ludoState.tickTimer = null;
+  }
+  if (ludoState.heartbeatTimer) {
+    clearInterval(ludoState.heartbeatTimer);
+    ludoState.heartbeatTimer = null;
+  }
+  if (ludoState.reconnectTimer) {
+    clearTimeout(ludoState.reconnectTimer);
+    ludoState.reconnectTimer = null;
+  }
+}
+
+function clearQueueListener() {
+  if (typeof ludoState.queueUnsub === "function") {
+    ludoState.queueUnsub();
+    ludoState.queueUnsub = null;
+  }
+}
+
+function clearMatchListener() {
+  if (typeof ludoState.matchUnsub === "function") {
+    ludoState.matchUnsub();
+    ludoState.matchUnsub = null;
+  }
+}
+
+export function cleanupLudoResources() {
+  stopLudoTimers();
+  clearQueueListener();
+  clearMatchListener();
+  if (ludoState.balanceAnimRaf) {
+    cancelAnimationFrame(ludoState.balanceAnimRaf);
+    ludoState.balanceAnimRaf = 0;
+  }
+  ludoState.balanceAnimActive = false;
+  document.getElementById("ludoCoinFlightLayer")?.remove();
+  ludoState.screen = "lobby";
+  ludoState.searchingTier = null;
+  ludoState.queueExpiresAtMs = 0;
+  ludoState.lastCountdownTickSec = -1;
+  ludoState.matchId = "";
+  ludoState.matchData = null;
+  ludoState.isRollingAnim = false;
+  ludoState.actionBusy = false;
+  ludoState.leaveConfirmOpen = false;
+  ludoState.lastTimeoutSeqAttempt = -1;
+  ludoState.lastTurnMsg = "";
+  ludoState.boardHtmlCacheMatchId = "";
+  ludoState.resultHtmlCacheMatchId = "";
+  ludoState.needsLobbyScrollToBottom = true;
+}
+
+async function deleteOwnQueueEntry() {
+  const { db, fs, state } = ctxRef;
+  if (!state.user) return;
+  try {
+    await fs.deleteDoc(fs.doc(db, "ludo_queue", state.user.uid));
+  } catch {
+    // Ignore already deleted queue entries
+  }
+}
+
+function startLobbyView() {
+  stopLudoTimers();
+  clearQueueListener();
+  clearMatchListener();
+  if (ludoState.balanceAnimRaf) {
+    cancelAnimationFrame(ludoState.balanceAnimRaf);
+    ludoState.balanceAnimRaf = 0;
+  }
+  ludoState.balanceAnimActive = false;
+  document.getElementById("ludoCoinFlightLayer")?.remove();
+  ludoState.screen = "lobby";
+  ludoState.searchingTier = null;
+  ludoState.lastCountdownTickSec = -1;
+  ludoState.matchId = "";
+  ludoState.matchData = null;
+  ludoState.leaveConfirmOpen = false;
+  ludoState.actionBusy = false;
+  ludoState.resultHtmlCacheMatchId = "";
+  ludoState.needsLobbyScrollToBottom = true;
+  renderLudoView();
+}
+
+async function cancelMatchmaking(reasonToast = "") {
+  stopLudoTimers();
+  clearQueueListener();
+  await deleteOwnQueueEntry();
+  ludoState.searchingTier = null;
+  ludoState.queueExpiresAtMs = 0;
+  ludoState.lastCountdownTickSec = -1;
+  ludoState.screen = "lobby";
+  ludoState.needsLobbyScrollToBottom = true;
+  if (reasonToast) ctxRef.helpers.showToast(reasonToast, "info");
+  renderLudoView();
+}
+
+async function startTierMatchmaking(tier) {
+  const { db, fs, state, helpers } = ctxRef;
+  if (!state.user || !state.profile) {
+    helpers.openAuthModal("login");
+    return;
+  }
+  if (!helpers.isUserPhoneVerified(state.profile)) {
+    helpers.openPhoneVerifyModal(() => startTierMatchmaking(tier));
+    return;
+  }
+  if (state.profile.banned) {
+    helpers.showToast("আপনার অ্যাকাউন্টটি ব্যান করা আছে।", "error");
+    return;
+  }
+  if (state.appConfig?.ludoEnabled === false) {
+    helpers.showToast("লুডু গেম সাময়িকভাবে বন্ধ আছে।", "info");
+    return;
+  }
+
+  const totalBal = Number(state.profile.depositBalance || 0) + Number(state.profile.winningBalance || 0);
+  if (totalBal < tier.betAmount) {
+    helpers.showToast(`এই ম্যাচ খেলতে কমপক্ষে ৳${tier.betAmount} ব্যালেন্স প্রয়োজন।`, "error");
+    return;
+  }
+
+  // First ensure player isn't already in an active match
+  const existingActive = await findMyUnfinishedLudoMatch();
+  if (existingActive) {
+    resumeMatchWithReconnectOverlay(existingActive.id, existingActive);
+    return;
+  }
+
+  ludoState.searchingTier = tier;
+  ludoState.queueExpiresAtMs = Date.now() + MATCHMAKING_DURATION_MS;
+  ludoState.screen = "matching";
+  ludoState.actionBusy = true;
+  renderLudoView();
+
+  try {
+    // Look for an active waiting opponent in the EXACT same tier
+    const qSnap = await fs.getDocs(
+      fs.query(
+        fs.collection(db, "ludo_queue"),
+        fs.where("status", "==", "waiting"),
+        fs.limit(30)
+      )
+    );
+    const nowMs = Date.now();
+    const candidates = qSnap.docs
+      .map((d) => ({ id: d.id, ...d.data() }))
+      .filter((entry) =>
+        entry.uid !== state.user.uid &&
+        entry.tierId === tier.id &&
+        Number(entry.betAmount) === Number(tier.betAmount) &&
+        Number(entry.expiresAtMs || 0) > nowMs + 2500
+      )
+      .sort((a, b) => Number(a.createdAtMs || 0) - Number(b.createdAtMs || 0));
+
+    let matchedId = "";
+    for (const cand of candidates) {
+      try {
+        matchedId = await attemptMatchWithCandidate(cand, tier);
+        if (matchedId) break;
+      } catch {
+        // Candidate taken or unavailable; try next
+      }
+    }
+
+    if (matchedId) {
+      ludoState.actionBusy = false;
+      playLudoSfx("match_found");
+      attachMatchListener(matchedId, true);
+      return;
+    }
+
+    // No active opponent yet: register own 60s queue entry
+    const myAvatarPhoto = getSafePhoto(state.profile.photoURL);
+    await fs.setDoc(fs.doc(db, "ludo_queue", state.user.uid), {
+      uid: state.user.uid,
+      tierId: tier.id,
+      tierName: tier.name,
+      betAmount: tier.betAmount,
+      winAmount: tier.winAmount,
+      name: String(state.profile.name || state.profile.ign || "Player").slice(0, 80),
+      photoURL: myAvatarPhoto.slice(0, 150000),
+      avatarId: String(state.profile.avatarId || "initial").slice(0, 24),
+      status: "waiting",
+      matchId: "",
+      matchedWithUid: "",
+      createdAtMs: nowMs,
+      expiresAtMs: ludoState.queueExpiresAtMs,
+      updatedAtMs: nowMs
+    });
+
+    ludoState.actionBusy = false;
+    playLudoSfx("matchmaking");
+    attachOwnQueueListener();
+    startMatchmakingTicker();
+  } catch (err) {
+    ludoState.actionBusy = false;
+    await deleteOwnQueueEntry();
+    ludoState.screen = "lobby";
+    helpers.showToast("ম্যাচমেকিং শুরু করা যায়নি: " + (err?.message || "ত্রুটি"), "error");
+    renderLudoView();
+  }
+}
+
+async function attemptMatchWithCandidate(cand, tier) {
+  const { db, fs, state } = ctxRef;
+  const matchId = `lm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const nowMs = Date.now();
+  const commPct = getLudoCommissionPercent(state.appConfig);
+  const myPhoto = getSafePhoto(state.profile.photoURL).slice(0, 150000);
+  const myName = String(state.profile.name || state.profile.ign || "Player").slice(0, 80);
+
+  await fs.runTransaction(db, async (tx) => {
+    const qRef = fs.doc(db, "ludo_queue", cand.uid);
+    const uRef = fs.doc(db, "users", state.user.uid);
+    const mRef = fs.doc(db, "ludo_matches", matchId);
+
+    const [qSnap, uSnap] = await Promise.all([tx.get(qRef), tx.get(uRef)]);
+    if (!qSnap.exists()) throw new Error("Queue expired");
+    const qData = qSnap.data();
+    if (qData.status !== "waiting" || qData.tierId !== tier.id || Number(qData.expiresAtMs || 0) <= nowMs) {
+      throw new Error("Candidate unavailable");
+    }
+    if (!uSnap.exists()) throw new Error("Profile not found");
+    const uData = uSnap.data();
+    let depBal = Number(uData.depositBalance || 0);
+    let winBal = Number(uData.winningBalance || 0);
+    if (depBal + winBal < tier.betAmount) {
+      throw new Error("পর্যাপ্ত ব্যালেন্স নেই!");
+    }
+
+    if (depBal >= tier.betAmount) {
+      depBal -= tier.betAmount;
+    } else {
+      const rem = tier.betAmount - depBal;
+      depBal = 0;
+      winBal -= rem;
+    }
+
+    tx.update(uRef, {
+      depositBalance: depBal,
+      winningBalance: winBal,
+      matchesPlayed: Number(uData.matchesPlayed || 0) + 1,
+      updatedAt: fs.serverTimestamp()
+    });
+
+    const txId = `tx_ludo_bet_${matchId}_${state.user.uid.slice(0, 6)}`;
+    tx.set(fs.doc(db, "transactions", txId), {
+      id: txId,
+      uid: state.user.uid,
+      type: "ludo_bet",
+      ludoMatchId: matchId,
+      amount: -tier.betAmount,
+      title: `Ludo ${tier.name} এন্ট্রি বেট`,
+      description: `${cand.name || "Opponent"}-এর সাথে ১v১ লুডু`,
+      createdAtMs: nowMs,
+      createdAt: fs.serverTimestamp()
+    });
+
+    tx.update(qRef, {
+      status: "matched",
+      matchId,
+      matchedWithUid: state.user.uid,
+      updatedAtMs: nowMs
+    });
+
+    tx.set(mRef, {
+      id: matchId,
+      tierId: tier.id,
+      tierName: tier.name,
+      betAmount: tier.betAmount,
+      winAmount: tier.winAmount,
+      commissionPercent: commPct,
+      p1Uid: cand.uid,
+      p1Name: String(cand.name || "Player 1").slice(0, 80),
+      p1Photo: getSafePhoto(cand.photoURL).slice(0, 150000),
+      p1AvatarId: String(cand.avatarId || "initial").slice(0, 24),
+      p2Uid: state.user.uid,
+      p2Name: myName,
+      p2Photo: myPhoto,
+      p2AvatarId: String(state.profile.avatarId || "initial").slice(0, 24),
+      p1Paid: false,
+      p2Paid: true,
+      stakingDeadlineMs: nowMs + STAKING_DEADLINE_MS,
+      status: "staking",
+      turnUid: cand.uid,
+      turnPhase: "roll",
+      diceValue: 0,
+      consecutiveSixes: 0,
+      turnSequence: 0,
+      turnStartedAtMs: nowMs,
+      turnDeadlineMs: nowMs + TURN_DURATION_MS,
+      p1LastSeenMs: nowMs,
+      p2LastSeenMs: nowMs,
+      tokens: {
+        p1: [-1, -1, -1, -1],
+        p2: [-1, -1, -1, -1]
+      },
+      winnerUid: "",
+      forfeitBy: "",
+      finishReason: "",
+      payoutClaimed: false,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs
+    });
+  });
+
+  return matchId;
+}
+
+function attachOwnQueueListener() {
+  const { db, fs, state, helpers } = ctxRef;
+  clearQueueListener();
+  if (!state.user) return;
+
+  ludoState.queueUnsub = fs.onSnapshot(
+    fs.doc(db, "ludo_queue", state.user.uid),
+    (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data();
+      if (data.status === "matched" && data.matchId) {
+        clearQueueListener();
+        stopLudoTimers();
+        playLudoSfx("match_found");
+        deleteOwnQueueEntry();
+        attachMatchListener(data.matchId, true);
+      }
+    },
+    (err) => helpers.handleFirestoreError(err, "get", `ludo_queue/${state.user?.uid || ""}`)
+  );
+}
+
+function startMatchmakingTicker() {
+  stopLudoTimers();
+  ludoState.lastCountdownTickSec = Math.ceil(Math.max(0, ludoState.queueExpiresAtMs - Date.now()) / 1000) + 1;
+  ludoState.tickTimer = setInterval(() => {
+    if (ludoState.screen !== "matching") return;
+    if (ludoState.matchData?.status === "staking") return;
+    const remMs = Math.max(0, ludoState.queueExpiresAtMs - Date.now());
+    const remSec = Math.ceil(remMs / 1000);
+    const secEl = document.getElementById("ludoMmCountdownSec");
+    if (secEl) secEl.textContent = String(remSec);
+    if (remSec > 0 && remSec !== ludoState.lastCountdownTickSec) {
+      ludoState.lastCountdownTickSec = remSec;
+      const ringEl = secEl?.closest(".ludo-mm-countdown-ring");
+      if (ringEl) {
+        ringEl.classList.toggle("is-urgent", remSec <= 10);
+        ringEl.classList.remove("is-tick-pulse");
+        void ringEl.offsetWidth;
+        ringEl.classList.add("is-tick-pulse");
+      }
+      playLudoSfx("tick", { urgent: remSec <= 10 });
+    }
+    if (remMs <= 0) {
+      cancelMatchmaking("৬০ সেকেন্ডে কোনো প্রতিপক্ষ পাওয়া যায়নি। আবার চেষ্টা করুন।");
+    }
+  }, 180);
+}
+
+async function stakeAsPlayerOne(matchId) {
+  if (ludoState.stakingInFlightIds.has(matchId)) return;
+  ludoState.stakingInFlightIds.add(matchId);
+  const { db, fs, state, helpers } = ctxRef;
+
+  try {
+    await fs.runTransaction(db, async (tx) => {
+      const mRef = fs.doc(db, "ludo_matches", matchId);
+      const uRef = fs.doc(db, "users", state.user.uid);
+      const [mSnap, uSnap] = await Promise.all([tx.get(mRef), tx.get(uRef)]);
+      if (!mSnap.exists() || !uSnap.exists()) return;
+      const m = mSnap.data();
+      if (m.status !== "staking" || m.p1Uid !== state.user.uid || m.p1Paid === true) return;
+
+      const uData = uSnap.data();
+      let depBal = Number(uData.depositBalance || 0);
+      let winBal = Number(uData.winningBalance || 0);
+      const bet = Number(m.betAmount || 0);
+      if (depBal + winBal < bet) {
+        throw new Error("ম্যাচ শুরু করতে পর্যাপ্ত ব্যালেন্স নেই!");
+      }
+      if (depBal >= bet) {
+        depBal -= bet;
+      } else {
+        const rem = bet - depBal;
+        depBal = 0;
+        winBal -= rem;
+      }
+
+      const nowMs = Date.now();
+      tx.update(uRef, {
+        depositBalance: depBal,
+        winningBalance: winBal,
+        matchesPlayed: Number(uData.matchesPlayed || 0) + 1,
+        updatedAt: fs.serverTimestamp()
+      });
+
+      const txId = `tx_ludo_bet_${matchId}_${state.user.uid.slice(0, 6)}`;
+      tx.set(fs.doc(db, "transactions", txId), {
+        id: txId,
+        uid: state.user.uid,
+        type: "ludo_bet",
+        ludoMatchId: matchId,
+        amount: -bet,
+        title: `Ludo ${m.tierName} এন্ট্রি বেট`,
+        description: `${m.p2Name || "Opponent"}-এর সাথে ১v১ লুডু`,
+        createdAtMs: nowMs,
+        createdAt: fs.serverTimestamp()
+      });
+
+      tx.update(mRef, {
+        p1Paid: true,
+        status: "active",
+        startedAtMs: nowMs,
+        turnStartedAtMs: nowMs,
+        turnDeadlineMs: nowMs + TURN_DURATION_MS,
+        p1LastSeenMs: nowMs,
+        updatedAtMs: nowMs
+      });
+    });
+  } catch (err) {
+    helpers.showToast("বেট কনফার্ম ব্যর্থ: " + (err?.message || "ত্রুটি"), "error");
+  } finally {
+    ludoState.stakingInFlightIds.delete(matchId);
+  }
+}
+
+async function refundUnstakedPlayerTwo(matchId) {
+  if (ludoState.refundedMatchIds.has(matchId)) return;
+  ludoState.refundedMatchIds.add(matchId);
+  const { db, fs, state, helpers } = ctxRef;
+
+  try {
+    await fs.runTransaction(db, async (tx) => {
+      const mRef = fs.doc(db, "ludo_matches", matchId);
+      const uRef = fs.doc(db, "users", state.user.uid);
+      const [mSnap, uSnap] = await Promise.all([tx.get(mRef), tx.get(uRef)]);
+      if (!mSnap.exists() || !uSnap.exists()) return;
+      const m = mSnap.data();
+      if (m.status !== "staking" || m.p1Paid !== false || m.p2Paid !== true || m.p2Uid !== state.user.uid) return;
+      const nowMs = Date.now();
+      if (nowMs < Number(m.stakingDeadlineMs || 0)) return;
+
+      const uData = uSnap.data();
+      const bet = Number(m.betAmount || 0);
+
+      tx.update(mRef, {
+        status: "cancelled",
+        finishReason: "unstaked_timeout",
+        finishedAtMs: nowMs,
+        updatedAtMs: nowMs
+      });
+
+      tx.update(uRef, {
+        depositBalance: Number(uData.depositBalance || 0) + bet,
+        lastLudoRefundMatchId: matchId,
+        updatedAt: fs.serverTimestamp()
+      });
+
+      const txId = `tx_ludo_ref_${matchId}_${state.user.uid.slice(0, 6)}`;
+      tx.set(fs.doc(db, "transactions", txId), {
+        id: txId,
+        uid: state.user.uid,
+        type: "ludo_refund",
+        ludoMatchId: matchId,
+        amount: bet,
+        title: `Ludo বেট রিফান্ড (${m.tierName})`,
+        description: "প্রতিপক্ষ সংযোগ না হওয়ায় বেট ফেরত",
+        createdAtMs: nowMs,
+        createdAt: fs.serverTimestamp()
+      });
+    });
+
+    helpers.showToast("প্রতিপক্ষ ম্যাচ শুরু করতে না পারায় আপনার বেট ফেরত দেওয়া হয়েছে।", "info");
+    startLobbyView();
+  } catch (err) {
+    ludoState.refundedMatchIds.delete(matchId);
+  }
+}
+
+async function claimLudoWinPayout(matchId) {
+  if (ludoState.claimedMatchIds.has(matchId)) return;
+  ludoState.claimedMatchIds.add(matchId);
+  const { db, fs, state, helpers } = ctxRef;
+
+  try {
+    let creditedAmt = 0;
+    await fs.runTransaction(db, async (tx) => {
+      const mRef = fs.doc(db, "ludo_matches", matchId);
+      const uRef = fs.doc(db, "users", state.user.uid);
+      const [mSnap, uSnap] = await Promise.all([tx.get(mRef), tx.get(uRef)]);
+      if (!mSnap.exists() || !uSnap.exists()) return;
+      const m = mSnap.data();
+      if (
+        m.status !== "finished" ||
+        m.payoutClaimed === true ||
+        m.winnerUid !== state.user.uid ||
+        m.p1Paid !== true ||
+        m.p2Paid !== true
+      ) {
+        return;
+      }
+
+      const uData = uSnap.data();
+      if (uData.lastLudoClaimMatchId === matchId) return;
+
+      const winAmt = Math.max(0, Number(m.winAmount || 0));
+      const nowMs = Date.now();
+      creditedAmt = winAmt;
+
+      tx.update(mRef, {
+        payoutClaimed: true,
+        payoutClaimedAtMs: nowMs,
+        updatedAtMs: nowMs
+      });
+
+      tx.update(uRef, {
+        winningBalance: Number(uData.winningBalance || 0) + winAmt,
+        totalEarned: Number(uData.totalEarned || 0) + winAmt,
+        totalWins: Number(uData.totalWins || 0) + 1,
+        lastLudoClaimMatchId: matchId,
+        updatedAt: fs.serverTimestamp()
+      });
+
+      const txId = `tx_ludo_win_${matchId}_${state.user.uid.slice(0, 6)}`;
+      tx.set(fs.doc(db, "transactions", txId), {
+        id: txId,
+        uid: state.user.uid,
+        type: "ludo_win",
+        ludoMatchId: matchId,
+        amount: winAmt,
+        title: `Ludo ${m.tierName} জয়!`,
+        description: `Winning Balance-এ ৳${winAmt} যুক্ত হয়েছে`,
+        createdAtMs: nowMs,
+        createdAt: fs.serverTimestamp()
+      });
+    });
+
+    if (creditedAmt > 0) {
+      playLudoSfx("win");
+      helpers.showToast(`অভিনন্দন! লুডু জিতে ৳${creditedAmt} Winning Balance-এ যুক্ত হয়েছে!`, "success");
+    }
+  } catch (err) {
+    ludoState.claimedMatchIds.delete(matchId);
+    console.warn("Ludo payout claim retry needed:", err);
+  }
+}
+
+function attachMatchListener(matchId, showMatchFoundFirst = false) {
+  const { db, fs, state, helpers } = ctxRef;
+  clearMatchListener();
+  stopLudoTimers();
+  ludoState.matchId = matchId;
+  ludoState.boardHtmlCacheMatchId = "";
+  ludoState.lastTimeoutSeqAttempt = -1;
+
+  ludoState.matchUnsub = fs.onSnapshot(
+    fs.doc(db, "ludo_matches", matchId),
+    (snap) => {
+      if (!snap.exists()) {
+        startLobbyView();
+        return;
+      }
+      const m = { id: snap.id, ...snap.data() };
+      const prevMatch = ludoState.matchData;
+      const prevStatus = prevMatch?.status;
+      ludoState.matchData = m;
+
+      if (m.status === "staking") {
+        // Show matched opponent card briefly while bet settles atomically
+        ludoState.screen = showMatchFoundFirst ? "matching" : "reconnecting";
+        if (m.p1Uid === state.user?.uid && m.p1Paid === false) {
+          stakeAsPlayerOne(matchId);
+        }
+        renderLudoView();
+        return;
+      }
+
+      if (m.status === "cancelled") {
+        helpers.showToast("লুডু ম্যাচটি বাতিল হয়েছে।", "info");
+        startLobbyView();
+        return;
+      }
+
+      if (m.status === "active") {
+        if (prevMatch && prevMatch.id === m.id && prevStatus === "active" && Number(m.turnSequence) !== Number(prevMatch.turnSequence)) {
+          const actedByOpp = prevMatch.turnUid !== state.user?.uid;
+          if (actedByOpp) {
+            const p1Old = Array.isArray(prevMatch.tokens?.p1) ? prevMatch.tokens.p1 : [];
+            const p2Old = Array.isArray(prevMatch.tokens?.p2) ? prevMatch.tokens.p2 : [];
+            const p1New = Array.isArray(m.tokens?.p1) ? m.tokens.p1 : [];
+            const p2New = Array.isArray(m.tokens?.p2) ? m.tokens.p2 : [];
+
+            const myKey = state.user?.uid === m.p1Uid ? "p1" : "p2";
+            const myOld = myKey === "p1" ? p1Old : p2Old;
+            const myNew = myKey === "p1" ? p1New : p2New;
+            const oppOld = myKey === "p1" ? p2Old : p1Old;
+            const oppNew = myKey === "p1" ? p2New : p1New;
+
+            let movedSteps = 0;
+            for (let i = 0; i < 4; i++) {
+              const oPrev = Number(oppOld[i] ?? -1);
+              const oNext = Number(oppNew[i] ?? -1);
+              if (oNext !== oPrev) {
+                movedSteps = oPrev === -1 ? 1 : Math.max(1, oNext - oPrev);
+                break;
+              }
+            }
+
+            const wasCaptured = myNew.some((pos, i) => Number(myOld[i] ?? -1) >= 0 && Number(pos) === -1);
+            const oppReachedHome = oppNew.some((pos, i) => Number(oppOld[i] ?? -1) < 56 && Number(pos) === 56);
+
+            if (movedSteps > 0) {
+              playTokenStepSequence(movedSteps, wasCaptured ? "capture" : oppReachedHome ? "home" : "");
+            } else if (wasCaptured) {
+              playLudoSfx("capture");
+            } else if (oppReachedHome) {
+              playLudoSfx("home");
+            } else if (m.turnPhase === "move" || Number(m.diceValue || 0) > 0) {
+              playLudoSfx("dice");
+            }
+          }
+        }
+
+        if (ludoState.screen !== "playing") {
+          ludoState.screen = "playing";
+          if (prevStatus !== "active") {
+            playLudoSfx("match_start");
+            ludoState.lastTurnMsg = m.turnUid === state.user?.uid
+              ? "ম্যাচ শুরু! আপনার চাল — ডাইস রোল করুন।"
+              : "ম্যাচ শুরু! প্রতিপক্ষের চালের জন্য অপেক্ষা করুন।";
+          }
+          startMatchTickers();
+        }
+        renderLudoView();
+        return;
+      }
+
+      if (m.status === "finished") {
+        stopLudoTimers();
+        ludoState.screen = "finished";
+        ludoState.leaveConfirmOpen = false;
+        if (prevStatus === "active") {
+          if (m.winnerUid === state.user?.uid) {
+            playLudoSfx("win");
+          } else {
+            playLudoSfx("lose");
+          }
+        }
+        if (m.winnerUid === state.user?.uid && m.payoutClaimed === false) {
+          claimLudoWinPayout(matchId);
+        } else if (m.winnerUid !== state.user?.uid) {
+          ludoState.lastTurnMsg = m.forfeitBy === state.user?.uid
+            ? "আপনি ম্যাচ থেকে Leave করেছেন।"
+            : "প্রতিপক্ষ ম্যাচটি জিতে নিয়েছে।";
+        }
+        renderLudoView();
+      }
+    },
+    (err) => helpers.handleFirestoreError(err, "get", `ludo_matches/${matchId}`)
+  );
+
+  // If P1 doesn't stake in 6s, auto-refund P2 cleanly
+  if (showMatchFoundFirst) {
+    startMatchTickers();
+  }
+}
+
+function startMatchTickers() {
+  stopLudoTimers();
+
+  ludoState.tickTimer = setInterval(() => {
+    const m = ludoState.matchData;
+    const { state } = ctxRef;
+    if (!m || !state.user) return;
+
+    if (m.status === "staking") {
+      if (m.p2Uid === state.user.uid && m.p1Paid === false && Date.now() >= Number(m.stakingDeadlineMs || 0) + 800) {
+        refundUnstakedPlayerTwo(m.id);
+      }
+      return;
+    }
+
+    if (m.status !== "active") return;
+
+    const nowMs = Date.now();
+    const deadlineMs = Number(m.turnDeadlineMs || nowMs + TURN_DURATION_MS);
+    const remMs = Math.max(0, deadlineMs - nowMs);
+    const remSec = Math.ceil(remMs / 1000);
+    const deg = Math.round((remMs / TURN_DURATION_MS) * 360);
+
+    const isP1Turn = m.turnUid === m.p1Uid;
+    const amP1 = state.user.uid === m.p1Uid;
+    const oppKey = amP1 ? "p2" : "p1";
+    const myKey = amP1 ? "p1" : "p2";
+    const activeRole = isP1Turn === amP1 ? "my" : "opp";
+
+    const timerEl = document.getElementById(activeRole === "my" ? "ludoMyTurnSec" : "ludoOppTurnSec");
+    const ringEl = document.getElementById(activeRole === "my" ? "ludoMyAvatarRing" : "ludoOppAvatarRing");
+    const otherTimerEl = document.getElementById(activeRole === "my" ? "ludoOppTurnSec" : "ludoMyTurnSec");
+    const otherRingEl = document.getElementById(activeRole === "my" ? "ludoOppAvatarRing" : "ludoMyAvatarRing");
+
+    if (timerEl) timerEl.textContent = `${remSec}s`;
+    if (ringEl) ringEl.style.setProperty("--turn-deg", `${deg}deg`);
+    if (otherTimerEl) otherTimerEl.textContent = "";
+    if (otherRingEl) otherRingEl.style.setProperty("--turn-deg", "0deg");
+
+    // Check if opponent's online status changed
+    const oppSeen = Number(m[`${oppKey}LastSeenMs`] || m.updatedAtMs || 0);
+    const oppStatusEl = document.getElementById("ludoOppPresence");
+    if (oppStatusEl) {
+      const offline = nowMs - oppSeen > 18000;
+      oppStatusEl.textContent = offline ? "নেটওয়ার্ক বিচ্ছিন্ন · টার্ন টাইমার চলছে" : "অনলাইন · খেলছেন";
+    }
+
+    // Turn timeout: pass turn to opponent (never forfeit on disconnect!)
+    const waitGrace = m.turnUid === state.user.uid ? 1500 : 750;
+    if (remMs <= 0 && nowMs >= deadlineMs + waitGrace && ludoState.lastTimeoutSeqAttempt !== m.turnSequence) {
+      ludoState.lastTimeoutSeqAttempt = m.turnSequence;
+      advanceTimedOutTurn(m.id, m.turnSequence);
+    }
+    void myKey;
+  }, 350);
+
+  // Periodic light heartbeat so reconnect/online indicator stays fresh
+  ludoState.heartbeatTimer = setInterval(async () => {
+    const m = ludoState.matchData;
+    const { db, fs, state } = ctxRef;
+    if (!m || m.status !== "active" || !state.user || state.activeView !== "ludo") return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    const field = state.user.uid === m.p1Uid ? "p1LastSeenMs" : state.user.uid === m.p2Uid ? "p2LastSeenMs" : "";
+    if (!field) return;
+    const nowMs = Date.now();
+    try {
+      await fs.updateDoc(fs.doc(db, "ludo_matches", m.id), {
+        [field]: nowMs,
+        updatedAtMs: nowMs
+      });
+    } catch {
+      // Non-critical heartbeat
+    }
+  }, 8500);
+}
+
+async function advanceTimedOutTurn(matchId, expectedSeq) {
+  const { db, fs, state } = ctxRef;
+  if (!state.user) return;
+  try {
+    await fs.runTransaction(db, async (tx) => {
+      const mRef = fs.doc(db, "ludo_matches", matchId);
+      const snap = await tx.get(mRef);
+      if (!snap.exists()) return;
+      const m = snap.data();
+      if (m.status !== "active" || Number(m.turnSequence) !== Number(expectedSeq)) return;
+      const nowMs = Date.now();
+      if (nowMs < Number(m.turnDeadlineMs || 0)) return;
+
+      const nextTurnUid = m.turnUid === m.p1Uid ? m.p2Uid : m.p1Uid;
+      tx.update(mRef, {
+        turnUid: nextTurnUid,
+        turnPhase: "roll",
+        diceValue: 0,
+        consecutiveSixes: 0,
+        turnSequence: Number(m.turnSequence || 0) + 1,
+        turnStartedAtMs: nowMs,
+        turnDeadlineMs: nowMs + TURN_DURATION_MS,
+        updatedAtMs: nowMs
+      });
+    });
+    ludoState.lastTurnMsg = "সময় শেষ! চাল প্রতিপক্ষের কাছে গেছে।";
+  } catch {
+    // Another client advanced it first
+  }
+}
+
+async function handleDiceRoll() {
+  const m = ludoState.matchData;
+  const { db, fs, state, helpers } = ctxRef;
+  if (!m || !state.user || ludoState.actionBusy) return;
+  if (m.status !== "active" || m.turnUid !== state.user.uid || m.turnPhase !== "roll") return;
+
+  ludoState.actionBusy = true;
+  ludoState.isRollingAnim = true;
+  playLudoSfx("dice");
+  renderDiceControlState();
+
+  const roll = getCryptoDiceRoll();
+  await new Promise((r) => setTimeout(r, 340));
+
+  try {
+    const myKey = state.user.uid === m.p1Uid ? "p1" : "p2";
+    const oppUid = myKey === "p1" ? m.p2Uid : m.p1Uid;
+    let outcomeMsg = "";
+
+    await fs.runTransaction(db, async (tx) => {
+      const mRef = fs.doc(db, "ludo_matches", m.id);
+      const snap = await tx.get(mRef);
+      if (!snap.exists()) return;
+      const cur = snap.data();
+      if (cur.status !== "active" || cur.turnUid !== state.user.uid || cur.turnPhase !== "roll") return;
+
+      const nowMs = Date.now();
+      const myTokens = Array.isArray(cur.tokens?.[myKey]) ? cur.tokens[myKey] : [-1, -1, -1, -1];
+      const prevSixes = Number(cur.consecutiveSixes || 0);
+      const threeSixes = roll === 6 && prevSixes >= 2;
+      const legal = threeSixes ? [] : getLegalMoveIndices(myTokens, roll);
+      const seenField = myKey === "p1" ? "p1LastSeenMs" : "p2LastSeenMs";
+
+      if (threeSixes) {
+        outcomeMsg = "টানা ৩ বার ৬! চাল প্রতিপক্ষের কাছে গেছে।";
+        tx.update(mRef, {
+          turnUid: oppUid,
+          turnPhase: "roll",
+          diceValue: 0,
+          consecutiveSixes: 0,
+          turnSequence: Number(cur.turnSequence || 0) + 1,
+          turnStartedAtMs: nowMs,
+          turnDeadlineMs: nowMs + TURN_DURATION_MS,
+          [seenField]: nowMs,
+          updatedAtMs: nowMs
+        });
+      } else if (legal.length === 0) {
+        outcomeMsg = `ডাইস উঠেছে ${roll} — কোনো বৈধ চাল নেই।`;
+        tx.update(mRef, {
+          turnUid: oppUid,
+          turnPhase: "roll",
+          diceValue: roll,
+          consecutiveSixes: 0,
+          turnSequence: Number(cur.turnSequence || 0) + 1,
+          turnStartedAtMs: nowMs,
+          turnDeadlineMs: nowMs + TURN_DURATION_MS,
+          [seenField]: nowMs,
+          updatedAtMs: nowMs
+        });
+      } else {
+        outcomeMsg = `ডাইস উঠেছে ${roll}! হাইলাইট করা টোকেন চালুন।`;
+        tx.update(mRef, {
+          turnPhase: "move",
+          diceValue: roll,
+          consecutiveSixes: roll === 6 ? prevSixes + 1 : 0,
+          turnSequence: Number(cur.turnSequence || 0) + 1,
+          turnStartedAtMs: nowMs,
+          turnDeadlineMs: nowMs + TURN_DURATION_MS,
+          [seenField]: nowMs,
+          updatedAtMs: nowMs
+        });
+      }
+    });
+
+    if (outcomeMsg) ludoState.lastTurnMsg = outcomeMsg;
+  } catch (err) {
+    helpers.showToast("ডাইস রোল ব্যর্থ: " + (err?.message || ""), "error");
+  } finally {
+    ludoState.isRollingAnim = false;
+    ludoState.actionBusy = false;
+    renderLudoView();
+  }
+}
+
+async function handleTokenMove(tokenIdx) {
+  const m = ludoState.matchData;
+  const { db, fs, state, helpers } = ctxRef;
+  if (!m || !state.user || ludoState.actionBusy) return;
+  if (m.status !== "active" || m.turnUid !== state.user.uid || m.turnPhase !== "move") return;
+
+  const myKey = state.user.uid === m.p1Uid ? "p1" : "p2";
+  const oppKey = myKey === "p1" ? "p2" : "p1";
+  const oppUid = myKey === "p1" ? m.p2Uid : m.p1Uid;
+  const diceVal = Number(m.diceValue || 0);
+  const myTokensCheck = Array.isArray(m.tokens?.[myKey]) ? m.tokens[myKey] : [-1, -1, -1, -1];
+  const legal = getLegalMoveIndices(myTokensCheck, diceVal);
+  if (!legal.includes(tokenIdx)) return;
+
+  ludoState.actionBusy = true;
+  let capturedSound = false;
+  let homeSound = false;
+  let wonNow = false;
+  let movedStepsCount = 1;
+
+  try {
+    await fs.runTransaction(db, async (tx) => {
+      const mRef = fs.doc(db, "ludo_matches", m.id);
+      const snap = await tx.get(mRef);
+      if (!snap.exists()) return;
+      const cur = snap.data();
+      if (cur.status !== "active" || cur.turnUid !== state.user.uid || cur.turnPhase !== "move") return;
+
+      const curDice = Number(cur.diceValue || 0);
+      const myArr = [...(cur.tokens?.[myKey] || [-1, -1, -1, -1])];
+      const oppArr = [...(cur.tokens?.[oppKey] || [-1, -1, -1, -1])];
+
+      const oldPos = Number(myArr[tokenIdx] ?? -1);
+      if (oldPos === -1 && curDice !== 6) return;
+      if (oldPos >= 0 && oldPos + curDice > 56) return;
+
+      const nextPos = oldPos === -1 ? 0 : oldPos + curDice;
+      movedStepsCount = oldPos === -1 ? 1 : Math.max(1, nextPos - oldPos);
+      myArr[tokenIdx] = nextPos;
+
+      // Check capture on non-safe outer track squares (0..50)
+      let captured = false;
+      if (nextPos >= 0 && nextPos <= 50) {
+        const gIdx = getTokenGlobalIndex(myKey, nextPos);
+        if (gIdx >= 0 && !SAFE_GLOBAL_INDICES.has(gIdx)) {
+          for (let j = 0; j < 4; j++) {
+            const oPos = Number(oppArr[j] ?? -1);
+            if (oPos >= 0 && oPos <= 50 && getTokenGlobalIndex(oppKey, oPos) === gIdx) {
+              oppArr[j] = -1;
+              captured = true;
+            }
+          }
+        }
+      }
+
+      const reachedGoal = nextPos === 56;
+      const allHome = myArr.every((v) => Number(v) === 56);
+      const nowMs = Date.now();
+      const nextTokens = myKey === "p1" ? { p1: myArr, p2: oppArr } : { p1: oppArr, p2: myArr };
+      const seenField = myKey === "p1" ? "p1LastSeenMs" : "p2LastSeenMs";
+
+      capturedSound = captured;
+      homeSound = reachedGoal;
+      wonNow = allHome;
+
+      if (allHome) {
+        tx.update(mRef, {
+          tokens: nextTokens,
+          turnPhase: "roll",
+          diceValue: 0,
+          consecutiveSixes: 0,
+          turnSequence: Number(cur.turnSequence || 0) + 1,
+          status: "finished",
+          finishReason: "board_win",
+          winnerUid: state.user.uid,
+          finishedAtMs: nowMs,
+          [seenField]: nowMs,
+          updatedAtMs: nowMs
+        });
+      } else {
+        const bonusTurn = curDice === 6 || captured || reachedGoal;
+        const nextTurnUid = bonusTurn ? state.user.uid : oppUid;
+        tx.update(mRef, {
+          tokens: nextTokens,
+          turnUid: nextTurnUid,
+          turnPhase: "roll",
+          diceValue: 0,
+          consecutiveSixes: bonusTurn ? Number(cur.consecutiveSixes || 0) : 0,
+          turnSequence: Number(cur.turnSequence || 0) + 1,
+          turnStartedAtMs: nowMs,
+          turnDeadlineMs: nowMs + TURN_DURATION_MS,
+          [seenField]: nowMs,
+          updatedAtMs: nowMs
+        });
+      }
+    });
+
+    if (wonNow) {
+      ludoState.lastTurnMsg = "সব ৪টি টোকেন হোমে পৌঁছেছে — আপনি বিজয়ী!";
+      playTokenStepSequence(movedStepsCount, "win");
+    } else if (capturedSound) {
+      ludoState.lastTurnMsg = "চমৎকার! প্রতিপক্ষের টোকেন কেটে বোনাস চাল পেয়েছেন।";
+      playTokenStepSequence(movedStepsCount, "capture");
+    } else if (homeSound) {
+      ludoState.lastTurnMsg = "টোকেন হোমে পৌঁছেছে! বোনাস চাল পেয়েছেন।";
+      playTokenStepSequence(movedStepsCount, "home");
+    } else if (diceVal === 6) {
+      ludoState.lastTurnMsg = "৬-এর জন্য আরও একটি বোনাস চাল! ডাইস রোল করুন।";
+      playTokenStepSequence(movedStepsCount, "");
+    } else {
+      ludoState.lastTurnMsg = "চাল সম্পন্ন হয়েছে — প্রতিপক্ষের পালা।";
+      playTokenStepSequence(movedStepsCount, "");
+    }
+  } catch (err) {
+    helpers.showToast("চাল দিতে সমস্যা হয়েছে: " + (err?.message || ""), "error");
+  } finally {
+    ludoState.actionBusy = false;
+    renderLudoView();
+  }
+}
+
+async function confirmLeaveActiveMatch() {
+  const m = ludoState.matchData;
+  const { db, fs, state, helpers } = ctxRef;
+  if (!m || m.status !== "active" || !state.user || ludoState.actionBusy) return;
+
+  ludoState.actionBusy = true;
+  try {
+    const oppUid = state.user.uid === m.p1Uid ? m.p2Uid : m.p1Uid;
+    const nowMs = Date.now();
+    await fs.updateDoc(fs.doc(db, "ludo_matches", m.id), {
+      status: "finished",
+      finishReason: "leave",
+      forfeitBy: state.user.uid,
+      winnerUid: oppUid,
+      finishedAtMs: nowMs,
+      updatedAtMs: nowMs
+    });
+    ludoState.leaveConfirmOpen = false;
+    helpers.showToast("আপনি ম্যাচ Leave করেছেন। প্রতিপক্ষ বিজয়ী ঘোষণা হয়েছে।", "info");
+  } catch (err) {
+    helpers.showToast("Leave করতে সমস্যা হয়েছে: " + (err?.message || ""), "error");
+  } finally {
+    ludoState.actionBusy = false;
+    renderLudoView();
+  }
+}
+
+async function findMyUnfinishedLudoMatch() {
+  const { db, fs, state } = ctxRef;
+  if (!state.user) return null;
+  const uid = state.user.uid;
+  try {
+    const [s1, s2] = await Promise.all([
+      fs.getDocs(fs.query(fs.collection(db, "ludo_matches"), fs.where("p1Uid", "==", uid), fs.limit(15))),
+      fs.getDocs(fs.query(fs.collection(db, "ludo_matches"), fs.where("p2Uid", "==", uid), fs.limit(15)))
+    ]);
+    const all = [...s1.docs, ...s2.docs].map((d) => ({ id: d.id, ...d.data() }));
+    all.sort((a, b) => Number(b.updatedAtMs || b.createdAtMs || 0) - Number(a.updatedAtMs || a.createdAtMs || 0));
+
+    // Auto-claim any unclaimed win first (even if user closed app right at finish)
+    for (const m of all) {
+      if (m.status === "finished" && m.winnerUid === uid && m.payoutClaimed === false) {
+        claimLudoWinPayout(m.id);
+      }
+    }
+
+    const active = all.find((m) => m.status === "active" || (m.status === "staking" && Date.now() < Number(m.stakingDeadlineMs || 0) + 2000));
+    return active || null;
+  } catch {
+    return null;
+  }
+}
+
+function resumeMatchWithReconnectOverlay(matchId, initialData = null) {
+  const { state, helpers } = ctxRef;
+  if (!state.user) return;
+  if (initialData) ludoState.matchData = initialData;
+  ludoState.matchId = matchId;
+  ludoState.screen = "reconnecting";
+
+  if (state.activeView !== "ludo" && state.activeView !== "admin") {
+    helpers.navigateTo("ludo");
+  } else {
+    renderLudoView();
+  }
+
+  if (ludoState.reconnectTimer) clearTimeout(ludoState.reconnectTimer);
+  ludoState.reconnectTimer = setTimeout(() => {
+    attachMatchListener(matchId, false);
+  }, 850);
+}
+
+export async function checkAndResumeActiveLudoMatch() {
+  if (!ctxRef?.state?.user) return;
+  if (ludoState.matchId && (ludoState.screen === "playing" || ludoState.screen === "reconnecting")) return;
+  const active = await findMyUnfinishedLudoMatch();
+  if (active) {
+    resumeMatchWithReconnectOverlay(active.id, active);
+  }
+}
+
+function renderDicePipsHtml(val) {
+  const active = new Set(DICE_PIPS_MAP[val] || []);
+  let html = "";
+  for (let i = 0; i < 9; i++) {
+    html += `<span class="ludo-dice-pip${active.has(i) ? " on" : ""}"></span>`;
+  }
+  return html;
+}
+
+function renderDiceControlState() {
+  const m = ludoState.matchData;
+  const { state } = ctxRef;
+  if (!m || !state.user) return;
+  const cube = document.getElementById("ludoDiceCube");
+  const btn = document.getElementById("ludoDiceRollBtn");
+  const isMyTurn = m.turnUid === state.user.uid;
+  const canRoll = m.status === "active" && isMyTurn && m.turnPhase === "roll" && !ludoState.actionBusy;
+
+  if (cube) {
+    cube.classList.toggle("is-rolling", ludoState.isRollingAnim);
+    cube.innerHTML = renderDicePipsHtml(ludoState.isRollingAnim ? 5 : Number(m.diceValue || 0));
+  }
+  if (btn) {
+    btn.disabled = !canRoll;
+  }
+}
+
+function buildBoardStaticGridHtml(isFlipped) {
+  const p1LaneSet = new Set(P1_HOME_LANE.map(([r, c]) => `${r},${c}`));
+  const p2LaneSet = new Set(P2_HOME_LANE.map(([r, c]) => `${r},${c}`));
+  const p1StartCoord = OUTER_TRACK_COORDS[0];
+  const p2StartCoord = OUTER_TRACK_COORDS[26];
+  const starSet = new Set(
+    [8, 13, 21, 34, 39, 47].map((idx) => `${OUTER_TRACK_COORDS[idx][0]},${OUTER_TRACK_COORDS[idx][1]}`)
+  );
+
+  // Decorative inactive home lanes (top-left player -> row 7 col 1..5, bottom-right -> row 7 col 9..13)
+  const decoGSet = new Set([[7, 1], [7, 2], [7, 3], [7, 4], [7, 5]].map(([r, c]) => `${r},${c}`));
+  const decoYSet = new Set([[7, 9], [7, 10], [7, 11], [7, 12], [7, 13]].map(([r, c]) => `${r},${c}`));
+
+  let cellsHtml = "";
+  for (let dr = 0; dr < 15; dr++) {
+    for (let dc = 0; dc < 15; dc++) {
+      // Skip the 4 corner 6x6 yards and 3x3 center goal
+      const inTL = dr < 6 && dc < 6;
+      const inTR = dr < 6 && dc >= 9;
+      const inBL = dr >= 9 && dc < 6;
+      const inBR = dr >= 9 && dc >= 9;
+      const inCenter = dr >= 6 && dr <= 8 && dc >= 6 && dc <= 8;
+      if (inTL || inTR || inBL || inBR || inCenter) continue;
+
+      const r = isFlipped ? 14 - dr : dr;
+      const c = isFlipped ? 14 - dc : dc;
+      const key = `${r},${c}`;
+
+      let cls = "ludo-cell";
+      if (r === p1StartCoord[0] && c === p1StartCoord[1]) cls += " is-p1-start";
+      else if (r === p2StartCoord[0] && c === p2StartCoord[1]) cls += " is-p2-start";
+      else if (p1LaneSet.has(key)) cls += " is-p1-lane";
+      else if (p2LaneSet.has(key)) cls += " is-p2-lane";
+      else if (starSet.has(key)) cls += " is-safe-star";
+      else if (decoGSet.has(key)) cls += " is-deco-g-lane";
+      else if (decoYSet.has(key)) cls += " is-deco-y-lane";
+
+      cellsHtml += `<div class="${cls}" style="grid-row:${dr + 1};grid-column:${dc + 1};"></div>`;
+    }
+  }
+
+  const bottomYardClass = isFlipped ? "ludo-yard ludo-yard-p1" : "ludo-yard ludo-yard-p1";
+  const bottomYardStyle = isFlipped ? "background:#10b981;" : "";
+  const topYardStyle = isFlipped ? "background:#ef4444;" : "";
+  const centerStyle = isFlipped
+    ? "background:conic-gradient(from 45deg, #ef4444 0deg 90deg, #334155 90deg 180deg, #10b981 180deg 270deg, #334155 270deg 360deg);"
+    : "";
+
+  return `
+    <div class="ludo-yard ludo-yard-deco-tl"><div class="ludo-yard-inner"><span>1v1</span></div></div>
+    <div class="ludo-yard ludo-yard-p2" style="${topYardStyle}">
+      <div class="ludo-yard-inner">
+        <div class="ludo-yard-slot"></div><div class="ludo-yard-slot"></div>
+        <div class="ludo-yard-slot"></div><div class="ludo-yard-slot"></div>
+      </div>
+    </div>
+    <div class="${bottomYardClass}" style="${bottomYardStyle}">
+      <div class="ludo-yard-inner">
+        <div class="ludo-yard-slot"></div><div class="ludo-yard-slot"></div>
+        <div class="ludo-yard-slot"></div><div class="ludo-yard-slot"></div>
+      </div>
+    </div>
+    <div class="ludo-yard ludo-yard-deco-br"><div class="ludo-yard-inner"><span>HOME</span></div></div>
+    <div class="ludo-home-center" style="${centerStyle}">
+      <div class="ludo-home-center-badge">WIN</div>
+    </div>
+    ${cellsHtml}
+    <div id="ludoTokensOverlay" class="ludo-tokens-overlay"></div>
+  `;
+}
+
+function renderTokensOnBoard(m, myKey, isFlipped) {
+  const overlay = document.getElementById("ludoTokensOverlay");
+  if (!overlay) return;
+  const { state } = ctxRef;
+  const isMyTurn = m.status === "active" && m.turnUid === state.user?.uid;
+  const isMovePhase = isMyTurn && m.turnPhase === "move";
+  const diceVal = Number(m.diceValue || 0);
+  const myTokens = m.tokens?.[myKey] || [-1, -1, -1, -1];
+  const legalSet = isMovePhase ? new Set(getLegalMoveIndices(myTokens, diceVal)) : new Set();
+
+  const allTokens = [];
+  ["p1", "p2"].forEach((pk) => {
+    const arr = Array.isArray(m.tokens?.[pk]) ? m.tokens[pk] : [-1, -1, -1, -1];
+    arr.forEach((pos, idx) => {
+      const [rawR, rawC] = getRawBoardCoords(pk, idx, Number(pos));
+      const dispR = isFlipped ? 14 - rawR : rawR;
+      const dispC = isFlipped ? 14 - rawC : rawC;
+      const coordKey = Number(pos) >= 0 && Number(pos) < 56 ? `${dispR.toFixed(1)},${dispC.toFixed(1)}` : `slot_${pk}_${idx}`;
+      allTokens.push({ pk, idx, pos: Number(pos), dispR, dispC, coordKey });
+    });
+  });
+
+  // Group overlapping tokens on track squares for crisp visibility
+  const groups = new Map();
+  allTokens.forEach((tk) => {
+    if (!groups.has(tk.coordKey)) groups.set(tk.coordKey, []);
+    groups.get(tk.coordKey).push(tk);
+  });
+
+  const offsets = [
+    [0, 0],
+    [-1.15, -1.15],
+    [1.15, 1.15],
+    [-1.15, 1.15],
+    [1.15, -1.15],
+    [0, -1.4],
+    [0, 1.4],
+    [-1.4, 0]
+  ];
+
+  let existingBtns = overlay.querySelectorAll(".ludo-token-btn[data-tok-key]");
+  if (existingBtns.length !== 8) {
+    let initHtml = "";
+    allTokens.forEach((tk) => {
+      initHtml += `
+        <button
+          type="button"
+          class="ludo-token-btn is-${tk.pk}"
+          data-tok-key="${tk.pk}_${tk.idx}"
+          data-ludo-token-idx="${tk.pk === myKey ? tk.idx : ""}"
+          aria-label="${tk.pk === myKey ? `Your token ${tk.idx + 1}` : `Opponent token ${tk.idx + 1}`}"
+        ></button>
+      `;
+    });
+    overlay.innerHTML = initHtml;
+    existingBtns = overlay.querySelectorAll(".ludo-token-btn[data-tok-key]");
+  }
+
+  const btnByKey = new Map();
+  existingBtns.forEach((b) => btnByKey.set(b.dataset.tokKey, b));
+
+  allTokens.forEach((tk) => {
+    const grp = groups.get(tk.coordKey) || [tk];
+    const gPos = grp.indexOf(tk);
+    const [dx, dy] = grp.length > 1 ? (offsets[gPos + 1] || [0, 0]) : [0, 0];
+
+    const leftPct = ((tk.dispC + 0.5) / 15) * 100 + dx;
+    const topPct = ((tk.dispR + 0.5) / 15) * 100 + dy;
+    const playable = tk.pk === myKey && legalSet.has(tk.idx) && !ludoState.actionBusy;
+    const homeDone = tk.pos === 56;
+
+    const btn = btnByKey.get(`${tk.pk}_${tk.idx}`);
+    if (!btn) return;
+    btn.style.left = `${leftPct.toFixed(2)}%`;
+    btn.style.top = `${topPct.toFixed(2)}%`;
+    btn.classList.toggle("is-playable", playable);
+    btn.classList.toggle("is-home-done", homeDone);
+    if (playable) btn.removeAttribute("tabindex");
+    else btn.setAttribute("tabindex", "-1");
+  });
+}
+
+function animateTopBalanceCountUp(fromBal, toBal, durationMs = 700) {
+  const balEl = document.getElementById("ludoTopBalanceVal");
+  const pillEl = document.querySelector("#view-ludo .ludo-top-balance");
+  if (!balEl) return;
+
+  if (ludoState.balanceAnimRaf) {
+    cancelAnimationFrame(ludoState.balanceAnimRaf);
+    ludoState.balanceAnimRaf = 0;
+  }
+
+  ludoState.balanceAnimActive = true;
+  if (pillEl) pillEl.classList.add("is-coin-receiving");
+  const startTime = performance.now();
+
+  const step = (now) => {
+    const t = Math.min(1, (now - startTime) / Math.max(120, durationMs));
+    const eased = 1 - Math.pow(1 - t, 3);
+    const val = Math.round(fromBal + (toBal - fromBal) * eased);
+    balEl.textContent = Math.max(0, val).toLocaleString("en-US");
+    if (t < 1) {
+      ludoState.balanceAnimRaf = requestAnimationFrame(step);
+    } else {
+      ludoState.balanceAnimRaf = 0;
+      ludoState.balanceAnimActive = false;
+      setTimeout(() => pillEl?.classList.remove("is-coin-receiving"), 420);
+      updateTopBar();
+    }
+  };
+  ludoState.balanceAnimRaf = requestAnimationFrame(step);
+}
+
+function launchWinCoinFlightAnimation(m) {
+  const { state } = ctxRef;
+  const potEl = document.getElementById("ludoResultPot");
+  const targetBox = document.querySelector("#view-ludo .ludo-top-balance");
+  const balEl = document.getElementById("ludoTopBalanceVal");
+  if (!potEl || !targetBox || !balEl) return;
+
+  const winAmt = Math.max(0, Math.round(Number(m?.winAmount || 0)));
+  const currentProfileBal = Math.max(
+    0,
+    Math.round(Number(state.profile?.depositBalance || 0) + Number(state.profile?.winningBalance || 0))
+  );
+  const alreadyCredited = Boolean(m?.payoutClaimed || state.profile?.lastLudoClaimMatchId === m?.id);
+  const targetBal = alreadyCredited ? currentProfileBal : currentProfileBal + winAmt;
+  const fromBal = alreadyCredited ? Math.max(0, currentProfileBal - winAmt) : currentProfileBal;
+
+  if (alreadyCredited && fromBal < targetBal) {
+    balEl.textContent = fromBal.toLocaleString("en-US");
+  }
+
+  const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reducedMotion) {
+    animateTopBalanceCountUp(fromBal, targetBal, 350);
+    return;
+  }
+
+  document.getElementById("ludoCoinFlightLayer")?.remove();
+  const layer = document.createElement("div");
+  layer.id = "ludoCoinFlightLayer";
+  layer.className = "ludo-coin-flight-layer";
+  document.body.appendChild(layer);
+
+  const potRect = potEl.getBoundingClientRect();
+  const targetRect = targetBox.getBoundingClientRect();
+  const startX = potRect.left + potRect.width / 2;
+  const startY = potRect.top + potRect.height / 2;
+  const endX = targetRect.left + targetRect.width * 0.62;
+  const endY = targetRect.top + targetRect.height / 2;
+
+  const coinCount = 12;
+  const staggerMs = 52;
+  const flightMs = 680;
+  let maxFinishMs = 0;
+
+  for (let i = 0; i < coinCount; i++) {
+    const coin = document.createElement("span");
+    coin.className = "ludo-flying-coin";
+    coin.textContent = "৳";
+    const jitterX = (Math.random() - 0.5) * 44;
+    const jitterY = (Math.random() - 0.5) * 26;
+    const x0 = startX + jitterX;
+    const y0 = startY + jitterY;
+    const dx = endX - x0;
+    const dy = endY - y0;
+    const delay = 140 + i * staggerMs;
+    maxFinishMs = Math.max(maxFinishMs, delay + flightMs);
+
+    coin.style.left = `${x0}px`;
+    coin.style.top = `${y0}px`;
+    layer.appendChild(coin);
+
+    const midX = dx * 0.42 + (i % 2 === 0 ? -36 : 36);
+    const midY = dy * 0.36 - 48;
+
+    coin.animate(
+      [
+        { transform: "translate(-50%, -50%) scale(0.45) rotate(-18deg)", opacity: 0 },
+        { transform: "translate(-50%, -50%) scale(1.14) rotate(0deg)", opacity: 1, offset: 0.16 },
+        { transform: `translate(calc(-50% + ${midX}px), calc(-50% + ${midY}px)) scale(1.02) rotate(160deg)`, opacity: 1, offset: 0.55 },
+        { transform: `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px)) scale(0.32) rotate(320deg)`, opacity: 0 }
+      ],
+      {
+        duration: flightMs,
+        delay,
+        easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+        fill: "forwards"
+      }
+    );
+
+    if (i % 2 === 0) {
+      setTimeout(() => playLudoSfx("coin", { index: i }), delay + flightMs - 110);
+    }
+  }
+
+  setTimeout(() => {
+    potEl.classList.add("is-drained");
+    animateTopBalanceCountUp(fromBal, targetBal, Math.max(480, coinCount * staggerMs + 160));
+  }, 140 + flightMs - 160);
+
+  setTimeout(() => {
+    layer.remove();
+  }, maxFinishMs + 120);
+}
+
+export function renderLudoView() {
+  if (!ctxRef) return;
+  updateTopBar();
+  const stage = document.getElementById("ludoMainStage");
+  if (!stage) return;
+
+  const { state, helpers } = ctxRef;
+  const esc = getEsc();
+
+  if (ludoState.screen !== "playing") {
+    ludoState.boardHtmlCacheMatchId = "";
+  }
+  if (ludoState.screen !== "finished") {
+    ludoState.resultHtmlCacheMatchId = "";
+  }
+
+  if (ludoState.screen === "reconnecting") {
+    stage.innerHTML = `
+      <div class="ludo-reconnect-card">
+        <div class="ludo-spinner" aria-hidden="true"></div>
+        <h3 style="margin:0 0 6px;font-size:18px;color:var(--text-primary);">Reconnecting...</h3>
+        <p style="margin:0;font-size:13px;color:var(--text-secondary);">আপনার চলমান লুডু ম্যাচে পুনরায় সংযুক্ত করা হচ্ছে। অনুগ্রহ করে অপেক্ষা করুন...</p>
+      </div>
+    `;
+    return;
+  }
+
+  if (ludoState.screen === "matching") {
+    const tier = ludoState.searchingTier || ludoState.matchData || {};
+    const m = ludoState.matchData;
+    const isMatched = Boolean(m && m.status === "staking");
+    const amP1 = isMatched && m.p1Uid === state.user?.uid;
+    const oppName = isMatched ? (amP1 ? m.p2Name : m.p1Name) : "অপেক্ষমাণ...";
+    const oppPhoto = isMatched ? (amP1 ? m.p2Photo : m.p1Photo) : "";
+    const oppAvatarId = isMatched ? (amP1 ? m.p2AvatarId : m.p1AvatarId) : "initial";
+    const remSec = Math.max(0, Math.ceil((ludoState.queueExpiresAtMs - Date.now()) / 1000));
+
+    stage.innerHTML = `
+      <div class="ludo-matchmaking-card">
+        <div class="ludo-mm-tier-line">${esc(tier.name || tier.tierName || "Ludo")} · Bet ৳${Number(tier.betAmount || 0)} · Win ৳${Number(tier.winAmount || 0)}</div>
+        <div class="ludo-mm-vs-row">
+          <div class="ludo-mm-player">
+            <div class="ludo-mm-avatar">${renderMiniAvatar(state.profile || { name: "You" })}</div>
+            <span class="ludo-mm-pname">${esc(state.profile?.name || "You")}</span>
+          </div>
+
+          <div class="ludo-mm-countdown-ring${remSec <= 10 && !isMatched ? " is-urgent" : ""}">
+            <strong id="ludoMmCountdownSec" class="ludo-mm-countdown-sec">${isMatched ? "✓" : remSec}</strong>
+            <span class="ludo-mm-countdown-lbl">${isMatched ? "Match" : "sec"}</span>
+          </div>
+
+          <div class="ludo-mm-player">
+            <div class="ludo-mm-avatar${isMatched ? "" : " is-mystery"}">
+              ${isMatched ? renderMiniAvatar({ name: oppName, photoURL: oppPhoto, avatarId: oppAvatarId }) : "?"}
+            </div>
+            <span class="ludo-mm-pname">${esc(oppName)}</span>
+          </div>
+        </div>
+        <p class="ludo-mm-status-msg">
+          ${isMatched
+            ? `প্রতিপক্ষ পাওয়া গেছে! ৳${Number(tier.betAmount || 0)} বেট কেটে বোর্ড চালু হচ্ছে...`
+            : "একই টিয়ারে প্রতিপক্ষ খোঁজা হচ্ছে..."}
+        </p>
+        ${isMatched ? "" : `<button type="button" id="ludoCancelQueueBtn" class="btn btn-secondary btn-sm">বাতিল করুন</button>`}
+      </div>
+    `;
+    return;
+  }
+
+  if (ludoState.screen === "playing" && ludoState.matchData) {
+    const m = ludoState.matchData;
+    const amP1 = m.p1Uid === state.user?.uid;
+    const myKey = amP1 ? "p1" : "p2";
+    const oppKey = amP1 ? "p2" : "p1";
+    const isFlipped = !amP1;
+    const isMyTurn = m.turnUid === state.user?.uid;
+
+    const myName = amP1 ? m.p1Name : m.p2Name;
+    const myPhoto = amP1 ? m.p1Photo : m.p2Photo;
+    const myAvatarId = amP1 ? m.p1AvatarId : m.p2AvatarId;
+    const oppName = amP1 ? m.p2Name : m.p1Name;
+    const oppPhoto = amP1 ? m.p2Photo : m.p1Photo;
+    const oppAvatarId = amP1 ? m.p2AvatarId : m.p1AvatarId;
+
+    const myTokens = Array.isArray(m.tokens?.[myKey]) ? m.tokens[myKey] : [-1, -1, -1, -1];
+    const oppTokens = Array.isArray(m.tokens?.[oppKey]) ? m.tokens[oppKey] : [-1, -1, -1, -1];
+    const myHomeCount = myTokens.filter((v) => Number(v) === 56).length;
+    const oppHomeCount = oppTokens.filter((v) => Number(v) === 56).length;
+    const oppOffline = Date.now() - Number(m[`${oppKey}LastSeenMs`] || m.updatedAtMs || 0) > 18000;
+
+    if (ludoState.boardHtmlCacheMatchId !== m.id || !document.getElementById("ludoBoardGrid")) {
+      ludoState.boardHtmlCacheMatchId = m.id;
+      stage.innerHTML = `
+        <div class="ludo-arena-wrap">
+          <div class="ludo-match-strip">
+            <span class="ludo-match-strip-meta">${esc(m.tierName)} · Bet ৳${Number(m.betAmount || 0)}</span>
+            <span class="ludo-match-strip-meta">Win <strong>৳${Number(m.winAmount || 0)}</strong></span>
+          </div>
+
+          <!-- Opponent HUD -->
+          <div id="ludoOppHud" class="ludo-player-hud${!isMyTurn ? " is-turn" : ""}">
+            <div class="ludo-hud-left">
+              <div id="ludoOppAvatarRing" class="ludo-hud-avatar-wrap">
+                <div class="ludo-hud-avatar">${renderMiniAvatar({ name: oppName, photoURL: oppPhoto, avatarId: oppAvatarId })}</div>
+              </div>
+              <div class="ludo-hud-meta">
+                <strong class="ludo-hud-name">${esc(oppName)}</strong>
+                <span id="ludoOppPresence" class="ludo-hud-sub"></span>
+              </div>
+            </div>
+            <div class="ludo-hud-right">
+              <span id="ludoOppHomeCount" class="row-sub tabular" style="font-size:12px;"></span>
+              <span id="ludoOppTurnSec" class="ludo-turn-countdown"></span>
+            </div>
+          </div>
+
+          <!-- 15x15 Interactive Board -->
+          <div class="ludo-board-frame">
+            <div id="ludoBoardGrid" class="ludo-board-grid">
+              ${buildBoardStaticGridHtml(isFlipped)}
+            </div>
+          </div>
+
+          <!-- My HUD -->
+          <div id="ludoMyHud" class="ludo-player-hud${isMyTurn ? " is-turn" : ""}">
+            <div class="ludo-hud-left">
+              <div id="ludoMyAvatarRing" class="ludo-hud-avatar-wrap">
+                <div class="ludo-hud-avatar">${renderMiniAvatar({ name: myName, photoURL: myPhoto, avatarId: myAvatarId })}</div>
+              </div>
+              <div class="ludo-hud-meta">
+                <strong class="ludo-hud-name">${esc(myName)} (আপনি)</strong>
+                <span id="ludoMySubStatus" class="ludo-hud-sub"></span>
+              </div>
+            </div>
+            <div class="ludo-hud-right">
+              <span id="ludoMyHomeCount" class="row-sub tabular" style="font-size:12px;"></span>
+              <span id="ludoMyTurnSec" class="ludo-turn-countdown"></span>
+            </div>
+          </div>
+
+          <!-- Dice + Turn Guidance + Leave Button -->
+          <div class="ludo-dice-controls">
+            <button type="button" id="ludoDiceRollBtn" class="ludo-dice-btn">
+              <span id="ludoDiceCube" class="ludo-dice-cube"></span>
+              <span id="ludoDiceBtnLabel"></span>
+            </button>
+            <div id="ludoTurnHint" class="ludo-turn-hint"></div>
+            <button type="button" id="ludoLeaveMatchBtn" class="ludo-leave-match-btn">Leave</button>
+          </div>
+
+          <div id="ludoLeaveConfirmBox" class="card-surface hidden" style="border-color:rgba(239,68,68,0.5);margin-top:4px;">
+            <strong style="display:block;font-size:14px;color:#fca5a5;margin-bottom:4px;">ম্যাচ Leave করবেন?</strong>
+            <p class="row-sub" style="margin:0 0 10px;">এখন Leave করলে আপনি হেরে যাবেন, আপনার বেট ৳${Number(m.betAmount || 0)} কাটা থাকবে এবং প্রতিপক্ষ বিজয়ী হবে।</p>
+            <div class="admin-btn-row" style="justify-content:flex-end;">
+              <button type="button" id="ludoLeaveCancelBtn" class="btn btn-secondary btn-xs">খেলা চালিয়ে যান</button>
+              <button type="button" id="ludoLeaveConfirmBtn" class="btn btn-danger btn-xs">হ্যাঁ, Leave করুন</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // In-place smooth HUD & token state updates (zero board rebuild flicker)
+    document.getElementById("ludoOppHud")?.classList.toggle("is-turn", !isMyTurn);
+    document.getElementById("ludoMyHud")?.classList.toggle("is-turn", isMyTurn);
+    const oppPresEl = document.getElementById("ludoOppPresence");
+    if (oppPresEl) oppPresEl.textContent = oppOffline ? "নেটওয়ার্ক বিচ্ছিন্ন · টার্ন টাইমার চলছে" : "অনলাইন · খেলছেন";
+    const oppHomeEl = document.getElementById("ludoOppHomeCount");
+    if (oppHomeEl) oppHomeEl.textContent = `Home ${oppHomeCount}/4`;
+    const myHomeEl = document.getElementById("ludoMyHomeCount");
+    if (myHomeEl) myHomeEl.textContent = `Home ${myHomeCount}/4`;
+    const mySubEl = document.getElementById("ludoMySubStatus");
+    if (mySubEl) {
+      mySubEl.textContent = isMyTurn
+        ? (m.turnPhase === "roll" ? "আপনার চাল — ডাইস রোল করুন" : "টোকেন সিলেক্ট করুন")
+        : "প্রতিপক্ষের চাল চলছে";
+    }
+    const diceLblEl = document.getElementById("ludoDiceBtnLabel");
+    if (diceLblEl) {
+      diceLblEl.textContent = isMyTurn
+        ? (m.turnPhase === "roll" ? "Roll" : `Rolled ${Number(m.diceValue || 0)}`)
+        : "Wait";
+    }
+    const hintEl = document.getElementById("ludoTurnHint");
+    if (hintEl) {
+      hintEl.textContent = ludoState.lastTurnMsg || (isMyTurn ? "আপনার চাল।" : "প্রতিপক্ষের চালের অপেক্ষায়...");
+    }
+    document.getElementById("ludoLeaveConfirmBox")?.classList.toggle("hidden", !ludoState.leaveConfirmOpen);
+
+    renderDiceControlState();
+    renderTokensOnBoard(m, myKey, isFlipped);
+    return;
+  }
+
+  if (ludoState.screen === "finished" && ludoState.matchData) {
+    const m = ludoState.matchData;
+    const isWin = m.winnerUid === state.user?.uid;
+    const winnerName = m.winnerUid === m.p1Uid ? m.p1Name : m.p2Name;
+    const winnerPhoto = m.winnerUid === m.p1Uid ? m.p1Photo : m.p2Photo;
+    const winnerAvatarId = m.winnerUid === m.p1Uid ? m.p1AvatarId : m.p2AvatarId;
+    const reasonText = m.finishReason === "leave"
+      ? (isWin ? "প্রতিপক্ষ ম্যাচ থেকে Leave করায় আপনি জিতেছেন!" : "আপনি ম্যাচ থেকে Leave করেছেন।")
+      : (isWin ? "সব ৪টি টোকেন হোমে পৌঁছে দিয়ে আপনি জিতেছেন!" : `${winnerName} সব টোকেন হোমে পৌঁছে দিয়ে জিতেছে।`);
+    const payoutStatusText = isWin
+      ? (m.payoutClaimed ? "Winning Balance-এ যুক্ত হয়েছে ✓" : "Winning Balance-এ যুক্ত হচ্ছে...")
+      : "হারানো বেট ফেরতযোগ্য নয়।";
+
+    if (ludoState.resultHtmlCacheMatchId !== m.id || !document.getElementById("ludoResultCard")) {
+      ludoState.resultHtmlCacheMatchId = m.id;
+      stage.innerHTML = `
+        <div id="ludoResultCard" class="ludo-result-card ${isWin ? "is-win" : "is-lose"}">
+          <div class="ludo-result-headline ${isWin ? "is-win" : "is-lose"}" data-i18n-skip="true">
+            ${isWin ? "YOU WIN" : "YOU LOSE"}
+          </div>
+          <p class="ludo-result-sub">${isWin ? "অভিনন্দন! ম্যাচ বিজয়" : "পরবর্তী ম্যাচে আবার চেষ্টা করুন"}</p>
+
+          <div class="ludo-mm-avatar ludo-result-avatar${isWin ? " is-win" : " is-lose"}">
+            ${renderMiniAvatar({ name: winnerName, photoURL: winnerPhoto, avatarId: winnerAvatarId })}
+          </div>
+
+          <div id="ludoResultPot" class="ludo-result-pot ${isWin ? "is-win" : "is-lose"}">
+            <span class="ludo-result-pot-lbl">${isWin ? "Center Prize Pool" : "Match Entry"}</span>
+            <div class="ludo-result-amount tabular ${isWin ? "is-win" : "is-loss"}">
+              ${isWin ? `+৳${Number(m.winAmount || 0).toLocaleString("en-US")}` : `-৳${Number(m.betAmount || 0).toLocaleString("en-US")}`}
+            </div>
+          </div>
+
+          <p class="row-sub" style="margin:0 0 6px;">${esc(reasonText)}</p>
+          <p id="ludoResultPayoutStatus" class="row-sub" style="margin:0 0 16px;">${payoutStatusText}</p>
+          <button type="button" id="ludoBackToLobbyBtn" class="btn btn-primary btn-full">লুডু লবিতে ফিরুন</button>
+        </div>
+      `;
+
+      if (isWin && !ludoState.winFlightTriggeredMatchIds.has(m.id)) {
+        ludoState.winFlightTriggeredMatchIds.add(m.id);
+        playLudoSfx("win");
+        requestAnimationFrame(() => launchWinCoinFlightAnimation(m));
+      } else if (!isWin) {
+        playLudoSfx("lose");
+      }
+    } else {
+      const statusEl = document.getElementById("ludoResultPayoutStatus");
+      if (statusEl) statusEl.textContent = payoutStatusText;
+    }
+    return;
+  }
+
+  // Default: Lobby (Ordered Legend at top -> Newbie at bottom; opens scrolled to Newbie at bottom)
+  const ascendingTiers = getConfiguredLudoTiers(state.appConfig).filter((t) => t.active !== false);
+  const tiers = [...ascendingTiers].reverse();
+  const isEnabled = state.appConfig?.ludoEnabled !== false;
+  const commPct = getLudoCommissionPercent(state.appConfig);
+
+  if (state.activeView !== "ludo") {
+    ludoState.needsLobbyScrollToBottom = true;
+    return;
+  }
+
+  if (!isEnabled) {
+    stage.dataset.lobbySig = "disabled";
+    stage.innerHTML = `
+      <div class="diamond-unavailable-box" style="margin:auto 0;">
+        <h3>লুডু গেম সাময়িকভাবে বন্ধ আছে</h3>
+        <p>অ্যাডমিন সাময়িকভাবে লুডু ম্যাচ চালু বন্ধ রেখেছেন। কিছুক্ষণ পর আবার চেষ্টা করুন।</p>
+      </div>
+    `;
+    return;
+  }
+
+  const getTierThemeKey = (tier, idx, total) => {
+    const known = ["newbie", "rookie", "primary", "master", "epic", "lord", "king", "legend"];
+    const idLower = String(tier.id || "").toLowerCase();
+    const nameLower = String(tier.name || "").toLowerCase();
+    for (const k of known) {
+      if (idLower.includes(k) || nameLower.includes(k)) return k;
+    }
+    const fallbackOrder = [...known].reverse();
+    return fallbackOrder[Math.min(fallbackOrder.length - 1, Math.floor((idx / Math.max(1, total)) * fallbackOrder.length))];
+  };
+
+  const renderTakaStackSvg = () => `
+    <svg class="ludo-card-taka-svg" viewBox="0 0 64 56" fill="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="takaGoldTop" x1="10" y1="6" x2="54" y2="50" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#fef08a"/>
+          <stop offset="50%" stop-color="#f59e0b"/>
+          <stop offset="100%" stop-color="#b45309"/>
+        </linearGradient>
+        <linearGradient id="takaSideRim" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0%" stop-color="#92400e"/>
+          <stop offset="50%" stop-color="#fbbf24"/>
+          <stop offset="100%" stop-color="#78350f"/>
+        </linearGradient>
+      </defs>
+      <!-- Back stack -->
+      <ellipse cx="22" cy="42" rx="16" ry="6.5" fill="url(#takaSideRim)"/>
+      <path d="M6 36 v6 c0 3.6 7.2 6.5 16 6.5 s16-2.9 16-6.5 v-6 Z" fill="url(#takaSideRim)"/>
+      <ellipse cx="22" cy="36" rx="16" ry="6.5" fill="url(#takaGoldTop)" stroke="#fef3c7" stroke-width="0.9"/>
+      <path d="M6 29 v6 c0 3.6 7.2 6.5 16 6.5 s16-2.9 16-6.5 v-6 Z" fill="url(#takaSideRim)"/>
+      <ellipse cx="22" cy="29" rx="16" ry="6.5" fill="url(#takaGoldTop)" stroke="#fef3c7" stroke-width="0.9"/>
+      <path d="M6 22 v6 c0 3.6 7.2 6.5 16 6.5 s16-2.9 16-6.5 v-6 Z" fill="url(#takaSideRim)"/>
+      <ellipse cx="22" cy="22" rx="16" ry="6.5" fill="url(#takaGoldTop)" stroke="#fef3c7" stroke-width="0.9"/>
+      <path d="M6 15 v6 c0 3.6 7.2 6.5 16 6.5 s16-2.9 16-6.5 v-6 Z" fill="url(#takaSideRim)"/>
+      <ellipse cx="22" cy="15" rx="16" ry="6.5" fill="url(#takaGoldTop)" stroke="#fef3c7" stroke-width="1"/>
+      <!-- Front standing Taka coin -->
+      <circle cx="42" cy="34" r="15.5" fill="url(#takaSideRim)" stroke="#fef3c7" stroke-width="1.2"/>
+      <circle cx="42" cy="34" r="12.5" fill="url(#takaGoldTop)" stroke="#78350f" stroke-width="1"/>
+      <text x="42" y="39.5" text-anchor="middle" fill="#451a03" font-family="Outfit, sans-serif" font-size="16" font-weight="900">৳</text>
+    </svg>
+  `;
+
+  const lobbySig = `${commPct}|${JSON.stringify(tiers)}`;
+  if (stage.dataset.lobbySig !== lobbySig || !stage.querySelector(".ludo-tiers-tower")) {
+    stage.dataset.lobbySig = lobbySig;
+    stage.innerHTML = `
+      <div class="ludo-lobby-intro">
+        <div>
+          <h2 class="ludo-lobby-heading">1v1 Ludo Match Tiers</h2>
+          <p class="ludo-lobby-sub">নিচে টেনে উপরের বড় ম্যাচ দেখুন · যেকোনো কার্ডে ট্যাপ করুন</p>
+        </div>
+        <span class="ludo-lobby-fee tabular">ফি ${commPct}%</span>
+      </div>
+
+      <div class="ludo-tiers-tower">
+        ${tiers.length === 0 ? `<p class="empty-msg">কোনো সক্রিয় টিয়ার পাওয়া যায়নি।</p>` : tiers.map((t, idx) => {
+          const themeKey = getTierThemeKey(t, idx, tiers.length);
+          const betFmt = Number(t.betAmount).toLocaleString("en-US");
+          const winFmt = Number(t.winAmount).toLocaleString("en-US");
+          return `
+            <button type="button" class="ludo-tier-card is-tier-${esc(themeKey)}" data-ludo-tier-id="${esc(t.id)}">
+              <span class="ludo-tier-crest">
+                <span class="ludo-tier-crest-inner">${esc(t.name)}</span>
+              </span>
+              <div class="ludo-tier-face">
+                <span class="ludo-tier-corners" aria-hidden="true"></span>
+                <div class="ludo-tier-win-bar">
+                  <div class="ludo-tier-taka-art">${renderTakaStackSvg()}</div>
+                  <div class="ludo-tier-win-copy">
+                    <span class="ludo-tier-bar-lbl">Win</span>
+                    <strong class="ludo-tier-win-val tabular">৳${winFmt}</strong>
+                  </div>
+                </div>
+                <div class="ludo-tier-bet-bar">
+                  <span class="ludo-tier-bet-lbl">Bet</span>
+                  <strong class="ludo-tier-bet-val tabular">৳${betFmt}</strong>
+                </div>
+                <div class="ludo-tier-footer-strip">
+                  <span class="ludo-tier-rivet" aria-hidden="true"></span>
+                  <span class="ludo-tier-footer-txt">1v1 Real-Time · Instant</span>
+                  <span class="ludo-tier-rivet" aria-hidden="true"></span>
+                </div>
+              </div>
+            </button>
+          `;
+        }).join("")}
+      </div>
+    `;
+  }
+
+  if (ludoState.needsLobbyScrollToBottom && stage.clientHeight > 0) {
+    ludoState.needsLobbyScrollToBottom = false;
+    stage.scrollTop = stage.scrollHeight;
+    requestAnimationFrame(() => {
+      if (ludoState.screen === "lobby" && state.activeView === "ludo") {
+        stage.scrollTop = stage.scrollHeight;
+      }
+    });
+  }
+  void helpers;
+}
+
+export function initLudoModule(context) {
+  ctxRef = context;
+
+  const stage = document.getElementById("ludoMainStage");
+  const exitBtn = document.getElementById("ludoExitBackBtn");
+  const topProfile = document.getElementById("ludoTopProfile");
+  const ludoSection = document.getElementById("view-ludo");
+
+  ludoSection?.addEventListener("pointerdown", () => {
+    ensureLudoAudioCtx();
+  }, { passive: true });
+
+  // Card touch/pointer color-shift press feedback + desktop mouse drag-to-scroll
+  if (stage) {
+    let dragActive = false;
+    let dragStartY = 0;
+    let dragStartScroll = 0;
+    let didDragMove = false;
+    let pressStartY = 0;
+    let pressedCardEl = null;
+
+    const clearPressedCard = () => {
+      if (pressedCardEl) {
+        pressedCardEl.classList.remove("is-pressed");
+        pressedCardEl = null;
+      }
+    };
+
+    stage.addEventListener("pointerdown", (e) => {
+      const card = e.target.closest(".ludo-tier-card");
+      if (card) {
+        clearPressedCard();
+        pressStartY = e.clientY;
+        pressedCardEl = card;
+        card.classList.add("is-pressed");
+      }
+      if (e.pointerType !== "mouse" || e.button !== 0 || ludoState.screen !== "lobby") return;
+      dragActive = true;
+      didDragMove = false;
+      dragStartY = e.clientY;
+      dragStartScroll = stage.scrollTop;
+    });
+
+    window.addEventListener("pointermove", (e) => {
+      if (pressedCardEl && Math.abs(e.clientY - pressStartY) > 10) {
+        clearPressedCard();
+      }
+      if (!dragActive) return;
+      const dy = e.clientY - dragStartY;
+      if (Math.abs(dy) > 6) {
+        clearPressedCard();
+        didDragMove = true;
+        stage.classList.add("is-dragging-scroll");
+        stage.scrollTop = dragStartScroll - dy;
+      }
+    });
+
+    const endDrag = () => {
+      clearPressedCard();
+      if (!dragActive) return;
+      dragActive = false;
+      stage.classList.remove("is-dragging-scroll");
+      if (didDragMove) {
+        ludoState.suppressNextTapClick = true;
+        setTimeout(() => {
+          ludoState.suppressNextTapClick = false;
+        }, 80);
+      }
+    };
+    window.addEventListener("pointerup", endDrag);
+    window.addEventListener("pointercancel", endDrag);
+  }
+
+  topProfile?.addEventListener("click", () => {
+    playLudoSfx("tap");
+    if (!ctxRef.state.user) {
+      ctxRef.helpers.openAuthModal("login");
+    }
+  });
+
+  exitBtn?.addEventListener("click", () => {
+    playLudoSfx("tap");
+    if (ludoState.screen === "matching") {
+      cancelMatchmaking("ম্যাচমেকিং বাতিল করা হয়েছে।");
+      return;
+    }
+    if (ludoState.screen === "playing" && ludoState.matchData?.status === "active") {
+      ludoState.leaveConfirmOpen = true;
+      renderLudoView();
+      return;
+    }
+    if (ludoState.screen === "finished") {
+      startLobbyView();
+      return;
+    }
+    ludoState.needsLobbyScrollToBottom = true;
+    ctxRef.helpers.navigateTo("others");
+  });
+
+  stage?.addEventListener("click", (e) => {
+    if (ludoState.suppressNextTapClick) return;
+
+    const tierBtn = e.target.closest("[data-ludo-tier-id]");
+    if (tierBtn) {
+      playLudoSfx("select");
+      const tiers = getConfiguredLudoTiers(ctxRef.state.appConfig);
+      const found = tiers.find((t) => t.id === tierBtn.dataset.ludoTierId);
+      if (found) startTierMatchmaking(found);
+      return;
+    }
+
+    if (e.target.closest("#ludoCancelQueueBtn")) {
+      playLudoSfx("tap");
+      cancelMatchmaking("ম্যাচমেকিং বাতিল করা হয়েছে।");
+      return;
+    }
+
+    if (e.target.closest("#ludoDiceRollBtn")) {
+      handleDiceRoll();
+      return;
+    }
+
+    const tokenBtn = e.target.closest("[data-ludo-token-idx]");
+    if (tokenBtn && tokenBtn.dataset.ludoTokenIdx !== "") {
+      handleTokenMove(Number(tokenBtn.dataset.ludoTokenIdx));
+      return;
+    }
+
+    if (e.target.closest("#ludoLeaveMatchBtn")) {
+      playLudoSfx("tap");
+      ludoState.leaveConfirmOpen = true;
+      renderLudoView();
+      return;
+    }
+
+    if (e.target.closest("#ludoLeaveCancelBtn")) {
+      playLudoSfx("tap");
+      ludoState.leaveConfirmOpen = false;
+      renderLudoView();
+      return;
+    }
+
+    if (e.target.closest("#ludoLeaveConfirmBtn")) {
+      playLudoSfx("tap");
+      confirmLeaveActiveMatch();
+      return;
+    }
+
+    if (e.target.closest("#ludoBackToLobbyBtn")) {
+      playLudoSfx("tap");
+      startLobbyView();
+    }
+  });
+
+  window.addEventListener("online", () => {
+    if (ctxRef?.state?.user) {
+      checkAndResumeActiveLudoMatch();
+    }
+  });
+}

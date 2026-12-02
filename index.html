@@ -40,7 +40,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="BooyahDesk" />
   <link rel="manifest" href="./manifest.json" />
-  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link id="appFaviconSvg" rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="icon" type="image/png" sizes="192x192" href="./pwa-192x192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
 
@@ -145,7 +145,7 @@
   <!-- Maintenance Mode Screen -->
   <div id="maintenanceOverlay" class="maintenance-overlay hidden">
     <div class="maintenance-card">
-      <img src="./icon.svg" alt="BooyahDesk" class="maintenance-logo" />
+      <img id="maintenanceLogoImg" src="./icon.svg" alt="BooyahDesk" class="maintenance-logo" />
       <h2>BooyahDesk আপডেট চলছে</h2>
       <p id="maintenanceMessageText">সিস্টেম আরও উন্নত করার জন্য সাময়িক মেইনটেন্যান্স চলছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।</p>
       <button id="maintenanceAdminBtn" class="btn btn-secondary hidden" type="button">Admin Login</button>
@@ -156,8 +156,8 @@
   <header class="app-header">
     <div class="header-inner">
       <button type="button" class="brand-lockup" data-nav="home" aria-label="BooyahDesk Home">
-        <img src="./icon.svg" alt="BooyahDesk Logo" class="brand-icon" />
-        <span class="brand-name">BooyahDesk</span>
+        <img id="headerBrandLogo" src="./icon.svg" alt="BooyahDesk Logo" class="brand-icon" />
+        <span id="headerBrandName" class="brand-name" data-i18n-skip="true">BooyahDesk</span>
       </button>
 
       <div class="header-actions">
@@ -388,6 +388,10 @@
           <h2 id="matchesPageTitle" class="matches-page-title">সকল ম্যাচ</h2>
           <p id="matchesPageSubtitle" class="matches-page-sub">ফ্রি ফায়ার | কাস্টম রুম | রিয়েল-টাইম স্লট</p>
         </div>
+        <button type="button" class="subpage-brand-badge" data-nav="home" aria-label="BooyahDesk Home" data-i18n-skip="true">
+          <img src="./icon.svg" alt="BooyahDesk" class="subpage-brand-logo" />
+          <span class="subpage-brand-name">BooyahDesk</span>
+        </button>
       </div>
 
       <!-- 4-Segment Primary Switch -->
@@ -430,6 +434,10 @@
           <h2 class="matches-page-title">Top Players</h2>
           <p class="matches-page-sub">Ranked by total prize money won</p>
         </div>
+        <button type="button" class="subpage-brand-badge" data-nav="home" aria-label="BooyahDesk Home" data-i18n-skip="true">
+          <img src="./icon.svg" alt="BooyahDesk" class="subpage-brand-logo" />
+          <span class="subpage-brand-name">BooyahDesk</span>
+        </button>
       </div>
 
       <div class="segment-tabs lb-mode-tabs" role="tablist" aria-label="Leaderboard Period">
@@ -466,6 +474,10 @@
           <h2 class="matches-page-title">ওয়ালেট</h2>
           <p class="matches-page-sub">ডিপোজিট, উইথড্র ও ট্রানজেকশন হিস্ট্রি</p>
         </div>
+        <button type="button" class="subpage-brand-badge" data-nav="home" aria-label="BooyahDesk Home" data-i18n-skip="true">
+          <img src="./icon.svg" alt="BooyahDesk" class="subpage-brand-logo" />
+          <span class="subpage-brand-name">BooyahDesk</span>
+        </button>
       </div>
 
       <div id="walletGuestPrompt" class="guest-lock-card hidden">
@@ -668,7 +680,7 @@
         <div id="profileAdminCard" class="card-surface admin-entry-card hidden">
           <div>
             <h3 class="card-title">BooyahDesk অ্যাডমিন কন্ট্রোল</h3>
-            <p class="card-desc">শুধুমাত্র অনুমোদিত অ্যাডমিন (rakib.hassan.425326@gmail.com)-এর জন্য।</p>
+            <p class="card-desc">শুধুমাত্র অনুমোদিত অ্যাডমিন অ্যাকাউন্টের জন্য।</p>
           </div>
           <button type="button" class="btn btn-primary" data-nav="admin">Admin Panel খুলুন</button>
         </div>
@@ -824,7 +836,7 @@
         <button type="button" class="icon-btn back-btn" data-nav="home" aria-label="হোমে ফিরুন">&#10094;</button>
         <div class="matches-title-wrap">
           <h2 class="matches-page-title">Others</h2>
-          <p class="matches-page-sub">ডায়মন্ড টপ-আপ ও গেমিং প্রোডাক্ট শপ</p>
+          <p class="matches-page-sub">ডায়মন্ড টপ-আপ, গেমিং শপ ও ১v১ লুডু গেম</p>
         </div>
       </div>
 
@@ -868,7 +880,69 @@
           <strong class="others-card-title">Shop</strong>
           <span class="others-card-sub">Browse Products</span>
         </button>
+
+        <button type="button" id="openLudoCardBtn" class="others-feature-card others-card-ludo" data-nav="ludo">
+          <span class="others-card-glow" aria-hidden="true"></span>
+          <span class="others-card-icon" aria-hidden="true">
+            <svg viewBox="0 0 64 64" fill="none">
+              <rect x="8" y="8" width="48" height="48" rx="12" fill="#0f172a" stroke="#f59e0b" stroke-width="2"/>
+              <rect x="13" y="13" width="16" height="16" rx="4" fill="#ef4444"/>
+              <rect x="35" y="13" width="16" height="16" rx="4" fill="#10b981"/>
+              <rect x="13" y="35" width="16" height="16" rx="4" fill="#38bdf8"/>
+              <rect x="35" y="35" width="16" height="16" rx="4" fill="#f59e0b"/>
+              <circle cx="21" cy="21" r="3" fill="#ffffff"/>
+              <circle cx="43" cy="21" r="3" fill="#ffffff"/>
+              <circle cx="21" cy="43" r="3" fill="#ffffff"/>
+              <circle cx="43" cy="43" r="3" fill="#ffffff"/>
+              <rect x="26" y="26" width="12" height="12" rx="3" fill="#ffffff" stroke="#0f172a" stroke-width="1.5"/>
+              <circle cx="32" cy="32" r="2.2" fill="#ea580c"/>
+            </svg>
+          </span>
+          <div class="others-card-ludo-copy">
+            <strong class="others-card-title">Ludo</strong>
+            <span class="others-card-sub">1v1 Real-Time Cash Match</span>
+          </div>
+        </button>
       </div>
+    </section>
+
+    <!-- ==================== VIEW: LUDO 1v1 GAME ARENA ==================== -->
+    <section id="view-ludo" class="view-section ludo-shell-section">
+      <!-- Dedicated Ludo Top Bar: ONLY Profile + Balance (৳) -->
+      <header class="ludo-topbar">
+        <div id="ludoTopProfile" class="ludo-top-profile">
+          <div id="ludoTopAvatar" class="ludo-top-avatar">B</div>
+          <div class="ludo-top-user-meta">
+            <strong id="ludoTopName" class="ludo-top-name">Player</strong>
+          </div>
+        </div>
+        <div class="ludo-top-balance" aria-label="বর্তমান ব্যালেন্স">
+          <span class="ludo-taka-symbol">৳</span>
+          <strong id="ludoTopBalanceVal" class="tabular">0</strong>
+        </div>
+      </header>
+
+      <!-- Main Scrollable Ludo Area (Tiers / Matchmaking / Reconnecting / Board / Result) -->
+      <div id="ludoMainStage" class="ludo-main-stage"></div>
+
+      <!-- Dedicated Ludo Bottom Bar: Ludo Game + Exit / Back -->
+      <footer class="ludo-bottombar">
+        <div class="ludo-bottom-brand">
+          <span class="ludo-bottom-emblem" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <rect x="3" y="3" width="18" height="18" rx="4.5" fill="#182338" stroke="#f59e0b" stroke-width="1.8"/>
+              <circle cx="8.5" cy="8.5" r="1.6" fill="#ef4444"/>
+              <circle cx="15.5" cy="8.5" r="1.6" fill="#10b981"/>
+              <circle cx="8.5" cy="15.5" r="1.6" fill="#38bdf8"/>
+              <circle cx="15.5" cy="15.5" r="1.6" fill="#f59e0b"/>
+            </svg>
+          </span>
+          <strong class="ludo-bottom-title">Ludo Game</strong>
+        </div>
+        <button type="button" id="ludoExitBackBtn" class="btn btn-secondary btn-sm ludo-exit-btn">
+          <span>Exit / Back</span>
+        </button>
+      </footer>
     </section>
 
     <!-- ==================== VIEW: REFER & EARN (FinalZone BD Style) ==================== -->
@@ -1117,16 +1191,16 @@
 
       <div id="adminDeniedBox" class="guest-lock-card hidden">
         <h3>অনুমোদিত নয় (Access Denied)</h3>
-        <p>এই অ্যাডমিন প্যানেলটি শুধুমাত্র ভেরিফায়েড <strong>rakib.hassan.425326@gmail.com</strong> অ্যাকাউন্টের জন্য সংরক্ষিত।</p>
+        <p>এই অ্যাডমিন প্যানেলটি শুধুমাত্র অনুমোদিত অ্যাডমিন অ্যাকাউন্টের জন্য সংরক্ষিত।</p>
         <button type="button" class="btn btn-secondary" data-nav="home">হোমে ফিরে যান</button>
       </div>
 
       <!-- Passcode Gate -->
       <div id="adminPasscodeGate" class="guest-lock-card hidden">
         <h3>অ্যাডমিন প্যানেল আনলক করুন</h3>
-        <p>স্বাগতম <strong>rakib.hassan.425326@gmail.com</strong>! নিরাপত্তার জন্য অ্যাডমিন পাসকোড দিন।</p>
+        <p id="adminGateEmailPrompt">নিরাপত্তার জন্য অ্যাডমিন পাসওয়ার্ড দিন।</p>
         <form id="adminPasscodeForm" class="passcode-form">
-          <input id="adminPasscodeInput" type="password" inputmode="numeric" required placeholder="পাসকোড লিখুন" />
+          <input id="adminPasscodeInput" type="password" required autocomplete="current-password" placeholder="অ্যাডমিন পাসওয়ার্ড লিখুন" />
           <button type="submit" class="btn btn-primary">আনলক করুন</button>
         </form>
       </div>
@@ -1281,6 +1355,12 @@
             <input id="authUsernameInput" type="text" minlength="3" maxlength="32" autocomplete="username" placeholder="e.g. bd_sniper99 (letters, numbers, _ or -)" />
           </div>
 
+          <div class="form-group hidden" id="authPhoneGroup">
+            <label id="authPhoneLabel" for="authPhoneInput">মোবাইল নম্বর (১১ ডিজিট BD)</label>
+            <input id="authPhoneInput" type="tel" inputmode="numeric" maxlength="11" autocomplete="tel" placeholder="017XXXXXXXX" />
+            <small class="row-sub" style="display:block;margin-top:4px;font-size:11px;">একটি মোবাইল নম্বর কেবল একটি অ্যাকাউন্টেই একবার ব্যবহার করা যাবে।</small>
+          </div>
+
           <div class="form-group" id="authPasswordGroup">
             <label id="authPasswordLabel" for="authPasswordInput">পাসওয়ার্ড</label>
             <div class="password-input-wrap">
@@ -1303,6 +1383,39 @@
           </div>
 
           <button type="submit" id="authSubmitBtn" class="btn btn-primary btn-full">লগইন করুন</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2B. Verify Your Number Modal (For Google Sign-In / Unverified Number Accounts) -->
+  <div id="phoneVerifyModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="phoneVerifyModalTitle">
+    <div class="modal-card phone-verify-card">
+      <div class="modal-header">
+        <h3 id="phoneVerifyModalTitle">Verify Your Number</h3>
+        <button type="button" class="modal-close" data-close-modal="phoneVerifyModal" aria-label="বন্ধ করুন">&#10005;</button>
+      </div>
+      <div class="modal-body">
+        <div class="phone-verify-hero">
+          <div class="phone-verify-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 3v5c0 5-3.3 8.8-7 10-3.7-1.2-7-5-7-10V6l7-3z" />
+              <path stroke-linecap="round" stroke-linejoin="round" d="M9.5 12.2l1.8 1.8 3.5-3.8" />
+            </svg>
+          </div>
+          <div class="phone-verify-copy">
+            <strong>মোবাইল নম্বর ভেরিফাই করুন</strong>
+            <p>ওয়ালেট, ম্যাচ জয়েন ও সব লেনদেন চালু করতে আপনার ১১ ডিজিটের মোবাইল নম্বর দিন। একটি নম্বর কেবল একটি অ্যাকাউন্টেই ব্যবহারযোগ্য।</p>
+          </div>
+        </div>
+        <form id="phoneVerifyForm" class="stack-form">
+          <div class="form-group">
+            <label for="pvPhoneInput">মোবাইল নম্বর (১১ ডিজিট BD)</label>
+            <input id="pvPhoneInput" type="tel" inputmode="numeric" required maxlength="11" autocomplete="tel" placeholder="017XXXXXXXX" />
+          </div>
+          <p id="pvErrorMsg" class="pv-inline-error hidden"></p>
+          <button type="submit" id="pvSubmitBtn" class="btn btn-primary btn-full phone-verify-submit-btn">Verify Your Number</button>
+          <p class="pv-alt-hint">অথবা Profile → Edit Info অপশন থেকেও নম্বর ভেরিফাই করতে পারবেন।</p>
         </form>
       </div>
     </div>

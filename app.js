@@ -22,8 +22,6 @@ import {
 import {
   getFirestore,
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
   memoryLocalCache,
   collection,
   doc,
@@ -56,8 +54,20 @@ import {
   syncLangSwitchButtons,
   startLanguageObserver
 } from "./i18n.js";
+import {
+  DEFAULT_LUDO_COMMISSION_PERCENT,
+  DEFAULT_LUDO_TIERS,
+  buildLudoTierMap,
+  getConfiguredLudoTiers,
+  getLudoCommissionPercent,
+  cleanupLudoResources,
+  checkAndResumeActiveLudoMatch,
+  renderLudoView,
+  initLudoModule
+} from "./ludo.js";
 
-// Initialize Firebase with auto-detect long polling & resilient local cache
+// Initialize Firebase with classic XHR long-polling (useFetchStreams: false) + memoryLocalCache
+// Prevents 10s WebChannel/fetch-stream timeouts behind mobile ISPs/proxies and eliminates IndexedDB target-ID collisions
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const fsDbId = firebaseConfig.firestoreDatabaseId || undefined;
@@ -66,24 +76,14 @@ try {
   db = initializeFirestore(
     app,
     {
-      experimentalAutoDetectLongPolling: true,
-      localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+      experimentalForceLongPolling: true,
+      useFetchStreams: false,
+      localCache: memoryLocalCache()
     },
     fsDbId
   );
 } catch {
-  try {
-    db = initializeFirestore(
-      app,
-      {
-        experimentalAutoDetectLongPolling: true,
-        localCache: memoryLocalCache()
-      },
-      fsDbId
-    );
-  } catch {
-    db = fsDbId ? getFirestore(app, fsDbId) : getFirestore(app);
-  }
+  db = fsDbId ? getFirestore(app, fsDbId) : getFirestore(app);
 }
 const googleProvider = new GoogleAuthProvider();
 
@@ -119,13 +119,17 @@ async function getDocWithFallback(docRef, retries = 3) {
   throw lastErr;
 }
 
-// Validate Firestore connection on startup without redundant server roundtrip contention
-async function testFirestoreConnection() {
+// Validate Firestore connection on startup with single clean retry if initial stream stalls
+async function testFirestoreConnection(attempt = 0) {
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
   try {
     await getDocFromServer(doc(db, "app_config", "public"));
   } catch (err) {
     if (isOfflineFirestoreErr(err)) {
+      if (attempt < 1 && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+        await sleepMs(1500);
+        return testFirestoreConnection(attempt + 1);
+      }
       if (typeof navigator === "undefined" || navigator.onLine !== false) {
         console.warn("Firestore connection delayed on startup; operating with cache until connected.");
       }
@@ -134,9 +138,28 @@ async function testFirestoreConnection() {
 }
 testFirestoreConnection();
 
+let targetCollisionRecoveryTimer = null;
+
+function isTargetIdCollisionErr(err) {
+  const code = String(err?.code || "").toLowerCase();
+  const msg = String(err?.message || "").toLowerCase();
+  return code === "already-exists" || msg.includes("target id already exists");
+}
+
 function handleFirestoreError(error, operationType, path) {
   if (isOfflineFirestoreErr(error)) {
     console.warn(`Firestore offline retry (${operationType} ${path || ""}):`, error?.message || error);
+    return;
+  }
+  if (isTargetIdCollisionErr(error)) {
+    console.warn(`Firestore stream target collision (${operationType} ${path || ""}); recovering listeners.`);
+    if (!targetCollisionRecoveryTimer) {
+      targetCollisionRecoveryTimer = setTimeout(() => {
+        targetCollisionRecoveryTimer = null;
+        if (typeof attachPublicListeners === "function") attachPublicListeners();
+        if (state?.user && typeof attachUserListeners === "function") attachUserListeners(state.user);
+      }, 600);
+    }
     return;
   }
   const errInfo = {
@@ -164,6 +187,7 @@ function handleFirestoreError(error, operationType, path) {
 // ============================================================================
 const DEFAULT_APP_CONFIG = {
   brandName: BRAND_CONFIG.brandName,
+  appLogoUrl: "",
   maintenanceMode: false,
   maintenanceMessage: "সিস্টেম আরও উন্নত করার জন্য সাময়িক মেইনটেন্যান্স চলছে। কিছুক্ষণ পর আবার চেষ্টা করুন।",
   banners: [
@@ -357,6 +381,10 @@ const DEFAULT_APP_CONFIG = {
   topupEnabled: true,
   shopEnabled: true,
   customChallengeEnabled: true,
+  ludoEnabled: true,
+  ludoCommissionPercent: DEFAULT_LUDO_COMMISSION_PERCENT,
+  ludoTiers: structuredClone(DEFAULT_LUDO_TIERS),
+  ludoTierMap: buildLudoTierMap(DEFAULT_LUDO_TIERS),
   communityChatLogo: "",
   diamondPackages: [
     { id: "d115", name: "115 Diamonds", diamonds: 115, price: 85, badge: "Popular" },
@@ -492,7 +520,13 @@ const state = {
   user: null,
   profile: null,
   isAdmin: false,
+  isSuperAdmin: false,
+  rootRevoked: false,
+  rootStatusLoaded: false,
+  delegatedAdminRole: null,
+  adminRoles: [],
   adminUnlocked: false,
+  unlockedPassHash: "",
   adminPasscode: "2026",
   activeView: "home",
   rulesReturnView: "profile",
@@ -793,6 +827,16 @@ function formatFriendlyError(err, fallbackMsg = "", lang = getAppLang()) {
       ? "This username is already taken. Please choose another username."
       : "এই ইউজারনেমটি ইতিমধ্যেই অন্য কেউ ব্যবহার করছে। অনুগ্রহ করে অন্য একটি ইউজারনেম দিন।";
   }
+  if (rawMsg === "PHONE_TAKEN") {
+    return activeLang === "en"
+      ? "This mobile number is already linked to another account. Each number can only be used once."
+      : "এই মোবাইল নম্বরটি ইতিমধ্যেই অন্য একটি অ্যাকাউন্টে ব্যবহার করা হয়েছে। একটি নম্বর কেবল একটি অ্যাকাউন্টেই ব্যবহারযোগ্য।";
+  }
+  if (rawMsg === "INVALID_BD_PHONE") {
+    return activeLang === "en"
+      ? "Please enter a valid 11-digit Bangladeshi mobile number (e.g. 017XXXXXXXX)."
+      : "সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)।";
+  }
   if (!rawMsg) {
     const baseFallback = fallbackMsg || (activeLang === "en" ? "Something went wrong. Please try again." : "সমস্যা হয়েছে, অনুগ্রহ করে আবার চেষ্টা করুন।");
     return translateText(baseFallback, activeLang);
@@ -936,6 +980,214 @@ async function claimUsernameLock(rawOrClean, uid, oldUsername = "") {
   return { ok: true, username: norm.clean, lower: norm.lower };
 }
 
+function normalizeBdPhoneInput(raw) {
+  const bnToEn = { "০": "0", "১": "1", "২": "2", "৩": "3", "৪": "4", "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9" };
+  let cleaned = String(raw || "")
+    .trim()
+    .replace(/[০-৯]/g, (ch) => bnToEn[ch] || ch)
+    .replace(/[\s\-()]/g, "");
+  if (cleaned.startsWith("+88")) cleaned = cleaned.slice(3);
+  else if (cleaned.startsWith("8801") && cleaned.length === 13) cleaned = cleaned.slice(2);
+  if (!cleaned) return { valid: false, phone: "", empty: true };
+  if (!BD_PHONE_REGEX.test(cleaned)) return { valid: false, phone: cleaned, empty: false };
+  return { valid: true, phone: cleaned, empty: false };
+}
+
+function isUserPhoneVerified(profile = state.profile) {
+  if (!profile) return false;
+  const norm = normalizeBdPhoneInput(profile.phone || "");
+  return Boolean(profile.phoneVerified === true && norm.valid);
+}
+
+async function checkPhoneAvailability(rawPhone, excludeUid = "") {
+  const norm = normalizeBdPhoneInput(rawPhone);
+  if (!norm.valid) {
+    return { available: false, taken: false, valid: false, phone: norm.phone };
+  }
+  try {
+    const phoneRef = doc(db, "phone_numbers", norm.phone);
+    let snap = null;
+    try {
+      snap = await getDocFromServer(phoneRef);
+    } catch {
+      snap = await getDoc(phoneRef);
+    }
+    if (snap && snap.exists()) {
+      const ownerUid = String(snap.data()?.uid || "");
+      if (ownerUid && ownerUid !== excludeUid) {
+        return { available: false, taken: true, valid: true, phone: norm.phone };
+      }
+    }
+  } catch (err) {
+    if (!isOfflineFirestoreErr(err)) {
+      console.warn("Phone lock read check warning:", err?.code || err?.message);
+    }
+  }
+  return { available: true, taken: false, valid: true, phone: norm.phone };
+}
+
+async function claimPhoneNumberLock(rawPhone, uid, oldPhone = "") {
+  const norm = normalizeBdPhoneInput(rawPhone);
+  if (!norm.valid || !uid) {
+    throw new Error("INVALID_BD_PHONE");
+  }
+  const newRef = doc(db, "phone_numbers", norm.phone);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(newRef);
+    if (snap.exists()) {
+      const existingUid = String(snap.data()?.uid || "");
+      if (existingUid && existingUid !== uid) {
+        throw new Error("PHONE_TAKEN");
+      }
+    }
+    tx.set(newRef, {
+      uid,
+      phone: norm.phone,
+      updatedAtMs: Date.now()
+    });
+  });
+
+  const oldNorm = normalizeBdPhoneInput(oldPhone);
+  if (oldNorm.valid && oldNorm.phone !== norm.phone) {
+    try {
+      const oldRef = doc(db, "phone_numbers", oldNorm.phone);
+      const oldSnap = await getDoc(oldRef);
+      if (oldSnap.exists() && String(oldSnap.data()?.uid || "") === uid) {
+        await deleteDoc(oldRef);
+      }
+    } catch {
+      // Non-critical cleanup if previous lock doesn't exist
+    }
+  }
+  return { ok: true, phone: norm.phone };
+}
+
+let pendingPhoneVerifyAction = null;
+
+function openPhoneVerifyModal(onSuccess = null) {
+  if (!state.user || !state.profile) return openAuthModal("login");
+  if (isUserPhoneVerified(state.profile)) {
+    if (typeof onSuccess === "function") onSuccess();
+    return;
+  }
+  pendingPhoneVerifyAction = typeof onSuccess === "function" ? onSuccess : null;
+  const input = document.getElementById("pvPhoneInput");
+  const errEl = document.getElementById("pvErrorMsg");
+  const modalEl = document.getElementById("phoneVerifyModal");
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+  if (input) {
+    const existingNorm = normalizeBdPhoneInput(state.profile?.phone || "");
+    input.value = existingNorm.valid ? existingNorm.phone : "";
+  }
+  openModal("phoneVerifyModal");
+  if (modalEl) applyDomLanguage(modalEl, getAppLang());
+  setTimeout(() => input?.focus(), 60);
+}
+
+function requireVerifiedPhone(onVerifiedCallback = null) {
+  if (!state.user || !state.profile) {
+    openAuthModal("login");
+    return true;
+  }
+  if (!isUserPhoneVerified(state.profile)) {
+    openPhoneVerifyModal(onVerifiedCallback);
+    return true;
+  }
+  return false;
+}
+
+function setupPhoneVerifyModalHandlers() {
+  const form = document.getElementById("phoneVerifyForm");
+  if (!form || form.dataset.wired === "1") return;
+  form.dataset.wired = "1";
+
+  const modalEl = document.getElementById("phoneVerifyModal");
+  modalEl?.addEventListener("click", (e) => {
+    if (e.target === modalEl) closeModal("phoneVerifyModal");
+  });
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.user || !state.profile) return openAuthModal("login");
+    const lang = getAppLang();
+    if (isUserPhoneVerified(state.profile)) {
+      closeModal("phoneVerifyModal");
+      showToast(
+        t(
+          "ভেরিফাইড মোবাইল নম্বর পরিবর্তন করা যাবে না। জরুরি প্রয়োজনে অ্যাডমিনের সাথে যোগাযোগ করুন।",
+          "Verified mobile number cannot be changed. Please contact Admin if needed.",
+          lang
+        ),
+        "warning"
+      );
+      return;
+    }
+    const input = document.getElementById("pvPhoneInput");
+    const errEl = document.getElementById("pvErrorMsg");
+    const submitBtn = document.getElementById("pvSubmitBtn");
+    const showErr = (msg) => {
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.classList.remove("hidden");
+      }
+      showToast(msg, "error");
+    };
+
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+
+    const phoneNorm = normalizeBdPhoneInput(input?.value || "");
+    if (!phoneNorm.valid) {
+      input?.focus();
+      return showErr(
+        t(
+          "সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)।",
+          "Please enter a valid 11-digit Bangladeshi mobile number (e.g. 017XXXXXXXX).",
+          lang
+        )
+      );
+    }
+
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = t("যাচাই হচ্ছে...", "Verifying...", lang);
+    }
+    try {
+      await claimPhoneNumberLock(phoneNorm.phone, state.user.uid, state.profile.phone || "");
+      await updateDoc(doc(db, "users", state.user.uid), {
+        phone: phoneNorm.phone,
+        phoneVerified: true,
+        updatedAt: serverTimestamp()
+      });
+      state.profile = { ...state.profile, phone: phoneNorm.phone, phoneVerified: true };
+      closeModal("phoneVerifyModal");
+      renderProfileView();
+      showToast(t("মোবাইল নম্বর সফলভাবে ভেরিফাই হয়েছে!", "Mobile number verified successfully!", lang), "success");
+      const nextAct = pendingPhoneVerifyAction;
+      pendingPhoneVerifyAction = null;
+      if (typeof nextAct === "function") nextAct();
+    } catch (err) {
+      const msg = formatFriendlyError(
+        err,
+        t("নম্বর ভেরিফাই করা যায়নি। আবার চেষ্টা করুন।", "Could not verify number. Please try again.", lang),
+        lang
+      );
+      showErr(msg);
+      input?.focus();
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Verify Your Number";
+      }
+    }
+  });
+}
+
 function showToast(message, type = "info") {
   const container = document.getElementById("toastContainer");
   if (!container) return;
@@ -963,13 +1215,272 @@ async function copyText(text, label = "কপি করা হয়েছে!") {
   }
 }
 
-function isStrictAdminUser(user) {
+const ADMIN_PERMISSION_GROUPS = [
+  {
+    id: "full_control",
+    title: "অ্যাডমিন কন্ট্রোল (Full Control)",
+    items: [
+      {
+        key: "admin_control",
+        icon: "👑",
+        label: "অ্যাডমিন কন্ট্রোল (Full Control)",
+        desc: "সর্বোচ্চ ক্ষমতা: সব সেকশন, পাসকোড ও যেকোনো অ্যাডমিন ইমেইল এডিট/ডিলিট"
+      }
+    ]
+  },
+  {
+    id: "tournament",
+    title: "টুর্নামেন্ট ও ম্যাচ কন্ট্রোল",
+    items: [
+      { key: "categories", icon: "🗂️", label: "ক্যাটাগরি", desc: "গেম ক্যাটাগরি যোগ, এডিট ও অর্ডার" },
+      { key: "matches", icon: "🎮", label: "ম্যাচ ও রেজাল্ট", desc: "ম্যাচ তৈরি, Room ID, রেজাল্ট ও রিফান্ড" },
+      { key: "challenges", icon: "⚔️", label: "কাস্টম চ্যালেঞ্জ", desc: "1v1/2v2/4v4 প্রুফ রিভিউ ও পেমেন্ট" },
+      { key: "disputes", icon: "🚨", label: "ডিসপিউট ও রিপোর্ট", desc: "চিটিং ও নিয়ম ভঙ্গের অভিযোগ সমাধান" },
+      { key: "rules", icon: "📜", label: "Rules কন্ট্রোল", desc: "Create Match ও গেম রুলস এডিট" },
+      { key: "create_settings", icon: "⚡", label: "Create / তৈরী সেটিং", desc: "কাস্টম চ্যালেঞ্জ সিস্টেম On/Off" },
+      { key: "ludo_settings", icon: "🎲", label: "লুডু গেম সেটিং", desc: "টিয়ার, বেট, উইন ও কমিশন % নিয়ন্ত্রণ" }
+    ]
+  },
+  {
+    id: "wallet",
+    title: "ওয়ালেট, পেমেন্ট ও অর্ডার",
+    items: [
+      { key: "deposits", icon: "💳", label: "ডিপোজিট", desc: "ডিপোজিট রিকোয়েস্ট Approve / Reject" },
+      { key: "withdrawals", icon: "💸", label: "উইথড্র", desc: "উইথড্র পেমেন্ট ও অটো রিফান্ড" },
+      { key: "topups", icon: "💎", label: "টপ-আপ ও শপ অর্ডার", desc: "ডায়মন্ড ও শপ অর্ডার ডেলিভারি" },
+      { key: "payment", icon: "🏦", label: "পেমেন্ট ও লিমিট", desc: "bKash, Nagad, Rocket ও সময়সীমা" },
+      { key: "topup_settings", icon: "🛍️", label: "টপ-আপ ও শপ সেটিং", desc: "ডায়মন্ড প্যাক ও শপ প্রোডাক্ট" },
+      { key: "users", icon: "👥", label: "ইউজার ম্যানেজমেন্ট", desc: "ইউজার তথ্য, ব্যালেন্স যোগ ও Ban/Unban" }
+    ]
+  },
+  {
+    id: "content",
+    title: "অ্যাপ কনটেন্ট, সেটিংস ও তথ্য",
+    items: [
+      { key: "overview", icon: "📊", label: "ড্যাশবোর্ড ও ব্রডকাস্ট", desc: "লাইভ আয়-ব্যয় ও ব্রডকাস্ট মেসেজ" },
+      { key: "content", icon: "🖼️", label: "স্লাইডার ও নোটিশ", desc: "নোটিশ বার, পপআপ ও ব্যানার স্লাইডার" },
+      { key: "settings", icon: "⚙️", label: "সেটিংস ও প্রোমো", desc: "অ্যাপ লোগো, রেফার, ডেইলি বোনাস, স্পিন ও প্রোমো" },
+      { key: "community_chat", icon: "💬", label: "কমিউনিটি চ্যাট", desc: "চ্যাট লোগো পরিবর্তন ও মেসেজ ডিলিট" },
+      { key: "quests", icon: "🎯", label: "মিশন ও টাস্ক", desc: "ডেইলি ও সাপ্তাহিক মিশন নিয়ন্ত্রণ" },
+      { key: "faqs", icon: "❓", label: "প্রশ্ন ও উত্তর (FAQ)", desc: "হোম FAQ প্রশ্নোত্তর যোগ ও এডিট" },
+      { key: "guides", icon: "📘", label: "FULL GUIDE", desc: "টিউটোরিয়াল ও গাইড ম্যানেজমেন্ট" },
+      { key: "support", icon: "🎧", label: "Support ও সোশ্যাল", desc: "অফিসিয়াল সাপোর্ট চ্যানেল ও লিংক" },
+      { key: "privacy_policy", icon: "🔒", label: "Privacy Policy", desc: "নীতিমালা ও শর্তাবলী এডিটর" },
+      { key: "developer_info", icon: "💻", label: "Developer Info", desc: "ABOUT → Developer Info কাস্টমাইজ" }
+    ]
+  },
+  {
+    id: "quick",
+    title: "দ্রুত কন্ট্রোল ও সুইচ",
+    items: [
+      { key: "quick_controls", icon: "🎛️", label: "দ্রুত কন্ট্রোল সুইচ", desc: "হাব থেকে মেইনটেন্যান্স ও ডেইলি বোনাস টগল" }
+    ]
+  }
+];
+
+const ADMIN_ALL_PERMISSION_KEYS = ADMIN_PERMISSION_GROUPS.flatMap((g) => g.items.map((it) => it.key));
+
+const ADMIN_PERMISSION_META = Object.fromEntries(
+  ADMIN_PERMISSION_GROUPS.flatMap((g) => g.items.map((it) => [it.key, it]))
+);
+
+const ADMIN_PAGE_PERMISSION_MAP = {
+  admin_access: "__super_admin__",
+  overview: "overview",
+  categories: "categories",
+  category_form: "categories",
+  matches: "matches",
+  matches_cat: "matches",
+  match_form: "matches",
+  match_room: "matches",
+  match_result: "matches",
+  match_preview: "matches",
+  match_roster: "matches",
+  challenges: "challenges",
+  challenge_room: "challenges",
+  challenge_ban_refund: "challenges",
+  disputes: "disputes",
+  rules: "rules",
+  rule_create_match: "rules",
+  rule_form: "rules",
+  create_settings: "create_settings",
+  ludo_settings: "ludo_settings",
+  deposits: "deposits",
+  deposit_reject: "deposits",
+  withdrawals: "withdrawals",
+  topups: "topups",
+  payment: "payment",
+  topup_settings: "topup_settings",
+  topup_packages: "topup_settings",
+  topup_package_add: "topup_settings",
+  shop_products: "topup_settings",
+  shop_product_add: "topup_settings",
+  users: "users",
+  user_inspect: "users",
+  user_add_balance: "users",
+  content: "content",
+  content_notice: "content",
+  content_popup: "content",
+  content_popup_form: "content",
+  content_banner: "content",
+  content_banner_form: "content",
+  settings: "settings",
+  settings_logo: "settings",
+  settings_general: "settings",
+  settings_daily_bonus: "settings",
+  settings_spin: "settings",
+  settings_promo: "settings",
+  settings_passcode: "__super_admin__",
+  community_chat: "community_chat",
+  quests: "quests",
+  quest_add: "quests",
+  faqs: "faqs",
+  faq_add: "faqs",
+  guides: "guides",
+  guide_add: "guides",
+  support: "support",
+  privacy_policy: "privacy_policy",
+  developer_info: "developer_info",
+  image_preview: "__any_admin__",
+  text_preview: "__any_admin__",
+  dev_preview: "__any_admin__"
+};
+
+function normalizeAdminEmailKey(email) {
+  return String(email || "").trim().toLowerCase();
+}
+
+function generateRolePassSalt() {
+  const bytes = new Uint8Array(12);
+  if (typeof window !== "undefined" && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function hashRolePasscode(passcode, salt) {
+  const raw = `${String(salt || "")}::${String(passcode || "")}`;
+  if (typeof window !== "undefined" && window.crypto?.subtle) {
+    const enc = new TextEncoder().encode(raw);
+    const buf = await window.crypto.subtle.digest("SHA-256", enc);
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  let h1 = 0x811c9dc5;
+  let h2 = 0xdeadbeef;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193);
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b);
+  }
+  return (
+    (h1 >>> 0).toString(16).padStart(8, "0") +
+    (h2 >>> 0).toString(16).padStart(8, "0")
+  ).repeat(4);
+}
+
+function isRootAdminEmail(user = state.user) {
   return Boolean(
     user &&
     user.email &&
-    user.email.toLowerCase() === BRAND_CONFIG.adminEmail.toLowerCase() &&
+    normalizeAdminEmailKey(user.email) === normalizeAdminEmailKey(BRAND_CONFIG.adminEmail) &&
     user.emailVerified === true
   );
+}
+
+function isActiveRootOwner(user = state.user) {
+  return Boolean(
+    isRootAdminEmail(user) &&
+    state.rootStatusLoaded === true &&
+    state.rootRevoked !== true &&
+    !state.delegatedAdminRole
+  );
+}
+
+function isStrictSuperAdminUser(user) {
+  return isRootAdminEmail(user);
+}
+
+function isStrictAdminUser(user) {
+  return isActiveRootOwner(user);
+}
+
+function getDelegatedGrantedList(role) {
+  if (!role || role.active !== true) return [];
+  if (Array.isArray(role.grantedList) && role.grantedList.length) {
+    return role.grantedList.filter((k) => ADMIN_ALL_PERMISSION_KEYS.includes(k));
+  }
+  if (role.permissions && typeof role.permissions === "object") {
+    return ADMIN_ALL_PERMISSION_KEYS.filter((k) => role.permissions[k] === true);
+  }
+  return [];
+}
+
+function syncComputedAdminState(user = state.user) {
+  const isRootActive = isActiveRootOwner(user);
+  if (isRootActive) {
+    state.isSuperAdmin = true;
+    state.isAdmin = true;
+    return true;
+  }
+
+  const emailKey = normalizeAdminEmailKey(user?.email || "");
+  const role = state.delegatedAdminRole;
+  const granted = getDelegatedGrantedList(role);
+  const hasDelegated = Boolean(
+    user &&
+    emailKey &&
+    user.emailVerified === true &&
+    role &&
+    role.active === true &&
+    normalizeAdminEmailKey(role.email) === emailKey &&
+    granted.length > 0
+  );
+  state.isSuperAdmin = hasDelegated && granted.includes("admin_control");
+  state.isAdmin = hasDelegated;
+  if (!hasDelegated) {
+    state.adminUnlocked = false;
+    state.unlockedPassHash = "";
+    state.adminPageStack = [];
+    document.body.classList.remove("admin-fullscreen-active");
+  }
+  return hasDelegated;
+}
+
+function hasAdminPermission(permKey) {
+  if (state.isSuperAdmin) return true;
+  if (!state.isAdmin || !state.delegatedAdminRole || state.delegatedAdminRole.active !== true) return false;
+  const granted = getDelegatedGrantedList(state.delegatedAdminRole);
+  return granted.includes("admin_control") || granted.includes(permKey);
+}
+
+function hasAnyAdminPermission(keys = []) {
+  if (state.isSuperAdmin) return true;
+  return Array.isArray(keys) && keys.some((k) => hasAdminPermission(k));
+}
+
+function canAccessAdminPage(pageType) {
+  const req = ADMIN_PAGE_PERMISSION_MAP[pageType];
+  if (!req) return state.isSuperAdmin;
+  if (req === "__super_admin__") return state.isSuperAdmin;
+  if (req === "__any_admin__") return state.isAdmin;
+  return hasAdminPermission(req);
+}
+
+function countRemainingFullControlAdmins(excludeEmailKey = "") {
+  const excl = normalizeAdminEmailKey(excludeEmailKey);
+  const rootEmail = normalizeAdminEmailKey(BRAND_CONFIG.adminEmail);
+  const roles = Array.isArray(state.adminRoles) ? state.adminRoles : [];
+  let count = roles.filter((r) => {
+    const em = normalizeAdminEmailKey(r.email);
+    return em !== excl && r.active === true && getDelegatedGrantedList(r).includes("admin_control");
+  }).length;
+  const rootManagedInRoles = roles.some((r) => normalizeAdminEmailKey(r.email) === rootEmail);
+  if (!state.rootRevoked && !rootManagedInRoles && rootEmail !== excl) {
+    count += 1;
+  }
+  return count;
 }
 
 function formatDateTimeBD(ms) {
@@ -1380,6 +1891,10 @@ const VIEW_SEO_META = {
     title: "Privacy Policy | BooyahDesk",
     desc: "BooyahDesk Privacy Policy — how we collect, use, protect, and manage your account and tournament data."
   },
+  ludo: {
+    title: "Ludo Game – 1v1 Cash Match | BooyahDesk",
+    desc: "রিয়েল-টাইম 1v1 লুডু ম্যাচ খেলুন এবং সরাসরি Winning Balance-এ টাকা জিতুন।"
+  },
   admin: {
     title: "অ্যাডমিন কন্ট্রোল প্যানেল | BooyahDesk",
     desc: "BooyahDesk ম্যাচ, ওয়ালেট, স্পিন এবং ইউজার ম্যানেজমেন্ট ড্যাশবোর্ড।"
@@ -1416,6 +1931,11 @@ function navigateTo(view) {
     showToast("শুধুমাত্র অনুমোদিত অ্যাডমিন প্রবেশ করতে পারবেন।", "error");
     return;
   }
+  const phoneGatedViews = ["wallet", "matches", "match-details", "challenges", "topup", "shop", "ludo"];
+  if (phoneGatedViews.includes(view) && state.user && state.profile && !isUserPhoneVerified(state.profile)) {
+    openPhoneVerifyModal(() => navigateTo(view));
+    return;
+  }
   const prevView = state.activeView;
   if (prevView === "community-chat" && view !== "community-chat") {
     cleanupCommunityChatResources();
@@ -1440,6 +1960,9 @@ function navigateTo(view) {
   });
   window.scrollTo({ top: 0, behavior: "smooth" });
   renderAll();
+  if (view === "ludo" && state.user) {
+    checkAndResumeActiveLudoMatch();
+  }
 }
 
 function syncBodyModalOpenState() {
@@ -1826,19 +2349,17 @@ function setupPWA() {
   }
 
   const offlineBanner = document.getElementById("offlineBanner");
+  let wasOffline = typeof navigator !== "undefined" && navigator.onLine === false;
   const syncOnline = () => {
-    offlineBanner?.classList.toggle("hidden", navigator.onLine);
-    if (navigator.onLine) {
+    const isNowOnline = typeof navigator === "undefined" || navigator.onLine !== false;
+    offlineBanner?.classList.toggle("hidden", isNowOnline);
+    if (isNowOnline && wasOffline) {
       enableNetwork(db).catch(() => {});
     }
+    wasOffline = !isNowOnline;
   };
   window.addEventListener("online", syncOnline);
   window.addEventListener("offline", syncOnline);
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && navigator.onLine) {
-      enableNetwork(db).catch(() => {});
-    }
-  });
   syncOnline();
 
   const installBtn = document.getElementById("pwaInstallBtn");
@@ -1965,7 +2486,20 @@ function attachPublicListeners() {
           createMatchRules: {
             ...DEFAULT_APP_CONFIG.createMatchRules,
             ...(raw.createMatchRules || {})
-          }
+          },
+          ludoEnabled: raw.ludoEnabled !== undefined ? Boolean(raw.ludoEnabled) : DEFAULT_APP_CONFIG.ludoEnabled,
+          ludoCommissionPercent:
+            raw.ludoCommissionPercent !== undefined && Number.isFinite(Number(raw.ludoCommissionPercent))
+              ? Math.min(50, Math.max(0, Number(raw.ludoCommissionPercent)))
+              : DEFAULT_APP_CONFIG.ludoCommissionPercent,
+          ludoTiers:
+            Array.isArray(raw.ludoTiers) && raw.ludoTiers.length
+              ? raw.ludoTiers
+              : structuredClone(DEFAULT_APP_CONFIG.ludoTiers),
+          ludoTierMap:
+            raw.ludoTierMap && typeof raw.ludoTierMap === "object" && Object.keys(raw.ludoTierMap).length
+              ? raw.ludoTierMap
+              : buildLudoTierMap(Array.isArray(raw.ludoTiers) && raw.ludoTiers.length ? raw.ludoTiers : DEFAULT_APP_CONFIG.ludoTiers)
         };
       } else {
         state.appConfig = structuredClone(DEFAULT_APP_CONFIG);
@@ -1982,6 +2516,7 @@ function attachPublicListeners() {
       renderChallengesView();
       renderRulesView();
       renderPrivacyPolicyView();
+      renderLudoView();
       renderAdminView(false);
       maybeShowAnnouncementPopup();
     },
@@ -2008,6 +2543,7 @@ function attachPublicListeners() {
         .map((d) => ({ id: d.id, ...d.data() }))
         .sort((a, b) => (a.startTime || 0) - (b.startTime || 0));
       autoSyncExpiredMatchesToLive();
+      if (state.isAdmin) sweepExpiredCompletedMatches();
       renderHomeCategories();
       renderMatchesView();
       renderLeaderboardView();
@@ -2062,6 +2598,7 @@ function attachPublicListeners() {
     (snap) => {
       state.customChallenges = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       if (state.isAdmin) sweepExpiredSettledChallenges();
+      if (state.user) sweepExpiredOpenChallenges();
       renderChallengesView();
       renderLeaderboardView();
       renderAdminView();
@@ -2073,7 +2610,7 @@ function attachPublicListeners() {
 }
 
 async function seedDefaultsIfAdmin(user) {
-  if (!isStrictAdminUser(user)) return;
+  if (!state.isSuperAdmin || !user) return;
   try {
     const cfgRef = doc(db, "app_config", "public");
     const cfgSnap = await getDoc(cfgRef);
@@ -2207,6 +2744,16 @@ async function ensureUserProfile(user, extraMeta = null, pendingRefCode = "") {
           if (claimed) updates.username = normMetaU.clean;
         }
       }
+      if (resolvedMeta.phone && !isUserPhoneVerified(state.profile)) {
+        const normMetaP = normalizeBdPhoneInput(resolvedMeta.phone);
+        if (normMetaP.valid) {
+          const claimedP = await claimPhoneNumberLock(normMetaP.phone, user.uid, state.profile.phone || "").then(() => true).catch(() => false);
+          if (claimedP) {
+            updates.phone = normMetaP.phone;
+            updates.phoneVerified = true;
+          }
+        }
+      }
       if (Object.keys(updates).length) {
         await updateDoc(doc(db, "users", user.uid), { ...updates, updatedAt: serverTimestamp() }).catch(() => {});
         await setDoc(doc(db, "leaderboard", user.uid), {
@@ -2256,6 +2803,20 @@ async function ensureUserProfile(user, extraMeta = null, pendingRefCode = "") {
         await claimUsernameLock(defaultHandle, user.uid).catch(() => {});
       }
 
+      const requestedPhoneNorm = normalizeBdPhoneInput(resolvedMeta?.phone || "");
+      let verifiedPhone = "";
+      let phoneVerifiedFlag = false;
+      let phoneRaceConflict = false;
+      if (requestedPhoneNorm.valid) {
+        try {
+          await claimPhoneNumberLock(requestedPhoneNorm.phone, user.uid);
+          verifiedPhone = requestedPhoneNorm.phone;
+          phoneVerifiedFlag = true;
+        } catch {
+          phoneRaceConflict = true;
+        }
+      }
+
       const firstName = metaFirst || displayName.split(" ")[0] || "";
       const lastName = metaLast || displayName.split(" ").slice(1).join(" ") || "";
       const referralCode = `BD${numericId}`;
@@ -2270,7 +2831,8 @@ async function ensureUserProfile(user, extraMeta = null, pendingRefCode = "") {
         username: cleanUsername,
         ign: "",
         gameUid: "",
-        phone: "",
+        phone: verifiedPhone,
+        phoneVerified: phoneVerifiedFlag,
         photoURL: user.photoURL || "",
         coverUrl: "./hero-arena.jpg",
         avatarId: "initial",
@@ -2318,6 +2880,9 @@ async function ensureUserProfile(user, extraMeta = null, pendingRefCode = "") {
       if (assignedFallbackDueToRace) {
         showToast("আপনার দেওয়া ইউজারনেমটি ঠিক একই মুহূর্তে অন্য কেউ নিয়ে নেওয়ায় অস্থায়ী ইউজারনেম সেট করা হয়েছে—প্রোফাইল থেকে পরিবর্তন করতে পারবেন।", "warning");
       }
+      if (phoneRaceConflict) {
+        showToast("আপনার দেওয়া মোবাইল নম্বরটি অন্য অ্যাকাউন্টে ব্যবহৃত হওয়ায় নম্বরটি ভেরিফাই করা যায়নি। অনুগ্রহ করে নতুন নম্বর দিন।", "warning");
+      }
 
       const codeToApply = (pendingRefCode || resolvedMeta?.refCode || localStorage.getItem("bd_pending_ref") || "").trim().toUpperCase();
       if (codeToApply) {
@@ -2336,6 +2901,9 @@ async function ensureUserProfile(user, extraMeta = null, pendingRefCode = "") {
           claimUsernameLock(curNorm.clean, user.uid).catch(() => {});
         }
       }
+      if (d && d.phoneVerified === true && BD_PHONE_REGEX.test(String(d.phone || "").trim())) {
+        claimPhoneNumberLock(d.phone, user.uid).catch(() => {});
+      }
       if (d && d.banned === false && d.emailVerified !== Boolean(user.emailVerified)) {
         await updateDoc(userRef, {
           emailVerified: Boolean(user.emailVerified),
@@ -2353,9 +2921,13 @@ async function ensureUserProfile(user, extraMeta = null, pendingRefCode = "") {
   return task;
 }
 
+let didInitialLudoResumeCheckForUid = "";
+
 function detachUserListeners() {
   cleanupCommunityChatResources();
   cleanupChallengeChatResources();
+  cleanupLudoResources();
+  didInitialLudoResumeCheckForUid = "";
   state.userUnsubs.forEach((u) => u());
   state.userUnsubs = [];
   state.adminUnsubs.forEach((u) => u());
@@ -2376,7 +2948,14 @@ function detachUserListeners() {
   state.adminTopups = [];
   state.adminDisputes = [];
   state.adminUsers = [];
+  state.adminRoles = [];
+  state.delegatedAdminRole = null;
+  state.rootRevoked = false;
+  state.rootStatusLoaded = false;
+  state.isSuperAdmin = false;
+  state.isAdmin = false;
   state.adminUnlocked = false;
+  state.unlockedPassHash = "";
   state.adminPageStack = [];
   document.body.classList.remove("admin-fullscreen-active");
 }
@@ -2387,6 +2966,7 @@ function attachUserListeners(user) {
   if (preservedProfile) {
     state.profile = preservedProfile;
   }
+  syncComputedAdminState(user);
   let refListenerCode = "";
   let refUnsub = null;
   let lastKnownDepositBal = null;
@@ -2436,6 +3016,12 @@ function attachUserListeners(user) {
         }
         syncUserToLeaderboard(user, nextProfile);
         renderAll();
+        if (didInitialLudoResumeCheckForUid !== user.uid) {
+          didInitialLudoResumeCheckForUid = user.uid;
+          if (state.activeView !== "admin") {
+            checkAndResumeActiveLudoMatch();
+          }
+        }
       } else if (!snap.metadata?.fromCache) {
         ensureUserProfile(user).catch(() => {});
       }
@@ -2501,6 +3087,7 @@ function attachUserListeners(user) {
         }
       }
       state.deposits = list;
+      sweepUserExpiredRecords();
       renderWalletHistory();
       renderHomeQuests();
     },
@@ -2514,6 +3101,7 @@ function attachUserListeners(user) {
       state.withdrawals = snap.docs
         .map((d) => ({ id: d.id, ...d.data() }))
         .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+      sweepUserExpiredRecords();
       renderWalletLimits();
       renderWalletHistory();
     },
@@ -2527,6 +3115,7 @@ function attachUserListeners(user) {
       state.transactions = snap.docs
         .map((d) => ({ id: d.id, ...d.data() }))
         .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+      sweepUserExpiredRecords();
       renderWalletHistory();
     },
     (err) => handleFirestoreError(err, "list", "transactions")
@@ -2617,6 +3206,95 @@ function attachUserListeners(user) {
 
   state.userUnsubs.push(uProf, uReg, uQuests, uDep, uWd, uTx, uNotifPersonal, uNotifAll, uTopups);
 
+  // Real-time Admin Role & Root Revocation Listeners (for all verified email accounts)
+  const userEmailKey = normalizeAdminEmailKey(user.email || "");
+  const isRootUser = isRootAdminEmail(user);
+  let rootDefaultsSeeded = false;
+
+  const handleRealtimeRoleStateUpdate = () => {
+    const prevIsAdmin = state.isAdmin;
+    const prevIsSuper = state.isSuperAdmin;
+    const prevPermSig = getDelegatedGrantedList(state.delegatedAdminRole).slice().sort().join(",");
+
+    syncComputedAdminState(user);
+
+    const nextPermSig = getDelegatedGrantedList(state.delegatedAdminRole).slice().sort().join(",");
+    const nextPassHash = state.delegatedAdminRole?.passHash || "";
+
+    if (
+      state.isAdmin &&
+      state.adminUnlocked &&
+      !isActiveRootOwner(user) &&
+      state.unlockedPassHash &&
+      nextPassHash &&
+      state.unlockedPassHash !== nextPassHash
+    ) {
+      state.adminUnlocked = false;
+      state.unlockedPassHash = "";
+      state.adminPageStack = [];
+      showToast("আপনার অ্যাডমিন পাসওয়ার্ড পরিবর্তন করা হয়েছে—নতুন পাসওয়ার্ড দিয়ে লগইন করুন।", "warning");
+    }
+
+    if (state.isAdmin) {
+      if (!prevIsAdmin || prevIsSuper !== state.isSuperAdmin || prevPermSig !== nextPermSig) {
+        attachAdminListeners();
+      }
+      if (state.isSuperAdmin && !rootDefaultsSeeded) {
+        rootDefaultsSeeded = true;
+        seedDefaultsIfAdmin(user).catch(() => {});
+      }
+      if (state.activeView === "admin" && Array.isArray(state.adminPageStack) && state.adminPageStack.length > 0) {
+        const top = state.adminPageStack[state.adminPageStack.length - 1];
+        if (!canAccessAdminPage(top.type)) {
+          state.adminPageStack = [];
+          showToast("এই সেকশনের অ্যাক্সেস সরিয়ে নেওয়া হয়েছে।", "warning");
+        }
+      }
+    } else {
+      state.adminUnsubs.forEach((u) => u());
+      state.adminUnsubs = [];
+      if (prevIsAdmin && state.activeView === "admin") {
+        showToast("আপনার অ্যাডমিন অ্যাক্সেস বন্ধ বা প্রত্যাহার করা হয়েছে।", "warning");
+        navigateTo("profile");
+      }
+    }
+    renderAll();
+  };
+
+  if (isRootUser) {
+    const uRootStatus = onSnapshot(
+      doc(db, "admin_secrets", "root_status"),
+      (snap) => {
+        state.rootStatusLoaded = true;
+        state.rootRevoked = snap.exists() && snap.data()?.rootRevoked === true;
+        handleRealtimeRoleStateUpdate();
+      },
+      () => {
+        state.rootStatusLoaded = true;
+        handleRealtimeRoleStateUpdate();
+      }
+    );
+    state.userUnsubs.push(uRootStatus);
+  } else {
+    state.rootStatusLoaded = true;
+    state.rootRevoked = false;
+  }
+
+  if (userEmailKey && user.emailVerified === true) {
+    const uMyRole = onSnapshot(
+      doc(db, "admin_roles", userEmailKey),
+      (snap) => {
+        state.delegatedAdminRole = snap.exists() ? { id: snap.id, ...snap.data() } : null;
+        handleRealtimeRoleStateUpdate();
+      },
+      () => {
+        state.delegatedAdminRole = null;
+        handleRealtimeRoleStateUpdate();
+      }
+    );
+    state.userUnsubs.push(uMyRole);
+  }
+
   if (state.isAdmin) {
     attachAdminListeners();
   }
@@ -2632,169 +3310,630 @@ function attachAdminListeners() {
   let admWdReady = false;
   const seenAdmWdIds = new Set();
 
-  const uAdmDep = onSnapshot(
-    collection(db, "deposits"),
-    (snap) => {
-      const list = snap.docs
-        .map((d) => ({ id: d.id, ...d.data() }))
-        .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
-      if (!admDepReady) {
-        list.forEach((d) => seenAdmDepIds.add(d.id));
-        admDepReady = true;
-      } else {
-        const freshDeps = list.filter((d) => !seenAdmDepIds.has(d.id) && d.status === "pending");
-        list.forEach((d) => seenAdmDepIds.add(d.id));
-        if (freshDeps.length) {
-          playUiSound("notify");
-          freshDeps.slice(0, 2).forEach((d) => {
-            const msg = `${d.userName || "প্লেয়ার"} ৳${d.amount} (${String(d.method || "").toUpperCase()}) ডিপোজিট পাঠিয়েছেন। TrxID: ${d.trxId || ""}`;
-            showToast(`নতুন ডিপোজিট রিকোয়েস্ট: ৳${d.amount}`, "info");
-            showMatchPushNotification("নতুন ডিপোজিট রিকোয়েস্ট!", msg, `adm-dep-${d.id}`);
-          });
+  if (hasAnyAdminPermission(["deposits", "overview"])) {
+    const uAdmDep = onSnapshot(
+      collection(db, "deposits"),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+        if (!admDepReady) {
+          list.forEach((d) => seenAdmDepIds.add(d.id));
+          admDepReady = true;
+        } else {
+          const freshDeps = list.filter((d) => !seenAdmDepIds.has(d.id) && d.status === "pending");
+          list.forEach((d) => seenAdmDepIds.add(d.id));
+          if (freshDeps.length) {
+            playUiSound("notify");
+            freshDeps.slice(0, 2).forEach((d) => {
+              const msg = `${d.userName || "প্লেয়ার"} ৳${d.amount} (${String(d.method || "").toUpperCase()}) ডিপোজিট পাঠিয়েছেন। TrxID: ${d.trxId || ""}`;
+              showToast(`নতুন ডিপোজিট রিকোয়েস্ট: ৳${d.amount}`, "info");
+              showMatchPushNotification("নতুন ডিপোজিট রিকোয়েস্ট!", msg, `adm-dep-${d.id}`);
+            });
+          }
         }
-      }
-      state.adminDeposits = list;
-      renderAdminView();
-    },
-    (err) => handleFirestoreError(err, "list", "deposits")
-  );
+        state.adminDeposits = list;
+        sweepAdminExpiredFinancialRecords();
+        renderAdminView();
+      },
+      (err) => handleFirestoreError(err, "list", "deposits")
+    );
+    state.adminUnsubs.push(uAdmDep);
+  } else {
+    state.adminDeposits = [];
+  }
 
-  const uAdmWd = onSnapshot(
-    collection(db, "withdrawals"),
-    (snap) => {
-      const list = snap.docs
-        .map((d) => ({ id: d.id, ...d.data() }))
-        .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
-      if (!admWdReady) {
-        list.forEach((w) => seenAdmWdIds.add(w.id));
-        admWdReady = true;
-      } else {
-        const freshWds = list.filter((w) => !seenAdmWdIds.has(w.id) && w.status === "pending");
-        list.forEach((w) => seenAdmWdIds.add(w.id));
-        if (freshWds.length) {
-          playUiSound("notify");
-          freshWds.slice(0, 2).forEach((w) => {
-            const msg = `${w.userName || "প্লেয়ার"} ৳${w.amount} (${String(w.method || "").toUpperCase()} - ${w.phone || ""}) উইথড্র চেয়েছেন।`;
-            showToast(`নতুন উইথড্র রিকোয়েস্ট: ৳${w.amount}`, "warning");
-            showMatchPushNotification("নতুন উইথড্র রিকোয়েস্ট!", msg, `adm-wd-${w.id}`);
-          });
+  if (hasAnyAdminPermission(["withdrawals", "overview"])) {
+    const uAdmWd = onSnapshot(
+      collection(db, "withdrawals"),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+        if (!admWdReady) {
+          list.forEach((w) => seenAdmWdIds.add(w.id));
+          admWdReady = true;
+        } else {
+          const freshWds = list.filter((w) => !seenAdmWdIds.has(w.id) && w.status === "pending");
+          list.forEach((w) => seenAdmWdIds.add(w.id));
+          if (freshWds.length) {
+            playUiSound("notify");
+            freshWds.slice(0, 2).forEach((w) => {
+              const msg = `${w.userName || "প্লেয়ার"} ৳${w.amount} (${String(w.method || "").toUpperCase()} - ${w.phone || ""}) উইথড্র চেয়েছেন।`;
+              showToast(`নতুন উইথড্র রিকোয়েস্ট: ৳${w.amount}`, "warning");
+              showMatchPushNotification("নতুন উইথড্র রিকোয়েস্ট!", msg, `adm-wd-${w.id}`);
+            });
+          }
         }
-      }
-      state.adminWithdrawals = list;
-      renderAdminView();
-    },
-    (err) => handleFirestoreError(err, "list", "withdrawals")
-  );
+        state.adminWithdrawals = list;
+        sweepAdminExpiredFinancialRecords();
+        renderAdminView();
+      },
+      (err) => handleFirestoreError(err, "list", "withdrawals")
+    );
+    state.adminUnsubs.push(uAdmWd);
+  } else {
+    state.adminWithdrawals = [];
+  }
 
-  const uAdmTopups = onSnapshot(
-    collection(db, "topup_orders"),
-    (snap) => {
-      state.adminTopups = snap.docs
-        .map((d) => ({ id: d.id, ...d.data() }))
-        .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
-      renderAdminView();
-    },
-    (err) => handleFirestoreError(err, "list", "topup_orders")
-  );
+  if (hasAnyAdminPermission(["topups", "overview"])) {
+    const uAdmTopups = onSnapshot(
+      collection(db, "topup_orders"),
+      (snap) => {
+        state.adminTopups = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+        renderAdminView();
+      },
+      (err) => handleFirestoreError(err, "list", "topup_orders")
+    );
+    state.adminUnsubs.push(uAdmTopups);
+  } else {
+    state.adminTopups = [];
+  }
 
-  const uAdmDisputes = onSnapshot(
-    collection(db, "disputes"),
-    (snap) => {
-      state.adminDisputes = snap.docs
-        .map((d) => ({ id: d.id, ...d.data() }))
-        .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
-      renderAdminView();
-    },
-    (err) => handleFirestoreError(err, "list", "disputes")
-  );
+  if (hasAdminPermission("disputes")) {
+    const uAdmDisputes = onSnapshot(
+      collection(db, "disputes"),
+      (snap) => {
+        state.adminDisputes = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+        renderAdminView();
+      },
+      (err) => handleFirestoreError(err, "list", "disputes")
+    );
+    state.adminUnsubs.push(uAdmDisputes);
+  } else {
+    state.adminDisputes = [];
+  }
 
-  const uAdmUsers = onSnapshot(
-    collection(db, "users"),
-    (snap) => {
-      state.adminUsers = snap.docs
-        .map((d) => ({ id: d.id, ...d.data() }))
-        .sort((a, b) => (a.numericId || 0) - (b.numericId || 0));
-      renderAdminView();
-    },
-    (err) => handleFirestoreError(err, "list", "users")
-  );
+  if (hasAnyAdminPermission(["users", "deposits", "withdrawals", "topups", "disputes", "matches", "challenges", "overview"])) {
+    const uAdmUsers = onSnapshot(
+      collection(db, "users"),
+      (snap) => {
+        state.adminUsers = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (a.numericId || 0) - (b.numericId || 0));
+        renderAdminView();
+      },
+      (err) => handleFirestoreError(err, "list", "users")
+    );
+    state.adminUnsubs.push(uAdmUsers);
+  } else {
+    state.adminUsers = [];
+  }
 
-  const uAdmPromos = onSnapshot(
-    collection(db, "promo_codes"),
-    (snap) => {
-      state.promoCodes = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      renderAdminView();
-    },
-    (err) => handleFirestoreError(err, "list", "promo_codes")
-  );
+  if (hasAdminPermission("settings")) {
+    const uAdmPromos = onSnapshot(
+      collection(db, "promo_codes"),
+      (snap) => {
+        state.promoCodes = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        renderAdminView();
+      },
+      (err) => handleFirestoreError(err, "list", "promo_codes")
+    );
+    state.adminUnsubs.push(uAdmPromos);
+  } else {
+    state.promoCodes = [];
+  }
 
-  const uSecret = onSnapshot(
-    doc(db, "admin_secrets", "config"),
-    (snap) => {
-      if (snap.exists()) {
-        state.adminPasscode = snap.data().passcode || "2026";
-      }
-    },
-    (err) => handleFirestoreError(err, "get", "admin_secrets/config")
-  );
-
-  let admChProofReady = false;
-  const seenAdmChProofKeys = new Set();
-  const uAdmChallenges = onSnapshot(
-    query(collection(db, "custom_challenges"), orderBy("createdAtMs", "desc"), limit(120)),
-    (snap) => {
-      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      const makeProofKey = (c) =>
-        `${c.id}_${Number(c.creatorProof?.submittedAtMs || 0)}_${Number(c.opponentProof?.submittedAtMs || 0)}`;
-      if (!admChProofReady) {
-        list
-          .filter((c) => c.status === "proof_submitted")
-          .forEach((c) => seenAdmChProofKeys.add(makeProofKey(c)));
-        admChProofReady = true;
-      } else {
-        const freshCompleted = list.filter(
-          (c) => c.status === "proof_submitted" && !seenAdmChProofKeys.has(makeProofKey(c))
-        );
-        list
-          .filter((c) => c.status === "proof_submitted")
-          .forEach((c) => seenAdmChProofKeys.add(makeProofKey(c)));
-        if (freshCompleted.length) {
-          playUiSound("notify");
-          freshCompleted.slice(0, 2).forEach((c) => {
-            const msg = `${c.title} (${c.mode}) — ${c.creatorIgn || "Creator"} vs ${c.opponentIgn || "Opponent"} ফলাফল/সমস্যা প্রমাণ পাঠিয়েছে।`;
-            showToast(`নতুন কাস্টম চ্যালেঞ্জ Completed মেসেজ!`, "info");
-            showMatchPushNotification("নতুন কাস্টম চ্যালেঞ্জ প্রমাণ!", msg, `adm-ch-${c.id}-${Date.now()}`);
-          });
+  if (state.isSuperAdmin) {
+    const uSecret = onSnapshot(
+      doc(db, "admin_secrets", "config"),
+      (snap) => {
+        if (snap.exists()) {
+          state.adminPasscode = snap.data().passcode || "2026";
         }
-      }
-      sweepExpiredSettledChallenges();
-    },
-    () => {}
-  );
+      },
+      (err) => handleFirestoreError(err, "get", "admin_secrets/config")
+    );
+    const uAdmRoles = onSnapshot(
+      collection(db, "admin_roles"),
+      (snap) => {
+        state.adminRoles = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (b.updatedAtMs || b.createdAtMs || 0) - (a.updatedAtMs || a.createdAtMs || 0));
+        if (state.activeView === "admin") {
+          const topType = state.adminPageStack?.[state.adminPageStack.length - 1]?.type || "hub";
+          if (topType === "hub") {
+            renderAdminView();
+          } else if (topType === "admin_access" && typeof refreshAdminRolesListDom === "function") {
+            refreshAdminRolesListDom();
+          }
+        }
+      },
+      (err) => handleFirestoreError(err, "list", "admin_roles")
+    );
+    state.adminUnsubs.push(uSecret, uAdmRoles);
+  } else {
+    state.adminRoles = [];
+  }
 
-  state.adminUnsubs.push(uAdmDep, uAdmWd, uAdmTopups, uAdmDisputes, uAdmUsers, uAdmPromos, uSecret, uAdmChallenges);
+  if (hasAdminPermission("challenges")) {
+    let admChProofReady = false;
+    const seenAdmChProofKeys = new Set();
+    const uAdmChallenges = onSnapshot(
+      query(collection(db, "custom_challenges"), orderBy("createdAtMs", "desc"), limit(120)),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        const makeProofKey = (c) =>
+          `${c.id}_${Number(c.creatorProof?.submittedAtMs || 0)}_${Number(c.opponentProof?.submittedAtMs || 0)}`;
+        if (!admChProofReady) {
+          list
+            .filter((c) => c.status === "proof_submitted")
+            .forEach((c) => seenAdmChProofKeys.add(makeProofKey(c)));
+          admChProofReady = true;
+        } else {
+          const freshCompleted = list.filter(
+            (c) => c.status === "proof_submitted" && !seenAdmChProofKeys.has(makeProofKey(c))
+          );
+          list
+            .filter((c) => c.status === "proof_submitted")
+            .forEach((c) => seenAdmChProofKeys.add(makeProofKey(c)));
+          if (freshCompleted.length) {
+            playUiSound("notify");
+            freshCompleted.slice(0, 2).forEach((c) => {
+              const msg = `${c.title} (${c.mode}) — ${c.creatorIgn || "Creator"} vs ${c.opponentIgn || "Opponent"} ফলাফল/সমস্যা প্রমাণ পাঠিয়েছে।`;
+              showToast(`নতুন কাস্টম চ্যালেঞ্জ Completed মেসেজ!`, "info");
+              showMatchPushNotification("নতুন কাস্টম চ্যালেঞ্জ প্রমাণ!", msg, `adm-ch-${c.id}-${Date.now()}`);
+            });
+          }
+        }
+        sweepExpiredSettledChallenges();
+      },
+      () => {}
+    );
+    state.adminUnsubs.push(uAdmChallenges);
+  }
+
+  setTimeout(() => {
+    if (!state.isAdmin) return;
+    sweepAdminExpiredCommunityChat();
+    sweepExpiredCompletedMatches();
+    sweepExpiredSettledChallenges();
+  }, 2500);
+}
+
+const RETENTION_24H_MS = 24 * 60 * 60 * 1000;
+const RETENTION_7D_MS = 7 * 24 * 60 * 60 * 1000;
+const CHALLENGE_SETTLED_RETENTION_MS = 10 * 60 * 1000;
+const CHALLENGE_PUBLIC_WINDOW_MS = 5 * 60 * 1000;
+const CHALLENGE_REPUBLISH_GRACE_MS = 1 * 60 * 1000;
+
+function formatChallengeCountdownMmSs(remainingMs) {
+  const totalSec = Math.max(0, Math.ceil(Number(remainingMs || 0) / 1000));
+  const mm = Math.floor(totalSec / 60);
+  const ss = totalSec % 60;
+  return `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+}
+
+function getChallengeTiming(c, nowMs = Date.now()) {
+  if (!c || c.status !== "open" || (c.opponentUid && c.opponentUid !== "")) {
+    return {
+      phase: "inactive",
+      remainingMs: 0,
+      expiresAt: 0,
+      graceExpiresAt: 0,
+      republishCount: Number(c?.republishCount || 0)
+    };
+  }
+  const republishCount = Number(c.republishCount || 0);
+  const pubAt = Number(c.publishedAtMs || c.createdAtMs || 0) || nowMs;
+  const expiresAt = Number(c.expiresAtMs || pubAt + CHALLENGE_PUBLIC_WINDOW_MS);
+  const graceExpiresAt =
+    republishCount >= 1
+      ? expiresAt
+      : Number(c.graceExpiresAtMs || expiresAt + CHALLENGE_REPUBLISH_GRACE_MS);
+
+  if (nowMs < expiresAt) {
+    return {
+      phase: "public",
+      remainingMs: expiresAt - nowMs,
+      expiresAt,
+      graceExpiresAt,
+      republishCount
+    };
+  }
+  if (republishCount === 0 && nowMs < graceExpiresAt) {
+    return {
+      phase: "grace",
+      remainingMs: graceExpiresAt - nowMs,
+      expiresAt,
+      graceExpiresAt,
+      republishCount
+    };
+  }
+  return {
+    phase: "expired",
+    remainingMs: 0,
+    expiresAt,
+    graceExpiresAt,
+    republishCount
+  };
+}
+
+function getRetentionDocTimeMs(item) {
+  if (!item) return 0;
+  const rawMs = Number(item.createdAtMs || item.processedAtMs || 0);
+  if (rawMs > 0) return rawMs;
+  if (item.createdAt && typeof item.createdAt.toMillis === "function") return item.createdAt.toMillis();
+  if (item.processedAt && typeof item.processedAt.toMillis === "function") return item.processedAt.toMillis();
+  return 0;
+}
+
+function getTxRetentionMs(txItem) {
+  const txType = String(txItem?.type || "").toLowerCase();
+  const txId = String(txItem?.id || "");
+  if (
+    txType === "deposit" ||
+    txType === "withdraw" ||
+    txType === "topup" ||
+    (txType === "refund" && txId.startsWith("tx_wdref_"))
+  ) {
+    return RETENTION_7D_MS;
+  }
+  return RETENTION_24H_MS;
+}
+
+function isTxExpired(txItem, nowMs = Date.now()) {
+  const ts = getRetentionDocTimeMs(txItem);
+  return ts > 0 && nowMs - ts >= getTxRetentionMs(txItem);
+}
+
+function isDepositOrWithdrawExpired(item, nowMs = Date.now()) {
+  if (!item || item.status === "pending") return false;
+  const ts = getRetentionDocTimeMs(item);
+  return ts > 0 && nowMs - ts >= RETENTION_7D_MS;
+}
+
+function isMatchExpiredCompleted(m, nowMs = Date.now()) {
+  if (!m || m.status !== "completed") return false;
+  const doneAt =
+    Number(m.completedAtMs || 0) ||
+    (m.updatedAt && typeof m.updatedAt.toMillis === "function" ? m.updatedAt.toMillis() : 0) ||
+    Number(m.startTime || 0);
+  return doneAt > 0 && nowMs - doneAt >= RETENTION_24H_MS;
 }
 
 const autoDeletedChallengeIds = new Set();
-function sweepExpiredSettledChallenges() {
-  if (!state.isAdmin) return;
+const autoDeletedMatchIds = new Set();
+const autoDeletedCommunityMsgIds = new Set();
+const autoDeletedChallengeChatKeys = new Set();
+const autoDeletedUserDocKeys = new Set();
+
+async function sweepExpiredSettledChallenges() {
+  if (!hasAdminPermission("challenges")) return;
   const now = Date.now();
-  const tenMinMs = 10 * 60 * 1000;
-  (state.customChallenges || []).forEach((c) => {
-    if (c.status !== "completed" && c.status !== "cancelled") return;
-    const resolvedAt = Number(c.resolvedAtMs || c.completedAtMs || 0);
-    if (!resolvedAt || now - resolvedAt < tenMinMs) return;
-    if (autoDeletedChallengeIds.has(c.id)) return;
+  for (const c of state.customChallenges || []) {
+    if (c.status !== "completed" && c.status !== "cancelled") continue;
+    const resolvedAt =
+      Number(c.resolvedAtMs || c.completedAtMs || 0) ||
+      (c.updatedAt && typeof c.updatedAt.toMillis === "function" ? c.updatedAt.toMillis() : 0) ||
+      Number(c.createdAtMs || 0);
+    if (!resolvedAt || now - resolvedAt < CHALLENGE_SETTLED_RETENTION_MS) continue;
+    if (autoDeletedChallengeIds.has(c.id)) continue;
     autoDeletedChallengeIds.add(c.id);
-    deleteDoc(doc(db, "custom_challenges", c.id)).catch(() => {
+    try {
+      await deleteDoc(doc(db, "custom_challenges", c.id, "private", "room")).catch(() => {});
+      const chatSnap = await getDocs(collection(db, "custom_challenges", c.id, "chat")).catch(() => null);
+      if (chatSnap && !chatSnap.empty) {
+        const docs = chatSnap.docs;
+        for (let i = 0; i < docs.length; i += 400) {
+          const batch = writeBatch(db);
+          docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+          await batch.commit().catch(() => {});
+        }
+      }
+      await deleteDoc(doc(db, "custom_challenges", c.id));
+    } catch {
       autoDeletedChallengeIds.delete(c.id);
+    }
+  }
+}
+
+async function sweepExpiredCompletedMatches() {
+  if (!hasAdminPermission("matches")) return;
+  const now = Date.now();
+  for (const m of state.matches || []) {
+    if (!isMatchExpiredCompleted(m, now)) continue;
+    if (autoDeletedMatchIds.has(m.id)) continue;
+    autoDeletedMatchIds.add(m.id);
+    try {
+      const regsSnap = await getDocs(query(collection(db, "registrations"), where("matchId", "==", m.id))).catch(() => null);
+      if (regsSnap && !regsSnap.empty) {
+        const docs = regsSnap.docs;
+        for (let i = 0; i < docs.length; i += 400) {
+          const batch = writeBatch(db);
+          docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+          await batch.commit().catch(() => {});
+        }
+      }
+      await deleteDoc(doc(db, "matches", m.id, "private", "room")).catch(() => {});
+      await deleteDoc(doc(db, "matches", m.id));
+    } catch {
+      autoDeletedMatchIds.delete(m.id);
+    }
+  }
+}
+
+function sweepExpiredCommunityChatMsgs(msgs = []) {
+  if (!state.user || !Array.isArray(msgs) || !msgs.length) return;
+  const now = Date.now();
+  const isChatMod = hasAdminPermission("community_chat");
+  msgs.forEach((m) => {
+    const ts = Number(m?.createdAtMs || 0);
+    if (!m?.id || !ts || now - ts < RETENTION_24H_MS) return;
+    if (!isChatMod && m.uid !== state.user.uid && now - ts < RETENTION_24H_MS) return;
+    if (autoDeletedCommunityMsgIds.has(m.id)) return;
+    autoDeletedCommunityMsgIds.add(m.id);
+    deleteDoc(doc(db, "community_chat", m.id)).catch(() => {
+      autoDeletedCommunityMsgIds.delete(m.id);
     });
   });
 }
 
+async function sweepAdminExpiredCommunityChat() {
+  if (!hasAdminPermission("community_chat")) return;
+  try {
+    const cutoff = Date.now() - RETENTION_24H_MS;
+    const oldSnap = await getDocs(
+      query(collection(db, "community_chat"), where("createdAtMs", "<=", cutoff), limit(100))
+    );
+    if (oldSnap.empty) return;
+    const batch = writeBatch(db);
+    oldSnap.docs.forEach((d) => {
+      autoDeletedCommunityMsgIds.add(d.id);
+      batch.delete(d.ref);
+    });
+    await batch.commit();
+  } catch {}
+}
+
+function sweepExpiredChallengeChatMsgs(cid, msgs = []) {
+  if (!state.user || !cid || !Array.isArray(msgs) || !msgs.length) return;
+  const now = Date.now();
+  msgs.forEach((m) => {
+    const ts = Number(m?.createdAtMs || 0);
+    if (!m?.id || !ts || now - ts < RETENTION_24H_MS) return;
+    const k = `${cid}_${m.id}`;
+    if (autoDeletedChallengeChatKeys.has(k)) return;
+    autoDeletedChallengeChatKeys.add(k);
+    deleteDoc(doc(db, "custom_challenges", cid, "chat", m.id)).catch(() => {
+      autoDeletedChallengeChatKeys.delete(k);
+    });
+  });
+}
+
+function sweepUserExpiredRecords() {
+  if (!state.user) return;
+  const now = Date.now();
+  const expiredRefs = [];
+  const trackDelete = (colName, id) => {
+    const k = `${colName}_${id}`;
+    if (autoDeletedUserDocKeys.has(k)) return false;
+    autoDeletedUserDocKeys.add(k);
+    expiredRefs.push({ key: k, ref: doc(db, colName, id) });
+    return true;
+  };
+
+  (state.transactions || []).forEach((t) => {
+    if (t?.id && isTxExpired(t, now)) trackDelete("transactions", t.id);
+  });
+  (state.deposits || []).forEach((d) => {
+    if (d?.id && isDepositOrWithdrawExpired(d, now)) trackDelete("deposits", d.id);
+  });
+  (state.withdrawals || []).forEach((w) => {
+    if (w?.id && isDepositOrWithdrawExpired(w, now)) trackDelete("withdrawals", w.id);
+  });
+
+  if (!expiredRefs.length) return;
+  for (let i = 0; i < expiredRefs.length; i += 400) {
+    const chunk = expiredRefs.slice(i, i + 400);
+    const batch = writeBatch(db);
+    chunk.forEach((item) => batch.delete(item.ref));
+    batch.commit().catch(() => {
+      chunk.forEach((item) => autoDeletedUserDocKeys.delete(item.key));
+    });
+  }
+}
+
+function sweepAdminExpiredFinancialRecords() {
+  if (!state.isAdmin) return;
+  const now = Date.now();
+  const expiredRefs = [];
+  const trackDelete = (colName, id) => {
+    const k = `adm_${colName}_${id}`;
+    if (autoDeletedUserDocKeys.has(k)) return;
+    autoDeletedUserDocKeys.add(k);
+    expiredRefs.push({ key: k, ref: doc(db, colName, id) });
+  };
+  if (hasAdminPermission("deposits")) {
+    (state.adminDeposits || []).forEach((d) => {
+      if (d?.id && isDepositOrWithdrawExpired(d, now)) trackDelete("deposits", d.id);
+    });
+  }
+  if (hasAdminPermission("withdrawals")) {
+    (state.adminWithdrawals || []).forEach((w) => {
+      if (w?.id && isDepositOrWithdrawExpired(w, now)) trackDelete("withdrawals", w.id);
+    });
+  }
+  if (!expiredRefs.length) return;
+  for (let i = 0; i < expiredRefs.length; i += 400) {
+    const chunk = expiredRefs.slice(i, i + 400);
+    const batch = writeBatch(db);
+    chunk.forEach((item) => batch.delete(item.ref));
+    batch.commit().catch(() => {
+      chunk.forEach((item) => autoDeletedUserDocKeys.delete(item.key));
+    });
+  }
+}
+
+const autoExpiringOpenChallengeIds = new Set();
+let openChallengeSweepRunning = false;
+let lastChallengePhaseSig = "";
+
+async function autoExpireAndRefundChallenge(c) {
+  if (!c?.id || !state.user) return false;
+  const isOwnCreator = c.creatorUid === state.user.uid;
+  if (!isOwnCreator && !hasAdminPermission("challenges")) return false;
+  if (autoExpiringOpenChallengeIds.has(c.id)) return false;
+  autoExpiringOpenChallengeIds.add(c.id);
+  try {
+    let refundedAmount = 0;
+    let refundedTitle = String(c.title || "কাস্টম চ্যালেঞ্জ");
+    let didRefund = false;
+
+    await runTransaction(db, async (tx) => {
+      const cRef = doc(db, "custom_challenges", c.id);
+      const cSnap = await tx.get(cRef);
+      if (!cSnap.exists()) return;
+      const cData = cSnap.data();
+      if (cData.status !== "open" || (cData.opponentUid && cData.opponentUid !== "")) return;
+
+      const timingNow = getChallengeTiming(cData, Date.now());
+      if (timingNow.phase !== "expired") return;
+      if (!isOwnCreator && Date.now() < timingNow.graceExpiresAt + 15000) return;
+
+      const uRef = doc(db, "users", cData.creatorUid);
+      const uSnap = await tx.get(uRef);
+      if (!uSnap.exists()) return;
+      const uData = uSnap.data();
+
+      const refundAmt = Number(cData.entryFee || 0);
+      refundedAmount = refundAmt;
+      refundedTitle = String(cData.title || refundedTitle);
+
+      if (refundAmt > 0) {
+        tx.update(uRef, {
+          depositBalance: Number(uData.depositBalance || 0) + refundAmt,
+          lastChallengeRefundId: c.id,
+          updatedAt: serverTimestamp()
+        });
+
+        const txId = `tx_chexp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        tx.set(doc(db, "transactions", txId), {
+          id: txId,
+          uid: cData.creatorUid,
+          challengeId: c.id,
+          type: "refund",
+          amount: refundAmt,
+          title: `সময় শেষ রিফান্ড: ${refundedTitle}`.slice(0, 160),
+          description: "নির্ধারিত সময়ের মধ্যে প্রতিপক্ষ না পাওয়ায় অটো ডিলিট ও রিফান্ড",
+          balanceType: "deposit",
+          createdAtMs: Date.now(),
+          createdAt: serverTimestamp()
+        });
+      }
+
+      tx.delete(doc(db, "custom_challenges", c.id, "private", "room"));
+      tx.delete(cRef);
+      didRefund = true;
+    });
+
+    if (didRefund && isOwnCreator) {
+      showToast(`"${refundedTitle}"-এর সময় শেষ হওয়ায় ডিলিট হয়েছে এবং ৳${refundedAmount} ওয়ালেটে রিফান্ড করা হয়েছে!`, "info");
+    }
+    return didRefund;
+  } catch {
+    autoExpiringOpenChallengeIds.delete(c.id);
+    return false;
+  }
+}
+
+async function sweepExpiredOpenChallenges() {
+  if (!state.user || openChallengeSweepRunning) return;
+  const nowMs = Date.now();
+  const candidates = (state.customChallenges || []).filter((c) => {
+    if (!c || c.status !== "open" || (c.opponentUid && c.opponentUid !== "")) return false;
+    const t = getChallengeTiming(c, nowMs);
+    if (t.phase !== "expired") return false;
+    if (c.creatorUid === state.user.uid) return true;
+    return Boolean(hasAdminPermission("challenges") && nowMs >= t.graceExpiresAt + 15000);
+  });
+  if (!candidates.length) return;
+  openChallengeSweepRunning = true;
+  try {
+    for (const c of candidates) {
+      await autoExpireAndRefundChallenge(c);
+    }
+  } finally {
+    openChallengeSweepRunning = false;
+  }
+}
+
+function tickChallengeCountdowns() {
+  const nowMs = Date.now();
+  const openList = (state.customChallenges || []).filter(
+    (c) => c && c.status === "open" && (!c.opponentUid || c.opponentUid === "")
+  );
+
+  document.querySelectorAll("[data-ch-countdown]").forEach((el) => {
+    const targetMs = Number(el.dataset.chTargetMs || 0);
+    const phase = el.dataset.chPhase || "public";
+    const rem = Math.max(0, targetMs - nowMs);
+    const prefix = phase === "grace" ? "⏳ " : "⏱ ";
+    el.textContent = `${prefix}${formatChallengeCountdownMmSs(rem)}`;
+    if (phase === "public") {
+      el.classList.toggle("is-urgent", rem <= 60000);
+    }
+  });
+
+  if (!openList.length) {
+    lastChallengePhaseSig = "";
+    return;
+  }
+
+  let hasExpiredToSweep = false;
+  const sigParts = openList.map((c) => {
+    const t = getChallengeTiming(c, nowMs);
+    if (t.phase === "expired") hasExpiredToSweep = true;
+    return `${c.id}:${t.phase}:${t.republishCount}`;
+  });
+  const nextSig = sigParts.join("|");
+  const phaseChanged = Boolean(lastChallengePhaseSig && lastChallengePhaseSig !== nextSig);
+  lastChallengePhaseSig = nextSig;
+
+  if (hasExpiredToSweep) {
+    sweepExpiredOpenChallenges();
+  }
+  if (phaseChanged && state.activeView === "challenges") {
+    renderChallengesView();
+  }
+}
+
+setInterval(tickChallengeCountdowns, 1000);
+
 setInterval(() => {
+  if (state.user) {
+    sweepUserExpiredRecords();
+    sweepExpiredOpenChallenges();
+  }
   if (state.isAdmin) {
     sweepExpiredSettledChallenges();
+    sweepExpiredCompletedMatches();
+    sweepAdminExpiredCommunityChat();
+    sweepAdminExpiredFinancialRecords();
     const topAdmType = state.adminPageStack?.[state.adminPageStack.length - 1]?.type || "hub";
     if (state.activeView === "admin" && topAdmType === "challenges" && state.adminUnlocked) {
       renderAdminView();
@@ -2846,6 +3985,7 @@ function openAuthModal(mode = "login") {
 
   document.getElementById("authFirstLastGroup")?.classList.toggle("hidden", !isReg);
   document.getElementById("authUsernameGroup")?.classList.toggle("hidden", !isReg);
+  document.getElementById("authPhoneGroup")?.classList.toggle("hidden", !isReg);
   document.getElementById("authPasswordGroup")?.classList.toggle("hidden", isForgot);
   document.getElementById("authConfirmPasswordGroup")?.classList.toggle("hidden", !isReg);
   document.getElementById("authReferGroup")?.classList.toggle("hidden", !isReg);
@@ -2854,12 +3994,14 @@ function openAuthModal(mode = "login") {
   const lnInput = document.getElementById("authLastNameInput");
   const emInput = document.getElementById("authEmailInput");
   const unInput = document.getElementById("authUsernameInput");
+  const phInput = document.getElementById("authPhoneInput");
   const pwInput = document.getElementById("authPasswordInput");
   const cpwInput = document.getElementById("authConfirmPasswordInput");
 
   if (fnInput) fnInput.required = isReg;
   if (lnInput) lnInput.required = isReg;
   if (unInput) unInput.required = isReg;
+  if (phInput) phInput.required = isReg;
   if (pwInput) {
     pwInput.required = !isForgot;
     pwInput.autocomplete = isReg ? "new-password" : "current-password";
@@ -2910,6 +4052,7 @@ function openAuthModal(mode = "login") {
 
 function setupAuthHandlers() {
   resetAuthPasswordVisibility();
+  setupPhoneVerifyModalHandlers();
 
   document.querySelectorAll("[data-toggle-pass]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -2952,6 +4095,7 @@ function setupAuthHandlers() {
     const firstName = (document.getElementById("authFirstNameInput")?.value || "").trim().slice(0, 40);
     const lastName = (document.getElementById("authLastNameInput")?.value || "").trim().slice(0, 40);
     const rawUsername = (document.getElementById("authUsernameInput")?.value || "").trim();
+    const rawPhone = (document.getElementById("authPhoneInput")?.value || "").trim();
     const refCode = (document.getElementById("authReferInput")?.value || "").trim().toUpperCase();
     const submitBtn = document.getElementById("authSubmitBtn");
 
@@ -2971,6 +4115,18 @@ function setupAuthHandlers() {
           document.getElementById("authUsernameInput")?.focus();
           return showToast(getUsernameFormatError(unameNorm.errorCode, lang), "warning");
         }
+        const phoneNorm = normalizeBdPhoneInput(rawPhone);
+        if (!phoneNorm.valid) {
+          document.getElementById("authPhoneInput")?.focus();
+          return showToast(
+            t(
+              "সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)।",
+              "Please enter a valid 11-digit Bangladeshi mobile number (e.g. 017XXXXXXXX).",
+              lang
+            ),
+            "warning"
+          );
+        }
         if (password.length < 6) {
           return showToast(t("পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।", "Password must be at least 6 characters long.", lang), "warning");
         }
@@ -2980,13 +4136,28 @@ function setupAuthHandlers() {
 
         if (submitBtn) {
           submitBtn.disabled = true;
-          submitBtn.textContent = t("ইউজারনেম যাচাই হচ্ছে...", "Checking username...", lang);
+          submitBtn.textContent = t("তথ্য যাচাই হচ্ছে...", "Verifying details...", lang);
         }
 
-        const avail = await checkUsernameAvailability(unameNorm.clean);
+        const [avail, phoneAvail] = await Promise.all([
+          checkUsernameAvailability(unameNorm.clean),
+          checkPhoneAvailability(phoneNorm.phone)
+        ]);
         if (!avail.available) {
           document.getElementById("authUsernameInput")?.focus();
           showToast(t("এই ইউজারনেমটি ইতিমধ্যেই অন্য কেউ ব্যবহার করছে। অনুগ্রহ করে অন্য একটি ইউজারনেম দিন।", "This username is already taken. Please choose another username.", lang), "error");
+          return;
+        }
+        if (!phoneAvail.available) {
+          document.getElementById("authPhoneInput")?.focus();
+          showToast(
+            t(
+              "এই মোবাইল নম্বরটি ইতিমধ্যেই অন্য একটি অ্যাকাউন্টে ব্যবহার করা হয়েছে। প্রতিটি নম্বর কেবল একটি অ্যাকাউন্টেই ব্যবহারযোগ্য।",
+              "This mobile number is already linked to another account. Each number can only be used once.",
+              lang
+            ),
+            "error"
+          );
           return;
         }
 
@@ -2997,6 +4168,7 @@ function setupAuthHandlers() {
           lastName,
           name: fullName,
           username: unameNorm.clean,
+          phone: phoneNorm.phone,
           refCode,
           createdAtMs: Date.now()
         };
@@ -3007,12 +4179,12 @@ function setupAuthHandlers() {
 
         const cred = await createUserWithEmailAndPassword(auth, email, password);
         state.user = cred.user;
-        state.isAdmin = isStrictAdminUser(cred.user);
+        syncComputedAdminState(cred.user);
         await updateProfile(cred.user, { displayName: fullName }).catch(() => {});
         sendEmailVerification(cred.user).catch(() => {});
         await ensureUserProfile(
           cred.user,
-          { firstName, lastName, name: fullName, username: unameNorm.clean, refCode },
+          { firstName, lastName, name: fullName, username: unameNorm.clean, phone: phoneNorm.phone, refCode },
           refCode
         );
         pendingRegistrationMeta = null;
@@ -3057,8 +4229,58 @@ function setupAuthHandlers() {
 // ============================================================================
 // Rendering: Header, Notice Bar, Hero Slider, Announcement Popup
 // ============================================================================
+function getEffectiveAppLogoUrl() {
+  const raw = sanitizeSafeUrl(state.appConfig?.appLogoUrl || "", true);
+  return raw || "./icon.svg";
+}
+
+function getEffectiveBrandName() {
+  return String(state.appConfig?.brandName || BRAND_CONFIG.brandName || "BooyahDesk").trim() || "BooyahDesk";
+}
+
+function syncAppBrandDom() {
+  const logoSrc = getEffectiveAppLogoUrl();
+  const brandName = getEffectiveBrandName();
+
+  const headerLogo = document.getElementById("headerBrandLogo");
+  if (headerLogo) {
+    headerLogo.src = logoSrc;
+    headerLogo.alt = `${brandName} Logo`;
+  }
+  const headerName = document.getElementById("headerBrandName");
+  if (headerName) headerName.textContent = brandName;
+
+  const maintLogo = document.getElementById("maintenanceLogoImg");
+  if (maintLogo) {
+    maintLogo.src = logoSrc;
+    maintLogo.alt = brandName;
+  }
+
+  document.querySelectorAll(".subpage-brand-logo").forEach((img) => {
+    img.src = logoSrc;
+    img.alt = brandName;
+  });
+  document.querySelectorAll(".subpage-brand-name").forEach((el) => {
+    el.textContent = brandName;
+  });
+  document.querySelectorAll(".subpage-brand-badge").forEach((btn) => {
+    btn.setAttribute("aria-label", `${brandName} Home`);
+  });
+
+  const faviconEl = document.getElementById("appFaviconSvg");
+  if (faviconEl) {
+    faviconEl.href = logoSrc;
+    if (logoSrc === "./icon.svg") {
+      faviconEl.type = "image/svg+xml";
+    } else {
+      faviconEl.removeAttribute("type");
+    }
+  }
+}
+
 function renderHeaderAndNotice() {
   const cfg = state.appConfig;
+  syncAppBrandDom();
   const maintOverlay = document.getElementById("maintenanceOverlay");
   const maintMsg = document.getElementById("maintenanceMessageText");
   const maintBtn = document.getElementById("maintenanceAdminBtn");
@@ -4044,6 +5266,7 @@ function renderHomeQuests() {
 
 async function claimQuestReward(questId) {
   if (!state.user || !state.profile) return openAuthModal("login");
+  if (requireVerifiedPhone(() => claimQuestReward(questId))) return;
   if (state.profile.banned) return showToast("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।", "error");
 
   const quests = Array.isArray(state.appConfig.quests)
@@ -4120,7 +5343,7 @@ const autoLiveSyncedIds = new Set();
 const autoTransitionedUiIds = new Set();
 
 async function autoSyncExpiredMatchesToLive() {
-  if (!state.isAdmin) return;
+  if (!hasAdminPermission("matches")) return;
   const now = Date.now();
   const expiredUpcoming = state.matches.filter(
     (m) =>
@@ -4169,7 +5392,9 @@ function renderMatchesView() {
   }
   backBtn?.classList.remove("hidden");
 
-  let list = state.matches.filter((m) => getEffectiveMatchStatus(m) !== "cancelled");
+  let list = state.matches.filter(
+    (m) => getEffectiveMatchStatus(m) !== "cancelled" && !isMatchExpiredCompleted(m)
+  );
   if (state.activeCategory) {
     list = list.filter((m) => m.categoryId === state.activeCategory);
   }
@@ -4366,6 +5591,10 @@ function formatMatchDetailsCountdownParts(targetMs) {
 
 function openMatchDetails(matchId) {
   if (!matchId) return;
+  if (state.user && state.profile && !isUserPhoneVerified(state.profile)) {
+    openPhoneVerifyModal(() => openMatchDetails(matchId));
+    return;
+  }
   const exists = state.matches.some((m) => m.id === matchId);
   if (!exists) {
     showToast("ম্যাচটি পাওয়া যায়নি।", "warning");
@@ -5122,6 +6351,7 @@ setInterval(() => {
 
 function openJoinMatchModal(matchId, preselectedSlot = null) {
   if (!state.user || !state.profile) return openAuthModal("login");
+  if (requireVerifiedPhone(() => openJoinMatchModal(matchId, preselectedSlot))) return;
   if (state.profile.banned) return showToast("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।", "error");
 
   const match = state.matches.find((m) => m.id === matchId);
@@ -6130,21 +7360,34 @@ function renderWalletHistory() {
   const container = document.getElementById("walletHistoryList");
   if (!container) return;
 
+  const nowMs = Date.now();
   let items = [];
   if (state.historyFilter === "deposits") {
-    items = state.deposits.map((d) => ({
-      title: `ডিপোজিট (${d.method.toUpperCase()}) · ${d.trxId}`,
-      sub: `${d.senderPhone}${d.rejectReason ? ` · কারণ: ${d.rejectReason}` : ""}`,
-      amount: `+৳${d.amount}`,
-      status: d.status
-    }));
+    items = state.deposits
+      .filter((d) => {
+        if (d.status === "pending") return true;
+        const ts = getRetentionDocTimeMs(d);
+        return !ts || nowMs - ts < RETENTION_7D_MS;
+      })
+      .map((d) => ({
+        title: `ডিপোজিট (${d.method.toUpperCase()}) · ${d.trxId}`,
+        sub: `${d.senderPhone}${d.rejectReason ? ` · কারণ: ${d.rejectReason}` : ""}`,
+        amount: `+৳${d.amount}`,
+        status: d.status
+      }));
   } else if (state.historyFilter === "withdrawals") {
-    items = state.withdrawals.map((w) => ({
-      title: w.accountType ? `উইথড্র (${w.method.toUpperCase()} - ${w.accountType})` : `উইথড্র (${w.method.toUpperCase()})`,
-      sub: `${w.phone}${w.rejectReason ? ` · কারণ: ${w.rejectReason}` : ""}`,
-      amount: `-৳${w.amount}`,
-      status: w.status
-    }));
+    items = state.withdrawals
+      .filter((w) => {
+        if (w.status === "pending") return true;
+        const ts = getRetentionDocTimeMs(w);
+        return !ts || nowMs - ts < RETENTION_7D_MS;
+      })
+      .map((w) => ({
+        title: w.accountType ? `উইথড্র (${w.method.toUpperCase()} - ${w.accountType})` : `উইথড্র (${w.method.toUpperCase()})`,
+        sub: `${w.phone}${w.rejectReason ? ` · কারণ: ${w.rejectReason}` : ""}`,
+        amount: `-৳${w.amount}`,
+        status: w.status
+      }));
   } else if (state.historyFilter === "topups") {
     items = state.myTopupOrders.map((o) => {
       const isShop = o.orderType === "shop" || String(o.packageId || "").startsWith("shop_");
@@ -6156,12 +7399,14 @@ function renderWalletHistory() {
       };
     });
   } else {
-    items = state.transactions.map((t) => ({
-      title: t.title,
-      sub: t.description || "",
-      amount: `${t.amount >= 0 ? "+" : ""}৳${t.amount}`,
-      status: t.amount >= 0 ? "approved" : "pending"
-    }));
+    items = state.transactions
+      .filter((t) => !isTxExpired(t, nowMs))
+      .map((t) => ({
+        title: t.title,
+        sub: t.description || "",
+        amount: `${t.amount >= 0 ? "+" : ""}৳${t.amount}`,
+        status: t.amount >= 0 ? "approved" : "pending"
+      }));
   }
 
   if (!items.length) {
@@ -6189,6 +7434,7 @@ function renderWalletHistory() {
 let dailyClaimInFlight = false;
 async function claimDailyBonus() {
   if (!state.user || !state.profile) return openAuthModal("login");
+  if (requireVerifiedPhone(() => claimDailyBonus())) return;
   if (state.profile.banned) return showToast("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।", "error");
   if (dailyClaimInFlight) return;
   const limits = state.appConfig.limits || DEFAULT_APP_CONFIG.limits;
@@ -6478,6 +7724,7 @@ function setupWalletForms() {
   document.getElementById("diamondTopupForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!state.user || !state.profile) return openAuthModal("login");
+    if (requireVerifiedPhone()) return;
     if (state.profile.banned) return showToast("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।", "error");
     if (state.appConfig?.topupEnabled === false) {
       return showToast("ডায়মন্ড শপ বর্তমানে বন্ধ রয়েছে (Not Available)।", "warning");
@@ -6576,6 +7823,7 @@ function setupWalletForms() {
   document.getElementById("shopOrderForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!state.user || !state.profile) return openAuthModal("login");
+    if (requireVerifiedPhone()) return;
     if (state.profile.banned) return showToast("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।", "error");
     if (state.appConfig?.shopEnabled === false) {
       return showToast("শপ বর্তমানে বন্ধ রয়েছে (Not Available)।", "warning");
@@ -6668,6 +7916,7 @@ function setupWalletForms() {
   document.getElementById("depositForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!state.user || !state.profile) return openAuthModal("login");
+    if (requireVerifiedPhone()) return;
     if (state.profile.banned) return showToast("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।", "error");
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const amount = Number(document.getElementById("depAmount").value);
@@ -6731,6 +7980,7 @@ function setupWalletForms() {
   document.getElementById("withdrawForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!state.user || !state.profile) return openAuthModal("login");
+    if (requireVerifiedPhone()) return;
     if (state.profile.banned) return showToast("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।", "error");
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const elig = getWithdrawEligibility();
@@ -6804,6 +8054,7 @@ function setupWalletForms() {
   document.getElementById("promoForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!state.user || !state.profile) return openAuthModal("login");
+    if (requireVerifiedPhone()) return;
     if (state.profile.banned) return showToast("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।", "error");
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const code = document.getElementById("promoCodeInput").value.trim().toUpperCase();
@@ -7396,8 +8647,19 @@ function openEditInfoModal(initialTab = "info") {
           </div>
         </div>
         <div class="form-group">
-          <label for="profPhone">মোবাইল নম্বর (১১ ডিজিট BD)</label>
-          <input id="profPhone" type="tel" maxlength="11" value="${esc(p.phone || "")}" placeholder="017XXXXXXXX" />
+          <div class="prof-phone-label-row">
+            <label for="profPhone">মোবাইল নম্বর (১১ ডিজিট BD)</label>
+            <span id="profPhoneStatusBadge" class="phone-status-badge ${isUserPhoneVerified(p) ? "is-verified" : "is-unverified"}">${isUserPhoneVerified(p) ? "Verified ✓" : "ভেরিফাই বাকি"}</span>
+          </div>
+          <div class="prof-phone-verify-row">
+            <input id="profPhone" type="tel" inputmode="numeric" maxlength="11" value="${esc(p.phone || "")}" placeholder="017XXXXXXXX" ${isUserPhoneVerified(p) ? 'readonly disabled class="prof-phone-locked-input"' : ""} />
+            ${isUserPhoneVerified(p) ? "" : '<button type="button" id="profQuickVerifyPhoneBtn" class="btn btn-sky prof-phone-verify-btn">Verify করুন</button>'}
+          </div>
+          <small id="profPhoneHelpText" class="row-sub" style="display:block;margin-top:4px;font-size:11px;${isUserPhoneVerified(p) ? "color:#34d399;" : ""}">${
+            isUserPhoneVerified(p)
+              ? "ভেরিফাইড নম্বর লক করা আছে। জরুরি পরিবর্তনের জন্য অ্যাডমিনের সাথে যোগাযোগ করুন।"
+              : "একটি মোবাইল নম্বর কেবল একটি অ্যাকাউন্টেই একবার ব্যবহার করা যাবে। ভেরিফাইয়ের পর আর পরিবর্তন করা যাবে না।"
+          }</small>
         </div>
         <button type="submit" id="profSaveBtn" class="btn btn-primary btn-full">তথ্য সেভ করুন</button>
       </form>
@@ -7436,11 +8698,72 @@ function openEditInfoModal(initialTab = "info") {
     });
   });
 
+  document.getElementById("profQuickVerifyPhoneBtn")?.addEventListener("click", async () => {
+    if (isUserPhoneVerified(state.profile || p)) {
+      return showToast("ভেরিফাইড মোবাইল নম্বর পরিবর্তন করা যাবে না। জরুরি প্রয়োজনে অ্যাডমিনের সাথে যোগাযোগ করুন।", "warning");
+    }
+    const phoneInput = document.getElementById("profPhone");
+    const badgeEl = document.getElementById("profPhoneStatusBadge");
+    const helpEl = document.getElementById("profPhoneHelpText");
+    const qBtn = document.getElementById("profQuickVerifyPhoneBtn");
+    const phoneNorm = normalizeBdPhoneInput(phoneInput?.value || "");
+    if (!phoneNorm.valid) {
+      phoneInput?.focus();
+      return showToast("সঠিক ১১ ডিজিটের BD মোবাইল নম্বর দিন (013–019...)।", "error");
+    }
+    if (qBtn) {
+      qBtn.disabled = true;
+      qBtn.textContent = "যাচাই হচ্ছে...";
+    }
+    try {
+      await claimPhoneNumberLock(phoneNorm.phone, state.user.uid, state.profile?.phone || "");
+      await updateDoc(doc(db, "users", state.user.uid), {
+        phone: phoneNorm.phone,
+        phoneVerified: true,
+        updatedAt: serverTimestamp()
+      });
+      state.profile = { ...state.profile, phone: phoneNorm.phone, phoneVerified: true };
+      if (phoneInput) {
+        phoneInput.value = phoneNorm.phone;
+        phoneInput.readOnly = true;
+        phoneInput.disabled = true;
+        phoneInput.classList.add("prof-phone-locked-input");
+      }
+      if (badgeEl) {
+        badgeEl.className = "phone-status-badge is-verified";
+        badgeEl.textContent = "Verified ✓";
+      }
+      if (helpEl) {
+        helpEl.style.color = "#34d399";
+        helpEl.textContent = "ভেরিফাইড নম্বর লক করা আছে। জরুরি পরিবর্তনের জন্য অ্যাডমিনের সাথে যোগাযোগ করুন।";
+      }
+      qBtn?.remove();
+      renderProfileView();
+      showToast("মোবাইল নম্বর ভেরিফাই সম্পন্ন হয়েছে!", "success");
+    } catch (err) {
+      showToast(formatFriendlyError(err, "নম্বর ভেরিফাই করা যায়নি। আবার চেষ্টা করুন।", "bn"), "error");
+      if (qBtn) {
+        qBtn.disabled = false;
+        qBtn.textContent = "Verify করুন";
+      }
+      phoneInput?.focus();
+    }
+  });
+
   document.getElementById("profileEditForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const phone = document.getElementById("profPhone").value.trim();
-    if (phone && !BD_PHONE_REGEX.test(phone)) {
+    const currentProfile = state.profile || p;
+    const phoneAlreadyLocked = isUserPhoneVerified(currentProfile);
+    const lockedPhoneNorm = normalizeBdPhoneInput(currentProfile?.phone || "");
+    const rawPhone = document.getElementById("profPhone").value.trim();
+    const phoneNorm = phoneAlreadyLocked ? lockedPhoneNorm : normalizeBdPhoneInput(rawPhone);
+
+    if (!phoneAlreadyLocked && !phoneNorm.empty && !phoneNorm.valid) {
+      document.getElementById("profPhone")?.focus();
       return showToast("সঠিক ১১ ডিজিটের BD মোবাইল নম্বর দিন (013–019...)।", "error");
+    }
+    if (phoneAlreadyLocked && rawPhone && normalizeBdPhoneInput(rawPhone).phone !== lockedPhoneNorm.phone) {
+      return showToast("ভেরিফাইড মোবাইল নম্বর পরিবর্তন করা যাবে না। জরুরি প্রয়োজনে অ্যাডমিনের সাথে যোগাযোগ করুন।", "warning");
     }
 
     const unameInputEl = document.getElementById("profUsername");
@@ -7464,6 +8787,10 @@ function openEditInfoModal(initialTab = "info") {
         return;
       }
 
+      if (!phoneAlreadyLocked && phoneNorm.valid) {
+        await claimPhoneNumberLock(phoneNorm.phone, state.user.uid, currentProfile?.phone || "");
+      }
+
       await claimUsernameLock(unameNorm.clean, state.user.uid, p.username || "");
 
       const payload = {
@@ -7473,7 +8800,8 @@ function openEditInfoModal(initialTab = "info") {
         username: unameNorm.clean,
         ign: document.getElementById("profIgn").value.trim().slice(0, 40),
         gameUid: document.getElementById("profGameUid").value.trim().slice(0, 30),
-        phone,
+        phone: phoneAlreadyLocked ? lockedPhoneNorm.phone : (phoneNorm.valid ? phoneNorm.phone : ""),
+        phoneVerified: phoneAlreadyLocked ? true : Boolean(phoneNorm.valid || currentProfile?.phoneVerified),
         updatedAt: serverTimestamp()
       };
 
@@ -7680,6 +9008,7 @@ function renderReferView() {
 
     document.getElementById("referPageApplyForm")?.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (requireVerifiedPhone()) return;
       const input = document.getElementById("referPageApplyInput");
       const btn = document.getElementById("referPageApplySubmitBtn");
       const code = String(input?.value || "").trim().toUpperCase();
@@ -7837,8 +9166,12 @@ function openChangePasswordModal() {
   });
 
   document.getElementById("refreshVerifyBtn")?.addEventListener("click", async () => {
+    const wasVerified = Boolean(state.user?.emailVerified);
     await state.user.reload();
-    state.isAdmin = isStrictAdminUser(auth.currentUser);
+    syncComputedAdminState(auth.currentUser);
+    if (!wasVerified && auth.currentUser?.emailVerified) {
+      attachUserListeners(auth.currentUser);
+    }
     await ensureUserProfile(auth.currentUser);
     renderAll();
     showToast(auth.currentUser.emailVerified ? "ইমেইল ভেরিফায়েড!" : "এখনো ভেরিফায়েড হয়নি।", "info");
@@ -7981,20 +9314,24 @@ function openCommunityChatPage() {
   state.chatUnsub = onSnapshot(
     qChat,
     (snap) => {
-      const msgs = snap.docs
+      const nowMs = Date.now();
+      const allMsgs = snap.docs
         .map((d) => ({ id: d.id, ...d.data() }))
         .sort((a, b) => Number(a.createdAtMs || 0) - Number(b.createdAtMs || 0));
+      const expiredMsgs = allMsgs.filter((m) => Number(m.createdAtMs || 0) > 0 && nowMs - Number(m.createdAtMs) >= RETENTION_24H_MS);
+      if (expiredMsgs.length) sweepExpiredCommunityChatMsgs(expiredMsgs);
+      const msgs = allMsgs.filter((m) => !m.createdAtMs || nowMs - Number(m.createdAtMs) < RETENTION_24H_MS);
 
       if (!feedEl) return;
       if (!msgs.length) {
-        feedEl.innerHTML = `<div class="empty-state">এখনো কোনো মেসেজ নেই। প্রথম মেসেজটি আপনিই পাঠান!</div>`;
+        feedEl.innerHTML = `<div class="empty-state">গত ২৪ ঘণ্টায় কোনো মেসেজ নেই। প্রথম মেসেজটি আপনিই পাঠান!</div>`;
         return;
       }
 
       feedEl.innerHTML = msgs
         .map((m) => {
           const mine = m.uid === state.user.uid;
-          const canDel = mine || state.isAdmin;
+          const canDel = mine || hasAdminPermission("community_chat");
           const timeTxt = m.createdAtMs
             ? new Date(Number(m.createdAtMs)).toLocaleTimeString("bn-BD", { hour: "2-digit", minute: "2-digit" })
             : "";
@@ -8576,7 +9913,7 @@ function renderPrivacyPolicyView() {
         <div class="pp-topbar-left">
           <button type="button" id="ppBackBtn" class="pp-back-btn" aria-label="Back">&#10094;</button>
           <button type="button" id="ppBrandBackBtn" class="pp-brand-btn">
-            <img src="./icon.svg" alt="${esc(pp.brandName)}" class="pp-brand-logo" />
+            <img src="${esc(getEffectiveAppLogoUrl())}" alt="${esc(pp.brandName)}" class="pp-brand-logo" />
             <span class="pp-brand-name">${esc(pp.brandName)}</span>
           </button>
         </div>
@@ -8774,7 +10111,7 @@ function renderPrivacyPolicyView() {
 
       <footer class="pp-footer">
         <div class="pp-footer-brand">
-          <img src="./icon.svg" alt="${esc(pp.brandName)}" />
+          <img src="${esc(getEffectiveAppLogoUrl())}" alt="${esc(pp.brandName)}" />
           <strong>${esc(pp.brandName)}</strong>
         </div>
         <p class="pp-footer-tagline">${esc(pp.tagline)}</p>
@@ -9107,7 +10444,7 @@ function openChallengeRulesModal() {
   openModal("infoModal");
 }
 
-function renderChallengeCardHTML(c) {
+function renderChallengeCardHTML(c, nowMs = Date.now()) {
   const uid = state.user?.uid || "";
   const isCreator = Boolean(uid && c.creatorUid === uid);
   const isOpponent = Boolean(uid && c.opponentUid === uid);
@@ -9115,9 +10452,13 @@ function renderChallengeCardHTML(c) {
   const commPct = Number(c.commissionPercent ?? state.appConfig.limits?.customChallengeCommissionPercent ?? 10);
   const pool = fee * 2;
   const prize = Number(c.winnerPrize || Math.round(pool * (1 - commPct / 100)));
+  const timing = getChallengeTiming(c, nowMs);
 
   const statusLabels = {
-    open: { text: "Upcoming (ওপেন)", cls: "status-pending" },
+    open:
+      timing.phase === "grace"
+        ? { text: "রিপাবলিশ সময়", cls: "status-rejected" }
+        : { text: "Upcoming (ওপেন)", cls: "status-pending" },
     accepted: { text: "Live (খেলা চলছে)", cls: "status-approved" },
     proof_submitted: { text: "Completed (রিভিউ)", cls: "status-pending" },
     completed: { text: "Completed (সমাপ্ত)", cls: "status-paid" },
@@ -9125,9 +10466,24 @@ function renderChallengeCardHTML(c) {
   };
   const st = statusLabels[c.status] || { text: c.status, cls: "status-pending" };
 
+  let countdownHtml = "";
+  if (c.status === "open" && timing.phase === "public") {
+    countdownHtml = `<span class="ch-countdown-pill ${timing.remainingMs <= 60000 ? "is-urgent" : ""}" data-ch-countdown="${esc(c.id)}" data-ch-phase="public" data-ch-target-ms="${timing.expiresAt}">⏱ ${formatChallengeCountdownMmSs(timing.remainingMs)}</span>`;
+  } else if (c.status === "open" && timing.phase === "grace") {
+    countdownHtml = `<span class="ch-countdown-pill is-grace" data-ch-countdown="${esc(c.id)}" data-ch-phase="grace" data-ch-target-ms="${timing.graceExpiresAt}">⏳ ${formatChallengeCountdownMmSs(timing.remainingMs)}</span>`;
+  }
+
   let actionsHtml = "";
   if (c.status === "open") {
-    if (isCreator) {
+    if (isCreator && timing.phase === "grace") {
+      actionsHtml = `
+        <button type="button" class="btn btn-primary btn-xs" data-republish-challenge="${esc(c.id)}">পুনরায় পাবলিশ</button>
+        <button type="button" class="btn btn-danger-outline btn-xs" data-cancel-challenge="${esc(c.id)}">রিফান্ড (৳${fee})</button>
+        <div class="ch-actions-right">
+          <button type="button" class="btn btn-amber-outline btn-xs" data-challenge-rules="${esc(c.id)}">📜 রুলস</button>
+        </div>
+      `;
+    } else if (isCreator) {
       actionsHtml = `
         <button type="button" class="btn btn-danger-outline btn-xs" data-cancel-challenge="${esc(c.id)}">বাতিল ও রিফান্ড (৳${fee})</button>
         <div class="ch-actions-right">
@@ -9179,13 +10535,16 @@ function renderChallengeCardHTML(c) {
     : null;
 
   return `
-  <article class="challenge-card">
+  <article class="challenge-card ${c.status === "open" && timing.phase === "grace" ? "is-grace-period" : ""}">
     <div class="challenge-card-head">
       <div>
         <h3 class="row-title">${esc(c.title)}</h3>
         <p class="row-sub">${esc(c.mode)} · ${esc(c.map)} · কাস্টম রুম: Creator</p>
       </div>
-      <span class="status-label ${st.cls}">${esc(st.text)}</span>
+      <div class="ch-head-status-col">
+        <span class="status-label ${st.cls}">${esc(st.text)}</span>
+        ${countdownHtml}
+      </div>
     </div>
 
     <div class="challenge-meta-grid">
@@ -9260,6 +10619,7 @@ function renderChallengesView() {
   });
 
   const uid = state.user?.uid || "";
+  const nowMs = Date.now();
   const isParticipantOrAdmin = (c) =>
     Boolean(state.isAdmin || (uid && (c.creatorUid === uid || c.opponentUid === uid)));
 
@@ -9272,7 +10632,7 @@ function renderChallengesView() {
   let filtered = [];
 
   if (filter === "upcoming") {
-    filtered = all.filter((c) => c.status === "open");
+    filtered = all.filter((c) => c.status === "open" && getChallengeTiming(c, nowMs).phase === "public");
   } else if (filter === "live") {
     filtered = all.filter((c) => c.status === "accepted" && isParticipantOrAdmin(c));
   } else if (filter === "completed") {
@@ -9280,9 +10640,13 @@ function renderChallengesView() {
       (c) => (c.status === "proof_submitted" || c.status === "completed" || c.status === "cancelled") && isParticipantOrAdmin(c)
     );
   } else {
-    // All: Live (only Creator/Opponent/Admin) + Upcoming (everyone)
+    // All: Live (only Creator/Opponent/Admin) + Upcoming within active 5-min window (everyone)
     filtered = all
-      .filter((c) => c.status === "open" || (c.status === "accepted" && isParticipantOrAdmin(c)))
+      .filter(
+        (c) =>
+          (c.status === "open" && getChallengeTiming(c, nowMs).phase === "public") ||
+          (c.status === "accepted" && isParticipantOrAdmin(c))
+      )
       .sort((a, b) => {
         const aRank = a.status === "accepted" ? 0 : 1;
         const bRank = b.status === "accepted" ? 0 : 1;
@@ -9302,7 +10666,7 @@ function renderChallengesView() {
   };
 
   openListEl.innerHTML = filtered.length
-    ? filtered.map((c) => renderChallengeCardHTML(c)).join("")
+    ? filtered.map((c) => renderChallengeCardHTML(c, nowMs)).join("")
     : `<div class="empty-state">${emptyMsgMap[filter] || emptyMsgMap.all}</div>`;
 
   // Render "আমার" -> Created + Joined list
@@ -9316,7 +10680,13 @@ function renderChallengesView() {
   });
 
   const createdList = uid
-    ? all.filter((c) => c.creatorUid === uid).sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
+    ? all
+        .filter((c) => {
+          if (c.creatorUid !== uid) return false;
+          if (c.status === "open" && getChallengeTiming(c, nowMs).phase === "expired") return false;
+          return true;
+        })
+        .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
     : [];
   const joinedList = uid
     ? all
@@ -9342,7 +10712,7 @@ function renderChallengesView() {
           ? `আপনি এখনো কোনো কাস্টম রুম জয়েন বা একসেপ্ট করেননি।`
           : `আপনি এখনো কোনো কাস্টম রুম তৈরি করেননি। "ম্যাচ তৈরী করুন" ট্যাব থেকে রুম তৈরি করুন!`;
       myListEl.innerHTML = targetList.length
-        ? targetList.map((c) => renderChallengeCardHTML(c)).join("")
+        ? targetList.map((c) => renderChallengeCardHTML(c, nowMs)).join("")
         : `<div class="empty-state">${myEmptyText}</div>`;
     }
   }
@@ -9362,10 +10732,15 @@ function openAcceptChallengeModal(cid) {
     return showToast("Create / তৈরী বর্তমানে বন্ধ আছে।", "warning");
   }
   if (!state.user || !state.profile) return openAuthModal("login");
+  if (requireVerifiedPhone(() => openAcceptChallengeModal(cid))) return;
   if (state.profile.banned) return showToast("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।", "error");
 
   const c = state.customChallenges.find((x) => x.id === cid);
   if (!c || c.status !== "open") return showToast("এই চ্যালেঞ্জটি আর ওপেন নেই।", "warning");
+  if (getChallengeTiming(c, Date.now()).phase !== "public") {
+    renderChallengesView();
+    return showToast("এই চ্যালেঞ্জটি একসেপ্ট করার ৫ মিনিট সময় শেষ হয়ে গেছে।", "warning");
+  }
   if (c.creatorUid === state.user.uid) return showToast("আপনার নিজের তৈরি চ্যালেঞ্জ নিজে একসেপ্ট করতে পারবেন না।", "warning");
 
   const fee = Number(c.entryFee || 0);
@@ -9408,6 +10783,9 @@ function openAcceptChallengeModal(cid) {
         const uData = uSnap.data();
         const cData = cSnap.data();
         if (cData.status !== "open") throw new Error("দুঃখিত, এই চ্যালেঞ্জটি ইতিমধ্যে অন্য কেউ একসেপ্ট করেছে!");
+        if (getChallengeTiming(cData, Date.now()).phase !== "public") {
+          throw new Error("দুঃখিত, এই চ্যালেঞ্জটি একসেপ্ট করার ৫ মিনিট সময় শেষ হয়ে গেছে!");
+        }
         if (cData.creatorUid === state.user.uid) throw new Error("নিজের চ্যালেঞ্জ একসেপ্ট করা যাবে না।");
 
         const chFee = Number(cData.entryFee || 0);
@@ -9468,8 +10846,56 @@ function openAcceptChallengeModal(cid) {
   });
 }
 
-async function cancelOpenChallenge(cid) {
+async function republishChallenge(cid, btnEl = null) {
   if (!state.user) return openAuthModal("login");
+  if (btnEl) btnEl.disabled = true;
+  try {
+    await runTransaction(db, async (tx) => {
+      const cRef = doc(db, "custom_challenges", cid);
+      const cSnap = await tx.get(cRef);
+      if (!cSnap.exists()) throw new Error("চ্যালেঞ্জ পাওয়া যায়নি।");
+      const cData = cSnap.data();
+      if (cData.creatorUid !== state.user.uid) {
+        throw new Error("শুধুমাত্র ক্রিয়েটর এটি পুনরায় পাবলিশ করতে পারবেন।");
+      }
+      if (cData.status !== "open" || (cData.opponentUid && cData.opponentUid !== "")) {
+        throw new Error("এই চ্যালেঞ্জটি আর ওপেন অবস্থায় নেই।");
+      }
+      const nowMs = Date.now();
+      const timing = getChallengeTiming(cData, nowMs);
+      if (Number(cData.republishCount || 0) >= 1) {
+        throw new Error("এই চ্যালেঞ্জটি ইতিমধ্যে পুনরায় পাবলিশ করা হয়েছে।");
+      }
+      if (timing.phase !== "grace") {
+        if (timing.phase === "public") throw new Error("চ্যালেঞ্জটি এখনো Upcoming তালিকায় লাইভ আছে।");
+        throw new Error("পুনরায় পাবলিশের ১ মিনিট সময় শেষ হয়ে গেছে।");
+      }
+
+      const nextExpiresAtMs = nowMs + CHALLENGE_PUBLIC_WINDOW_MS;
+      tx.update(cRef, {
+        publishedAtMs: nowMs,
+        expiresAtMs: nextExpiresAtMs,
+        graceExpiresAtMs: nextExpiresAtMs,
+        republishCount: 1,
+        updatedAt: serverTimestamp()
+      });
+    });
+
+    state.challengeTab = "open";
+    state.challengeFilter = "upcoming";
+    renderChallengesView();
+    showToast("চ্যালেঞ্জ পুনরায় পাবলিশ হয়েছে! Upcoming-এ ৫ মিনিটের জন্য দেখা যাচ্ছে।", "success");
+  } catch (err) {
+    showToast(err.message || "পুনরায় পাবলিশ করতে সমস্যা হয়েছে।", "error");
+    sweepExpiredOpenChallenges();
+  } finally {
+    if (btnEl && btnEl.isConnected) btnEl.disabled = false;
+  }
+}
+
+async function cancelOpenChallenge(cid, btnEl = null) {
+  if (!state.user) return openAuthModal("login");
+  if (btnEl) btnEl.disabled = true;
   try {
     await runTransaction(db, async (tx) => {
       const uRef = doc(db, "users", state.user.uid);
@@ -9483,7 +10909,7 @@ async function cancelOpenChallenge(cid) {
       if (cData.status !== "open") throw new Error("কেউ একসেপ্ট করার পর আর ক্যানসেল করা যাবে না।");
 
       const refundAmt = Number(cData.entryFee || 0);
-      tx.update(cRef, { status: "cancelled", updatedAt: serverTimestamp() });
+      tx.update(cRef, { status: "cancelled", resolvedAtMs: Date.now(), updatedAt: serverTimestamp() });
       tx.update(uRef, {
         depositBalance: Number(uData.depositBalance || 0) + refundAmt,
         lastChallengeRefundId: cid,
@@ -9494,6 +10920,7 @@ async function cancelOpenChallenge(cid) {
       tx.set(doc(db, "transactions", txId), {
         id: txId,
         uid: state.user.uid,
+        challengeId: cid,
         type: "refund",
         amount: refundAmt,
         title: `কাস্টম চ্যালেঞ্জ বাতিল রিফান্ড: ${cData.title}`,
@@ -9506,6 +10933,8 @@ async function cancelOpenChallenge(cid) {
     showToast("চ্যালেঞ্জ বাতিল হয়েছে এবং এন্ট্রি ফি রিফান্ড করা হয়েছে!", "success");
   } catch (err) {
     showToast(err.message || "বাতিল করতে সমস্যা হয়েছে।", "error");
+  } finally {
+    if (btnEl && btnEl.isConnected) btnEl.disabled = false;
   }
 }
 
@@ -9793,9 +11222,13 @@ function openChallengeChatModal(cid) {
   state.challengeChatUnsub = onSnapshot(
     qChChat,
     (snap) => {
-      const msgs = snap.docs
+      const nowMs = Date.now();
+      const allMsgs = snap.docs
         .map((d) => ({ id: d.id, ...d.data() }))
         .sort((a, b) => Number(a.createdAtMs || 0) - Number(b.createdAtMs || 0));
+      const expiredMsgs = allMsgs.filter((m) => Number(m.createdAtMs || 0) > 0 && nowMs - Number(m.createdAtMs) >= RETENTION_24H_MS);
+      if (expiredMsgs.length) sweepExpiredChallengeChatMsgs(cid, expiredMsgs);
+      const msgs = allMsgs.filter((m) => !m.createdAtMs || nowMs - Number(m.createdAtMs) < RETENTION_24H_MS);
 
       if (!feedEl) return;
       if (!msgs.length) {
@@ -10062,6 +11495,7 @@ function setupChallengeHandlers() {
       return showToast("Create / তৈরী বর্তমানে বন্ধ আছে।", "warning");
     }
     if (!state.user || !state.profile) return openAuthModal("login");
+    if (requireVerifiedPhone()) return;
     if (state.profile.banned) return showToast("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।", "error");
     const submitBtn = e.target.querySelector('button[type="submit"]');
 
@@ -10109,6 +11543,10 @@ function setupChallengeHandlers() {
           updatedAt: serverTimestamp()
         });
 
+        const nowMs = Date.now();
+        const expiresAtMs = nowMs + CHALLENGE_PUBLIC_WINDOW_MS;
+        const graceExpiresAtMs = expiresAtMs + CHALLENGE_REPUBLISH_GRACE_MS;
+
         tx.set(doc(db, "custom_challenges", cid), {
           id: cid,
           creatorUid: state.user.uid,
@@ -10130,12 +11568,16 @@ function setupChallengeHandlers() {
           opponentGameUid: "",
           opponentNote: "",
           status: "open",
-          createdAtMs: Date.now(),
+          publishedAtMs: nowMs,
+          expiresAtMs,
+          graceExpiresAtMs,
+          republishCount: 0,
+          createdAtMs: nowMs,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp()
         });
 
-        const txId = `tx_ch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const txId = `tx_ch_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
         tx.set(doc(db, "transactions", txId), {
           id: txId,
           uid: state.user.uid,
@@ -10144,7 +11586,7 @@ function setupChallengeHandlers() {
           title: `কাস্টম চ্যালেঞ্জ তৈরি: ${title}`,
           description: `${mode} · ${map}`,
           balanceType: "deposit",
-          createdAtMs: Date.now(),
+          createdAtMs: nowMs,
           createdAt: serverTimestamp()
         });
       });
@@ -10159,7 +11601,7 @@ function setupChallengeHandlers() {
       document.getElementById("chEntryFee").value = "50";
       updateChallengePrizePreview();
       state.challengeFilter = "upcoming";
-      showToast("কাস্টম চ্যালেঞ্জ পাবলিশ হয়েছে! Upcoming সেকশনে সবাই দেখতে পাবে।", "success");
+      showToast("কাস্টম চ্যালেঞ্জ পাবলিশ হয়েছে! Upcoming ও All-এ ৫ মিনিটের জন্য দেখা যাবে।", "success");
       document.querySelector('[data-challenge-tab="open"]')?.click();
       renderChallengesView();
     } catch (err) {
@@ -10172,8 +11614,10 @@ function setupChallengeHandlers() {
   const handleChallengeListClick = (e) => {
     const accBtn = e.target.closest("[data-accept-challenge]");
     if (accBtn) return openAcceptChallengeModal(accBtn.dataset.acceptChallenge);
+    const repBtn = e.target.closest("[data-republish-challenge]");
+    if (repBtn) return republishChallenge(repBtn.dataset.republishChallenge, repBtn);
     const canBtn = e.target.closest("[data-cancel-challenge]");
-    if (canBtn) return cancelOpenChallenge(canBtn.dataset.cancelChallenge);
+    if (canBtn) return cancelOpenChallenge(canBtn.dataset.cancelChallenge, canBtn);
     const rulesBtn = e.target.closest("[data-challenge-rules]");
     if (rulesBtn) return openChallengeRulesModal();
     const roomBtn = e.target.closest("[data-challenge-room]");
@@ -10210,6 +11654,10 @@ const ADMIN_LIVE_REFRESH_PAGES = new Set([
 
 function pushAdminPage(page) {
   if (!page || !page.type) return;
+  if (!canAccessAdminPage(page.type)) {
+    showToast("এই সেকশনে আপনার অ্যাক্সেস নেই।", "error");
+    return;
+  }
   closeAdminFullscreenTextEditor(false);
   if (!Array.isArray(state.adminPageStack)) state.adminPageStack = [];
   state.adminPageStack.push(page);
@@ -10353,6 +11801,7 @@ function closeAdminFullscreenTextEditor(syncChanges = true) {
 function getAdminSubPageMeta(page) {
   const t = page?.type || "overview";
   const metaMap = {
+    admin_access: { title: "Admin Access কন্ট্রোল", sub: "ইমেইল দিয়ে আলাদা অ্যাডমিন অ্যাক্সেস ও পারমিশন দিন" },
     overview: { title: "ড্যাশবোর্ড ও ব্রডকাস্ট", sub: "লাইভ আয়-ব্যয় ও সকল প্লেয়ারকে নোটিফিকেশন" },
     categories: { title: "ক্যাটাগরি", sub: "টুর্নামেন্টের গেম ক্যাটাগরি যোগ, এডিট ও সাজান" },
     category_form: {
@@ -10385,6 +11834,7 @@ function getAdminSubPageMeta(page) {
     shop_products: { title: "শপ প্রোডাক্ট ম্যানেজমেন্ট", sub: "গেমিং শপের সব প্রোডাক্ট ও দাম এডিট করুন" },
     shop_product_add: { title: "নতুন শপ প্রোডাক্ট", sub: "শপে নতুন প্রোডাক্ট যুক্ত করুন" },
     create_settings: { title: "Create / তৈরী সেটিং", sub: "কাস্টম চ্যালেঞ্জ সিস্টেম চালু বা বন্ধ করুন" },
+    ludo_settings: { title: "লুডু গেম সেটিং", sub: "টিয়ার, বেট, উইন অ্যামাউন্ট ও কমিশন % নিয়ন্ত্রণ" },
     community_chat: { title: "কমিউনিটি চ্যাট লোগো", sub: "হোম স্ক্রিন আইকন ক্রপ ও আপডেট করুন" },
     disputes: { title: "ডিসপিউট ও রিপোর্ট", sub: "প্লেয়ারদের চিটিং ও নিয়ম ভঙ্গের অভিযোগ" },
     content: { title: "স্লাইডার ও নোটিশ", sub: "হোম ব্যানার, মারকিউ নোটিশ ও পপআপ ঘোষণা সেট করুন" },
@@ -10393,7 +11843,8 @@ function getAdminSubPageMeta(page) {
     content_popup_form: { title: "পপআপ স্লাইড এডিটর", sub: "ছবি, শিরোনাম, লিংক ও বিস্তারিত বার্তা সেট করুন" },
     content_banner: { title: "হিরো স্লাইডার ব্যানার", sub: "হোম ব্যানার স্লাইডার ম্যানেজ করুন" },
     content_banner_form: { title: "ব্যানার এডিটর", sub: "হিরো ব্যানারের ছবি, শিরোনাম ও লিংক সেট করুন" },
-    settings: { title: "সেটিংস ও প্রোমো", sub: "রেফার বোনাস, লাকি স্পিন, প্রোমো ও পাসকোড কন্ট্রোল" },
+    settings: { title: "সেটিংস ও প্রোমো", sub: "অ্যাপ লোগো, রেফার বোনাস, লাকি স্পিন, প্রোমো ও পাসকোড" },
+    settings_logo: { title: "অ্যাপের লোগো পরিবর্তন", sub: "নতুন লোগো আপলোড, ক্রপ ও প্রিভিউ সেট করুন" },
     settings_general: { title: "রেফার, কমিশন ও মেইনটেন্যান্স", sub: "সাধারণ অ্যাপ লিমিট ও মেইনটেন্যান্স কন্ট্রোল" },
     settings_daily_bonus: { title: "ডেইলি বোনাস কন্ট্রোল", sub: "প্রতিদিনের বোনাসের পরিমাণ ও সময়সীমা" },
     settings_spin: { title: "লাকি স্পিন বোর্ড ও গোপন %", sub: "স্পিন ঘরের পুরস্কার ও উইনিং চান্স" },
@@ -10459,14 +11910,22 @@ function renderAdminHub(container) {
     </button>
   `;
 
-  container.innerHTML = `
-    <div class="adm-hub-kpi-strip">
-      <div class="adm-hub-kpi-item"><span>মোট Approved ডিপোজিট</span><strong class="tabular">৳${totalDep}</strong></div>
-      <div class="adm-hub-kpi-item"><span>মোট Paid উইথড্র</span><strong class="tabular">৳${totalWd}</strong></div>
-      <div class="adm-hub-kpi-item"><span>মোট ইউজার</span><strong class="tabular">${state.adminUsers.length} জন</strong></div>
-      <div class="adm-hub-kpi-item"><span>সক্রিয় ম্যাচ</span><strong class="tabular">${activeMatches} টি</strong></div>
-    </div>
+  const kpiCards = [];
+  if (hasAnyAdminPermission(["deposits", "overview"])) {
+    kpiCards.push(`<div class="adm-hub-kpi-item"><span>মোট Approved ডিপোজিট</span><strong class="tabular">৳${totalDep}</strong></div>`);
+  }
+  if (hasAnyAdminPermission(["withdrawals", "overview"])) {
+    kpiCards.push(`<div class="adm-hub-kpi-item"><span>মোট Paid উইথড্র</span><strong class="tabular">৳${totalWd}</strong></div>`);
+  }
+  if (hasAnyAdminPermission(["users", "overview"])) {
+    kpiCards.push(`<div class="adm-hub-kpi-item"><span>মোট ইউজার</span><strong class="tabular">${state.adminUsers.length} জন</strong></div>`);
+  }
+  if (hasAnyAdminPermission(["matches", "overview"])) {
+    kpiCards.push(`<div class="adm-hub-kpi-item"><span>সক্রিয় ম্যাচ</span><strong class="tabular">${activeMatches} টি</strong></div>`);
+  }
 
+  const quickControlsHtml = hasAdminPermission("quick_controls")
+    ? `
     <div class="card-surface" style="margin-bottom:16px;">
       <h3 class="card-title" style="margin-bottom:10px;">দ্রুত কন্ট্রোল ও সুইচ</h3>
       <div class="adm-quick-toggle-list">
@@ -10492,47 +11951,92 @@ function renderAdminHub(container) {
           <button type="button" id="admHubTestSoundBtn" class="btn btn-sky btn-xs">সাউন্ড টেস্ট</button>
         </div>
       </div>
-    </div>
+    </div>`
+    : "";
 
-    <div class="adm-hub-group">
-      <h3 class="adm-hub-group-title">টুর্নামেন্ট ও ম্যাচ কন্ট্রোল</h3>
-      <div class="adm-hub-grid">
-        ${renderHubCard("categories", "🗂️", "ক্যাটাগরি", `${state.categories.length}টি ক্যাটাগরি`)}
-        ${renderHubCard("matches", "🎮", "ম্যাচ ও রেজাল্ট", `${state.matches.length}টি ম্যাচ`)}
-        ${renderHubCard("challenges", "⚔️", "কাস্টম চ্যালেঞ্জ", "1v1 / 2v2 / 4v4", unseenCompletedCount)}
-        ${renderHubCard("disputes", "🚨", "ডিসপিউট ও রিপোর্ট", "অভিযোগ পর্যালোচনা", openDisputeCount)}
-        ${renderHubCard("rules", "📜", "Rules কন্ট্রোল", "Create Match ও গেম রুলস")}
-        ${renderHubCard("create_settings", "⚡", "Create / তৈরী সেটিং", "কাস্টম চ্যালেঞ্জ On/Off")}
-      </div>
-    </div>
+  const rootEmailKey = normalizeAdminEmailKey(BRAND_CONFIG.adminEmail);
+  const rootIncludedInRoles = (state.adminRoles || []).some((r) => normalizeAdminEmailKey(r.email) === rootEmailKey);
+  const rootIsActiveOutsideRoles = !state.rootRevoked && !rootIncludedInRoles;
+  const activeRolesCount = (state.adminRoles || []).filter((r) => r.active === true).length + (rootIsActiveOutsideRoles ? 1 : 0);
+  const totalRolesCount = (state.adminRoles || []).length + (rootIsActiveOutsideRoles ? 1 : 0);
 
+  const superAdminAccessHtml = state.isSuperAdmin
+    ? `
     <div class="adm-hub-group">
-      <h3 class="adm-hub-group-title">ওয়ালেট, পেমেন্ট ও অর্ডার</h3>
-      <div class="adm-hub-grid">
-        ${renderHubCard("deposits", "💳", "ডিপোজিট", "রিকোয়েস্ট অনুমোদন", pendingDepCount)}
-        ${renderHubCard("withdrawals", "💸", "উইথড্র", "পেমেন্ট ও রিফান্ড", pendingWdCount)}
-        ${renderHubCard("topups", "💎", "টপ-আপ ও শপ অর্ডার", "ডেলিভারি ম্যানেজ", pendingTopupCount)}
-        ${renderHubCard("payment", "🏦", "পেমেন্ট ও লিমিট", "bKash / Nagad / সময়")}
-        ${renderHubCard("topup_settings", "🛍️", "টপ-আপ ও শপ সেটিং", "অফার ও মূল্য নিয়ন্ত্রণ")}
-        ${renderHubCard("users", "👥", "ইউজার", `${state.adminUsers.length} জন নিবন্ধিত`)}
+      <h3 class="adm-hub-group-title">সুপার অ্যাডমিন অ্যাক্সেস কন্ট্রোল</h3>
+      <div class="adm-hub-grid adm-hub-grid-single">
+        ${renderHubCard("admin_access", "🛡️", "Admin Access", `${activeRolesCount}টি সক্রিয় ইমেইল · মোট ${totalRolesCount}টি`)}
       </div>
-    </div>
+    </div>`
+    : "";
 
-    <div class="adm-hub-group">
-      <h3 class="adm-hub-group-title">অ্যাপ কনটেন্ট, সেটিংস ও তথ্য</h3>
-      <div class="adm-hub-grid">
-        ${renderHubCard("overview", "📊", "ড্যাশবোর্ড ও ব্রডকাস্ট", "আয়-ব্যয় ও নোটিফিকেশন")}
-        ${renderHubCard("content", "🖼️", "স্লাইডার ও নোটিশ", "নোটিশ, পপআপ, ব্যানার")}
-        ${renderHubCard("settings", "⚙️", "সেটিংস ও প্রোমো", "রেফার, স্পিন, প্রোমো, পাসকোড")}
-        ${renderHubCard("community_chat", "💬", "কমিউনিটি চ্যাট", "হোম চ্যাট লোগো ক্রপ")}
-        ${renderHubCard("quests", "🎯", "মিশন ও টাস্ক", "ডেইলি ও সাপ্তাহিক মিশন")}
-        ${renderHubCard("faqs", "❓", "প্রশ্ন ও উত্তর (FAQ)", "হোম FAQ তালিকা")}
-        ${renderHubCard("guides", "📘", "FULL GUIDE", "টিউটোরিয়াল ও গাইড")}
-        ${renderHubCard("support", "🎧", "Support ও সোশ্যাল", "অফিসিয়াল সাপোর্ট লিংক")}
-        ${renderHubCard("privacy_policy", "🔒", "Privacy Policy", "নীতিমালা এডিটর")}
-        ${renderHubCard("developer_info", "💻", "Developer Info", "ABOUT পেজ তথ্য")}
+  const myGrantedCount = getDelegatedGrantedList(state.delegatedAdminRole).length;
+  const isDelegatedFullControl = !isActiveRootOwner(state.user) && hasAdminPermission("admin_control");
+  const delegatedBannerHtml = !isActiveRootOwner(state.user)
+    ? `
+    <div class="card-surface adm-delegated-banner" style="margin-bottom:14px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div>
+          <strong style="font-size:14px;">${isDelegatedFullControl ? "👑 ফুল অ্যাডমিন কন্ট্রোল" : "🛡️ সাব-অ্যাডমিন প্যানেল"}</strong>
+          <p class="row-sub" data-i18n-skip="true">${esc(state.user?.email || "")}${state.delegatedAdminRole?.note ? ` · ${esc(state.delegatedAdminRole.note)}` : ""}</p>
+        </div>
+        <span class="status-label status-approved">${isDelegatedFullControl ? "ফুল কন্ট্রোল সক্রিয়" : `${myGrantedCount}টি অনুমোদিত সেকশন`}</span>
       </div>
-    </div>
+    </div>`
+    : "";
+
+  const renderPermissionGroup = (groupTitle, cardDefs) => {
+    const allowedCards = cardDefs.filter((def) => hasAdminPermission(def.perm));
+    if (!allowedCards.length) return "";
+    return `
+      <div class="adm-hub-group">
+        <h3 class="adm-hub-group-title">${esc(groupTitle)}</h3>
+        <div class="adm-hub-grid">
+          ${allowedCards.map((d) => renderHubCard(d.type, d.icon, d.title, d.sub, d.badge || 0)).join("")}
+        </div>
+      </div>`;
+  };
+
+  const tournamentGroupHtml = renderPermissionGroup("টুর্নামেন্ট ও ম্যাচ কন্ট্রোল", [
+    { perm: "categories", type: "categories", icon: "🗂️", title: "ক্যাটাগরি", sub: `${state.categories.length}টি ক্যাটাগরি` },
+    { perm: "matches", type: "matches", icon: "🎮", title: "ম্যাচ ও রেজাল্ট", sub: `${state.matches.length}টি ম্যাচ` },
+    { perm: "challenges", type: "challenges", icon: "⚔️", title: "কাস্টম চ্যালেঞ্জ", sub: "1v1 / 2v2 / 4v4", badge: unseenCompletedCount },
+    { perm: "disputes", type: "disputes", icon: "🚨", title: "ডিসপিউট ও রিপোর্ট", sub: "অভিযোগ পর্যালোচনা", badge: openDisputeCount },
+    { perm: "rules", type: "rules", icon: "📜", title: "Rules কন্ট্রোল", sub: "Create Match ও গেম রুলস" },
+    { perm: "create_settings", type: "create_settings", icon: "⚡", title: "Create / তৈরী সেটিং", sub: "কাস্টম চ্যালেঞ্জ On/Off" },
+    { perm: "ludo_settings", type: "ludo_settings", icon: "🎲", title: "লুডু গেম সেটিং", sub: "টিয়ার, বেট, উইন ও কমিশন %" }
+  ]);
+
+  const walletGroupHtml = renderPermissionGroup("ওয়ালেট, পেমেন্ট ও অর্ডার", [
+    { perm: "deposits", type: "deposits", icon: "💳", title: "ডিপোজিট", sub: "রিকোয়েস্ট অনুমোদন", badge: pendingDepCount },
+    { perm: "withdrawals", type: "withdrawals", icon: "💸", title: "উইথড্র", sub: "পেমেন্ট ও রিফান্ড", badge: pendingWdCount },
+    { perm: "topups", type: "topups", icon: "💎", title: "টপ-আপ ও শপ অর্ডার", sub: "ডেলিভারি ম্যানেজ", badge: pendingTopupCount },
+    { perm: "payment", type: "payment", icon: "🏦", title: "পেমেন্ট ও লিমিট", sub: "bKash / Nagad / সময়" },
+    { perm: "topup_settings", type: "topup_settings", icon: "🛍️", title: "টপ-আপ ও শপ সেটিং", sub: "অফার ও মূল্য নিয়ন্ত্রণ" },
+    { perm: "users", type: "users", icon: "👥", title: "ইউজার", sub: `${state.adminUsers.length} জন নিবন্ধিত` }
+  ]);
+
+  const contentGroupHtml = renderPermissionGroup("অ্যাপ কনটেন্ট, সেটিংস ও তথ্য", [
+    { perm: "overview", type: "overview", icon: "📊", title: "ড্যাশবোর্ড ও ব্রডকাস্ট", sub: "আয়-ব্যয় ও নোটিফিকেশন" },
+    { perm: "content", type: "content", icon: "🖼️", title: "স্লাইডার ও নোটিশ", sub: "নোটিশ, পপআপ, ব্যানার" },
+    { perm: "settings", type: "settings", icon: "⚙️", title: "সেটিংস ও প্রোমো", sub: state.isSuperAdmin ? "অ্যাপ লোগো, রেফার, স্পিন, প্রোমো, পাসকোড" : "অ্যাপ লোগো, রেফার, ডেইলি বোনাস, স্পিন" },
+    { perm: "community_chat", type: "community_chat", icon: "💬", title: "কমিউনিটি চ্যাট", sub: "হোম চ্যাট লোগো ক্রপ" },
+    { perm: "quests", type: "quests", icon: "🎯", title: "মিশন ও টাস্ক", sub: "ডেইলি ও সাপ্তাহিক মিশন" },
+    { perm: "faqs", type: "faqs", icon: "❓", title: "প্রশ্ন ও উত্তর (FAQ)", sub: "হোম FAQ তালিকা" },
+    { perm: "guides", type: "guides", icon: "📘", title: "FULL GUIDE", sub: "টিউটোরিয়াল ও গাইড" },
+    { perm: "support", type: "support", icon: "🎧", title: "Support ও সোশ্যাল", sub: "অফিসিয়াল সাপোর্ট লিংক" },
+    { perm: "privacy_policy", type: "privacy_policy", icon: "🔒", title: "Privacy Policy", sub: "নীতিমালা এডিটর" },
+    { perm: "developer_info", type: "developer_info", icon: "💻", title: "Developer Info", sub: "ABOUT পেজ তথ্য" }
+  ]);
+
+  container.innerHTML = `
+    ${delegatedBannerHtml}
+    ${kpiCards.length ? `<div class="adm-hub-kpi-strip">${kpiCards.join("")}</div>` : ""}
+    ${superAdminAccessHtml}
+    ${quickControlsHtml}
+    ${tournamentGroupHtml}
+    ${walletGroupHtml}
+    ${contentGroupHtml}
   `;
 
   document.getElementById("admHubToggleMaintBtn")?.addEventListener("click", async (ev) => {
@@ -10591,6 +12095,8 @@ function renderAdminView(force = false) {
     return;
   }
 
+  document.getElementById("lockAdminBtn")?.classList.remove("hidden");
+
   deniedBox.classList.add("hidden");
   if (!state.adminUnlocked) {
     closeAdminFullscreenTextEditor(false);
@@ -10598,6 +12104,13 @@ function renderAdminView(force = false) {
     gateHeader?.classList.remove("hidden");
     gateBox.classList.remove("hidden");
     workspace.classList.add("hidden");
+    const gatePromptEl = document.getElementById("adminGateEmailPrompt");
+    if (gatePromptEl) {
+      const emailDisplay = esc(state.user?.email || "");
+      gatePromptEl.innerHTML = isActiveRootOwner(state.user)
+        ? `স্বাগতম <strong data-i18n-skip="true">${emailDisplay}</strong>! নিরাপত্তার জন্য অ্যাডমিন পাসকোড দিন।`
+        : `স্বাগতম <strong data-i18n-skip="true">${emailDisplay}</strong>! অ্যাডমিন প্যানেলে প্রবেশ করতে আপনার নির্ধারিত পাসওয়ার্ড দিন।`;
+    }
     return;
   }
 
@@ -10625,6 +12138,15 @@ function renderAdminView(force = false) {
   subPageView?.classList.remove("hidden");
 
   const topPage = stack[stack.length - 1];
+  if (!canAccessAdminPage(topPage.type)) {
+    state.adminPageStack = [];
+    hubView?.classList.remove("hidden");
+    subPageView?.classList.add("hidden");
+    state.adminTab = "hub";
+    if (hubBody) renderAdminHub(hubBody);
+    return;
+  }
+
   state.adminTab = topPage.type;
   const meta = getAdminSubPageMeta(topPage);
   const titleEl = document.getElementById("adminSubPageTitle");
@@ -10656,7 +12178,8 @@ function renderAdminView(force = false) {
   }
 
   const t = topPage.type;
-  if (t === "overview") renderAdminOverview(content);
+  if (t === "admin_access") renderAdminAccessPage(content);
+  else if (t === "overview") renderAdminOverview(content);
   else if (t === "deposits") renderAdminDeposits(content);
   else if (t === "deposit_reject") renderAdminDepositRejectPage(content, topPage.depositId);
   else if (t === "withdrawals") renderAdminWithdrawals(content);
@@ -10667,6 +12190,7 @@ function renderAdminView(force = false) {
   else if (t === "shop_products") renderAdminShopProductsPage(content);
   else if (t === "shop_product_add") renderAdminShopProductAddPage(content);
   else if (t === "create_settings") renderAdminCreateSettings(content);
+  else if (t === "ludo_settings") renderAdminLudoSettings(content);
   else if (t === "community_chat") renderAdminCommunityChatSettings(content);
   else if (t === "matches") renderAdminMatches(content);
   else if (t === "matches_cat") renderAdminMatchesCatPage(content, topPage.categoryId);
@@ -10688,6 +12212,7 @@ function renderAdminView(force = false) {
   else if (t === "content_banner") renderAdminContentBannerPage(content);
   else if (t === "content_banner_form") renderAdminContentBannerFormPage(content, topPage.editIdx);
   else if (t === "settings") renderAdminSettings(content);
+  else if (t === "settings_logo") renderAdminSettingsLogoPage(content);
   else if (t === "settings_general") renderAdminSettingsGeneralPage(content);
   else if (t === "settings_daily_bonus") renderAdminSettingsDailyBonusPage(content);
   else if (t === "settings_spin") renderAdminSettingsSpinPage(content);
@@ -10712,7 +12237,7 @@ function renderAdminView(force = false) {
   else if (t === "image_preview") renderAdminImagePreviewPage(content, topPage.src, topPage.title);
   else if (t === "text_preview") renderAdminTextPreviewPage(content, topPage.title, topPage.body);
   else if (t === "dev_preview") renderAdminDevPreviewPage(content, topPage.data);
-  else renderAdminOverview(content);
+  else resetAdminPages();
 }
 
 function renderAdminOverview(container) {
@@ -10787,15 +12312,13 @@ function renderAdminDeposits(container) {
     container.innerHTML = `<div class="empty-state">কোনো ডিপোজিট রিকোয়েস্ট নেই।</div>`;
     return;
   }
+  const canInspectUser = hasAdminPermission("users");
   container.innerHTML = state.adminDeposits
     .map((d) => {
       const avatarUser = resolveAdminRequestAvatarUser(d);
       const displayName = d.userName || avatarUser.name;
-      return `
-      <div class="admin-item-card">
-        <div class="adm-req-top">
-          <div class="adm-req-user-row">
-            <button
+      const avatarHtml = canInspectUser
+        ? `<button
               type="button"
               class="adm-req-avatar-btn"
               data-adm-inspect-user="${esc(d.uid || "")}"
@@ -10803,7 +12326,13 @@ function renderAdminDeposits(container) {
               data-fallback-numid="${esc(d.userNumericId || "")}"
               title="ইউজারের তথ্য দেখুন"
               aria-label="ইউজারের তথ্য দেখুন"
-            >${buildAvatarInnerHtml(avatarUser)}</button>
+            >${buildAvatarInnerHtml(avatarUser)}</button>`
+        : `<div class="adm-req-avatar-btn" aria-hidden="true">${buildAvatarInnerHtml(avatarUser)}</div>`;
+      return `
+      <div class="admin-item-card">
+        <div class="adm-req-top">
+          <div class="adm-req-user-row">
+            ${avatarHtml}
             <div class="adm-req-user-meta">
               <strong class="adm-req-title" data-i18n-skip="true">${esc(displayName)} (#${esc(d.userNumericId || "—")}) · ৳${Number(d.amount || 0)}</strong>
               <p class="row-sub">${esc(String(d.method || "").toUpperCase())} · নম্বর: <span data-i18n-skip="true">${esc(d.senderPhone || "—")}</span> · TrxID: <code>${esc(d.trxId || "—")}</code></p>
@@ -10897,15 +12426,13 @@ function renderAdminWithdrawals(container) {
     container.innerHTML = `<div class="empty-state">কোনো উইথড্র রিকোয়েস্ট নেই।</div>`;
     return;
   }
+  const canInspectUser = hasAdminPermission("users");
   container.innerHTML = state.adminWithdrawals
     .map((w) => {
       const avatarUser = resolveAdminRequestAvatarUser(w);
       const displayName = w.userName || avatarUser.name;
-      return `
-      <div class="admin-item-card">
-        <div class="adm-req-top">
-          <div class="adm-req-user-row">
-            <button
+      const avatarHtml = canInspectUser
+        ? `<button
               type="button"
               class="adm-req-avatar-btn"
               data-adm-inspect-user="${esc(w.uid || "")}"
@@ -10913,7 +12440,13 @@ function renderAdminWithdrawals(container) {
               data-fallback-numid="${esc(w.userNumericId || "")}"
               title="ইউজারের তথ্য দেখুন"
               aria-label="ইউজারের তথ্য দেখুন"
-            >${buildAvatarInnerHtml(avatarUser)}</button>
+            >${buildAvatarInnerHtml(avatarUser)}</button>`
+        : `<div class="adm-req-avatar-btn" aria-hidden="true">${buildAvatarInnerHtml(avatarUser)}</div>`;
+      return `
+      <div class="admin-item-card">
+        <div class="adm-req-top">
+          <div class="adm-req-user-row">
+            ${avatarHtml}
             <div class="adm-req-user-meta">
               <strong class="adm-req-title" data-i18n-skip="true">${esc(displayName)} (#${esc(w.userNumericId || "—")}) · ৳${Number(w.amount || 0)}</strong>
               <p class="row-sub">${esc(String(w.method || "").toUpperCase())}${w.accountType ? ` (${esc(w.accountType)})` : ""} · নম্বর: <span data-i18n-skip="true">${esc(w.phone || "—")}</span></p>
@@ -10941,8 +12474,9 @@ function sortMatchesSoonestFirst(a, b) {
 }
 
 function renderAdminMatches(container) {
-  const totalMatches = state.matches.length;
-  const totalActive = state.matches.filter((m) => {
+  const visibleMatches = state.matches.filter((m) => !isMatchExpiredCompleted(m));
+  const totalMatches = visibleMatches.length;
+  const totalActive = visibleMatches.filter((m) => {
     const st = getEffectiveMatchStatus(m);
     return st === "upcoming" || st === "live";
   }).length;
@@ -10965,7 +12499,7 @@ function renderAdminMatches(container) {
       </button>
       ${state.categories
         .map((c) => {
-          const catMatches = state.matches.filter((m) => m.categoryId === c.id);
+          const catMatches = visibleMatches.filter((m) => m.categoryId === c.id);
           const activeCount = catMatches.filter((m) => {
             const st = getEffectiveMatchStatus(m);
             return st === "upcoming" || st === "live";
@@ -10995,7 +12529,9 @@ function renderAdminMatchesCatPage(container, categoryId) {
   }
 
   const catNameMap = Object.fromEntries(state.categories.map((c) => [c.id, c.name]));
-  const rawList = isAll ? [...state.matches] : state.matches.filter((m) => m.categoryId === categoryId);
+  const rawList = (isAll ? [...state.matches] : state.matches.filter((m) => m.categoryId === categoryId)).filter(
+    (m) => !isMatchExpiredCompleted(m)
+  );
 
   const activeMatches = rawList
     .filter((m) => {
@@ -11321,6 +12857,9 @@ function renderAdminMatchFormPage(container, categoryId = "all", matchId = "") {
       maxSlots,
       startTime: startMs,
       status: document.getElementById("admMStatus").value,
+      ...(document.getElementById("admMStatus").value === "completed"
+        ? { completedAtMs: existingMatch?.completedAtMs || Date.now() }
+        : {}),
       ruleId: selectedRuleId === "__legacy__" ? "" : (chosenRuleObj?.id || selectedRuleId),
       rules: resolvedRuleText,
       updatedAt: serverTimestamp()
@@ -11620,7 +13159,12 @@ async function renderAdminMatchResultPage(container, matchId) {
               ...resultsArr
             ]
           : resultsArr;
-        await updateDoc(doc(db, "matches", matchId), { status: "completed", results: mergedResults, updatedAt: serverTimestamp() });
+        await updateDoc(doc(db, "matches", matchId), {
+          status: "completed",
+          completedAtMs: Date.now(),
+          results: mergedResults,
+          updatedAt: serverTimestamp()
+        });
         const topWinner = [...resultsArr].sort((a, b) => (b.prize || 0) - (a.prize || 0))[0];
         if (topWinner && Number(topWinner.prize || 0) > 0) {
           const feedId = `feed_win_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -12535,6 +14079,314 @@ function renderAdminCreateSettings(container) {
     } catch (err) {
       btn.disabled = false;
       showToast("স্ট্যাটাস পরিবর্তন ব্যর্থ: " + (err.message || ""), "error");
+    }
+  });
+}
+
+function renderAdminLudoSettings(container) {
+  const isEnabled = state.appConfig?.ludoEnabled !== false;
+  const commPct = getLudoCommissionPercent(state.appConfig);
+  const draftTiers = getConfiguredLudoTiers(state.appConfig).map((t) => ({ ...t }));
+
+  const renderTierRows = () => {
+    const listEl = document.getElementById("admLudoTiersList");
+    if (!listEl) return;
+    listEl.innerHTML = draftTiers.map((t, idx) => `
+      <div class="adm-ludo-tier-row" data-ludo-row="${idx}">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:13px;color:var(--text-primary);">#${idx + 1} · ${esc(t.name || "Tier")}</strong>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-secondary);cursor:pointer;">
+              <input type="checkbox" class="adm-ludo-active" data-idx="${idx}" ${t.active !== false ? "checked" : ""} /> সক্রিয়
+            </label>
+            <button type="button" class="btn btn-danger btn-xs" data-adm-ludo-del="${idx}">মুছুন</button>
+          </div>
+        </div>
+        <div class="adm-ludo-tier-grid">
+          <div class="form-group">
+            <label>টিয়ারের নাম</label>
+            <input type="text" class="adm-ludo-name" data-idx="${idx}" maxlength="40" value="${esc(t.name)}" />
+          </div>
+          <div class="form-group">
+            <label>Bet (৳)</label>
+            <input type="number" class="adm-ludo-bet" data-idx="${idx}" min="5" max="50000" value="${Number(t.betAmount)}" />
+          </div>
+          <div class="form-group">
+            <label>Win (৳)</label>
+            <input type="number" class="adm-ludo-win" data-idx="${idx}" min="0" max="100000" value="${Number(t.winAmount)}" />
+          </div>
+        </div>
+      </div>
+    `).join("") || `<p class="empty-msg">কোনো লুডু টিয়ার নেই। নিচ থেকে নতুন টিয়ার যোগ করুন।</p>`;
+  };
+
+  container.innerHTML = `
+    <div class="card-surface" style="margin-bottom:14px;">
+      <div class="adm-topup-status-bar">
+        <div>
+          <h3 class="card-title" style="margin:0 0 4px;">লুডু গেম কন্ট্রোল (Others → Ludo)</h3>
+          <p class="row-sub" style="margin:0;">
+            বর্তমান স্ট্যাটাস:
+            <span class="status-label ${isEnabled ? "status-approved" : "status-rejected"}">
+              ${isEnabled ? "চালু (On)" : "বন্ধ (Off)"}
+            </span>
+          </p>
+        </div>
+        <button type="button" id="admToggleLudoEnabledBtn" class="btn ${isEnabled ? "btn-danger" : "btn-emerald"} btn-sm">
+          ${isEnabled ? "লুডু বন্ধ করুন (Off)" : "লুডু চালু করুন (On)"}
+        </button>
+      </div>
+    </div>
+
+    <div class="card-surface" style="margin-bottom:14px;">
+      <h3 class="card-title" style="margin-bottom:8px;">প্ল্যাটফর্ম কমিশন (%) ও টিয়ার অ্যামাউন্ট</h3>
+      <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:12px;">
+        <div class="form-group" style="flex:1;min-width:140px;margin:0;">
+          <label for="admLudoCommPctInput">কমিশন (%)</label>
+          <input id="admLudoCommPctInput" type="number" min="0" max="50" step="0.5" value="${commPct}" />
+        </div>
+        <button type="button" id="admLudoRecalcBtn" class="btn btn-sky btn-sm">কমিশন অনুযায়ী সব উইন হিসাব করুন</button>
+      </div>
+
+      <div id="admLudoTiersList"></div>
+
+      <div class="admin-btn-row" style="margin-top:12px;">
+        <button type="button" id="admLudoAddTierBtn" class="btn btn-secondary btn-sm">+ নতুন টিয়ার যোগ করুন</button>
+        <button type="button" id="admLudoSaveAllBtn" class="btn btn-primary btn-sm" style="flex:1;">সেটিং সংরক্ষণ করুন</button>
+      </div>
+    </div>
+
+    <div class="card-surface">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+        <h3 class="card-title" style="margin:0;">সক্রিয় ও সাম্প্রতিক লুডু ম্যাচ</h3>
+        <button type="button" id="admLudoRefreshMatchesBtn" class="btn btn-outline btn-xs">রিফ্রেশ</button>
+      </div>
+      <div id="admLudoMatchesBox"><p class="row-sub">লোড হচ্ছে...</p></div>
+    </div>
+  `;
+
+  renderTierRows();
+
+  const listEl = document.getElementById("admLudoTiersList");
+  listEl?.addEventListener("input", (e) => {
+    const idx = Number(e.target.dataset.idx);
+    if (!Number.isInteger(idx) || !draftTiers[idx]) return;
+    if (e.target.classList.contains("adm-ludo-name")) {
+      draftTiers[idx].name = e.target.value;
+    } else if (e.target.classList.contains("adm-ludo-bet")) {
+      draftTiers[idx].betAmount = Math.round(Number(e.target.value || 0));
+    } else if (e.target.classList.contains("adm-ludo-win")) {
+      draftTiers[idx].winAmount = Math.round(Number(e.target.value || 0));
+    }
+  });
+  listEl?.addEventListener("change", (e) => {
+    const idx = Number(e.target.dataset.idx);
+    if (!Number.isInteger(idx) || !draftTiers[idx]) return;
+    if (e.target.classList.contains("adm-ludo-active")) {
+      draftTiers[idx].active = e.target.checked;
+    }
+  });
+  listEl?.addEventListener("click", (e) => {
+    const delBtn = e.target.closest("[data-adm-ludo-del]");
+    if (!delBtn) return;
+    const idx = Number(delBtn.dataset.admLudoDel);
+    if (Number.isInteger(idx) && draftTiers[idx]) {
+      draftTiers.splice(idx, 1);
+      renderTierRows();
+    }
+  });
+
+  document.getElementById("admToggleLudoEnabledBtn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const nextVal = !(state.appConfig?.ludoEnabled !== false);
+      await setDoc(doc(db, "app_config", "public"), { ludoEnabled: nextVal }, { merge: true });
+      showToast(nextVal ? "লুডু গেম চালু করা হয়েছে!" : "লুডু গেম বন্ধ করা হয়েছে!", "success");
+      renderAdminView(true);
+    } catch (err) {
+      btn.disabled = false;
+      showToast("আপডেট ব্যর্থ: " + (err.message || ""), "error");
+    }
+  });
+
+  document.getElementById("admLudoRecalcBtn")?.addEventListener("click", () => {
+    const pct = Math.min(50, Math.max(0, Number(document.getElementById("admLudoCommPctInput")?.value || 0)));
+    draftTiers.forEach((t) => {
+      const bet = Math.max(5, Math.round(Number(t.betAmount || 10)));
+      t.betAmount = bet;
+      t.winAmount = Math.floor(bet * 2 * (1 - pct / 100));
+    });
+    renderTierRows();
+    showToast(`${pct}% কমিশন অনুযায়ী সব Win Amount আপডেট হয়েছে। সেভ করতে ভুলবেন না।`, "info");
+  });
+
+  document.getElementById("admLudoAddTierBtn")?.addEventListener("click", () => {
+    const pct = Math.min(50, Math.max(0, Number(document.getElementById("admLudoCommPctInput")?.value || 10)));
+    const nextBet = 50;
+    draftTiers.push({
+      id: `tier_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      name: `Tier ${draftTiers.length + 1}`,
+      betAmount: nextBet,
+      winAmount: Math.floor(nextBet * 2 * (1 - pct / 100)),
+      active: true,
+      order: draftTiers.length + 1
+    });
+    renderTierRows();
+  });
+
+  document.getElementById("admLudoSaveAllBtn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    const pct = Math.min(50, Math.max(0, Number(document.getElementById("admLudoCommPctInput")?.value ?? 10)));
+    if (!draftTiers.length) return showToast("কমপক্ষে ১টি টিয়ার থাকতে হবে।", "warning");
+
+    const normalized = [];
+    for (let i = 0; i < draftTiers.length; i++) {
+      const t = draftTiers[i];
+      const name = String(t.name || "").trim().slice(0, 40);
+      const bet = Math.round(Number(t.betAmount));
+      const win = Math.round(Number(t.winAmount));
+      if (!name) return showToast(`#${i + 1} টিয়ারের নাম লিখুন।`, "warning");
+      if (!Number.isFinite(bet) || bet < 5 || bet > 50000) {
+        return showToast(`#${i + 1} (${name}) Bet ৳৫ থেকে ৳৫০,০০০-এর মধ্যে হতে হবে।`, "warning");
+      }
+      if (!Number.isFinite(win) || win < 0 || win > bet * 2 || win > 100000) {
+        return showToast(`#${i + 1} (${name}) Win Amount সর্বোচ্চ ৳${Math.min(100000, bet * 2)} হতে পারবে।`, "warning");
+      }
+      const rawId = String(t.id || name.toLowerCase()).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40) || `tier_${i + 1}`;
+      normalized.push({
+        id: rawId,
+        name,
+        betAmount: bet,
+        winAmount: win,
+        active: t.active !== false,
+        order: i + 1
+      });
+    }
+
+    btn.disabled = true;
+    try {
+      const tierMap = buildLudoTierMap(normalized);
+      await setDoc(
+        doc(db, "app_config", "public"),
+        {
+          ludoEnabled: state.appConfig?.ludoEnabled !== false,
+          ludoCommissionPercent: pct,
+          ludoTiers: normalized,
+          ludoTierMap: tierMap
+        },
+        { merge: true }
+      );
+      showToast("লুডু টিয়ার ও কমিশন সেটিং সংরক্ষিত হয়েছে!", "success");
+      renderAdminView(true);
+    } catch (err) {
+      showToast("সেভ করতে সমস্যা: " + (err.message || ""), "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  const loadAdminLudoMatches = async () => {
+    const box = document.getElementById("admLudoMatchesBox");
+    if (!box) return;
+    box.innerHTML = `<p class="row-sub">লোড হচ্ছে...</p>`;
+    try {
+      const snap = await getDocs(query(collection(db, "ludo_matches"), limit(30)));
+      const matchesList = snap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => Number(b.updatedAtMs || b.createdAtMs || 0) - Number(a.updatedAtMs || a.createdAtMs || 0));
+
+      if (!matchesList.length) {
+        box.innerHTML = `<p class="empty-msg">এখনো কোনো লুডু ম্যাচ তৈরি হয়নি।</p>`;
+        return;
+      }
+
+      box.innerHTML = matchesList.map((m) => {
+        const canCancel = m.status === "active" || m.status === "staking";
+        const winnerLabel = m.winnerUid
+          ? (m.winnerUid === m.p1Uid ? m.p1Name : m.p2Name)
+          : "-";
+        return `
+          <div class="history-row" style="margin-bottom:8px;align-items:flex-start;">
+            <div style="min-width:0;flex:1;">
+              <p class="row-title">${esc(m.tierName)} · ${esc(m.p1Name)} vs ${esc(m.p2Name)}</p>
+              <p class="row-sub">
+                Bet: ৳${Number(m.betAmount || 0)} · Win: ৳${Number(m.winAmount || 0)} · স্ট্যাটাস: <strong>${esc(m.status)}</strong>
+                ${m.winnerUid ? ` · বিজয়ী: ${esc(winnerLabel)}` : ""}
+              </p>
+            </div>
+            ${canCancel
+              ? `<button type="button" class="btn btn-danger btn-xs" data-adm-ludo-refund="${esc(m.id)}">Cancel & Refund</button>`
+              : `<span class="status-label ${m.status === "finished" ? "status-approved" : "status-rejected"}">${esc(m.status)}</span>`
+            }
+          </div>
+        `;
+      }).join("");
+    } catch (err) {
+      box.innerHTML = `<p class="row-sub" style="color:#fca5a5;">ম্যাচ লোড করতে সমস্যা হয়েছে: ${esc(err?.message || "")}</p>`;
+    }
+  };
+
+  loadAdminLudoMatches();
+  document.getElementById("admLudoRefreshMatchesBtn")?.addEventListener("click", loadAdminLudoMatches);
+
+  document.getElementById("admLudoMatchesBox")?.addEventListener("click", async (e) => {
+    const cancelBtn = e.target.closest("[data-adm-ludo-refund]");
+    if (!cancelBtn) return;
+    const matchId = cancelBtn.dataset.admLudoRefund;
+    if (!matchId) return;
+    cancelBtn.disabled = true;
+    try {
+      await runTransaction(db, async (tx) => {
+        const mRef = doc(db, "ludo_matches", matchId);
+        const mSnap = await tx.get(mRef);
+        if (!mSnap.exists()) throw new Error("ম্যাচ পাওয়া যায়নি।");
+        const m = mSnap.data();
+        if (m.status !== "active" && m.status !== "staking") {
+          throw new Error("ম্যাচটি ইতিমধ্যে শেষ বা বাতিল হয়েছে।");
+        }
+        const bet = Number(m.betAmount || 0);
+        const nowMs = Date.now();
+        const payList = [];
+        if (m.p1Paid && m.p1Uid) payList.push(m.p1Uid);
+        if (m.p2Paid && m.p2Uid) payList.push(m.p2Uid);
+
+        const userDocs = await Promise.all(payList.map((uid) => tx.get(doc(db, "users", uid))));
+
+        userDocs.forEach((uSnap, idx) => {
+          if (!uSnap.exists()) return;
+          const uid = payList[idx];
+          const uData = uSnap.data();
+          tx.update(doc(db, "users", uid), {
+            depositBalance: Number(uData.depositBalance || 0) + bet,
+            updatedAt: serverTimestamp()
+          });
+          const txId = `tx_ludoadmref_${matchId}_${uid.slice(0, 6)}_${nowMs}`;
+          tx.set(doc(db, "transactions", txId), {
+            id: txId,
+            uid,
+            type: "refund",
+            amount: bet,
+            title: `লুডু ম্যাচ রিফান্ড (${m.tierName || "Ludo"})`,
+            description: "অ্যাডমিন ম্যাচ বাতিল করায় বেটের টাকা ফেরত দেওয়া হয়েছে",
+            balanceType: "deposit",
+            createdAtMs: nowMs,
+            createdAt: serverTimestamp()
+          });
+        });
+
+        tx.update(mRef, {
+          status: "cancelled",
+          finishReason: "admin_cancel",
+          finishedAtMs: nowMs,
+          updatedAtMs: nowMs
+        });
+      });
+      showToast("ম্যাচ বাতিল করে প্লেয়ারদের বেট রিফান্ড করা হয়েছে!", "success");
+      loadAdminLudoMatches();
+    } catch (err) {
+      cancelBtn.disabled = false;
+      showToast("রিফান্ড ব্যর্থ: " + (err?.message || ""), "error");
     }
   });
 }
@@ -13550,7 +15402,7 @@ function renderAdminChallenges(container) {
   let list = [];
   if (curFilter === "upcoming") {
     list = all
-      .filter((c) => c.status === "open")
+      .filter((c) => c.status === "open" && getChallengeTiming(c, now).phase === "public")
       .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
   } else if (curFilter === "live") {
     list = all
@@ -13913,9 +15765,21 @@ function renderAdminSettings(container) {
   const spinRewards = Array.isArray(cfg.spinRewards) && cfg.spinRewards.length >= 2
     ? cfg.spinRewards
     : DEFAULT_APP_CONFIG.spinRewards;
+  const hasCustomLogo = Boolean(sanitizeSafeUrl(cfg.appLogoUrl || "", true));
 
   container.innerHTML = `
     <div class="adm-menu-stack">
+      <button type="button" class="adm-menu-card" data-adm-open-page="settings_logo">
+        <div class="adm-menu-card-left">
+          <span class="adm-menu-card-icon" aria-hidden="true">🎨</span>
+          <div class="adm-menu-card-copy">
+            <strong>অ্যাপের লোগো পরিবর্তন</strong>
+            <span>${hasCustomLogo ? "কাস্টম লোগো চালু আছে" : "ডিফল্ট লোগো চালু আছে"} · হোম, Matches, Leaderboard ও Wallet</span>
+          </div>
+        </div>
+        <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
+      </button>
+
       <button type="button" class="adm-menu-card" data-adm-open-page="settings_general">
         <div class="adm-menu-card-left">
           <span class="adm-menu-card-icon" aria-hidden="true">⚙️</span>
@@ -13960,18 +15824,367 @@ function renderAdminSettings(container) {
         <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
       </button>
 
-      <button type="button" class="adm-menu-card" data-adm-open-page="settings_passcode">
-        <div class="adm-menu-card-left">
-          <span class="adm-menu-card-icon" aria-hidden="true">🔐</span>
-          <div class="adm-menu-card-copy">
-            <strong>অ্যাডমিন পাসকোড পরিবর্তন</strong>
-            <span>অ্যাডমিন প্যানেল আনলক পাসকোড আপডেট করুন</span>
-          </div>
-        </div>
-        <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
-      </button>
+      ${
+        state.isSuperAdmin
+          ? `<button type="button" class="adm-menu-card" data-adm-open-page="settings_passcode">
+              <div class="adm-menu-card-left">
+                <span class="adm-menu-card-icon" aria-hidden="true">🔐</span>
+                <div class="adm-menu-card-copy">
+                  <strong>অ্যাডমিন পাসকোড পরিবর্তন</strong>
+                  <span>অ্যাডমিন প্যানেল আনলক পাসকোড আপডেট করুন</span>
+                </div>
+              </div>
+              <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
+            </button>`
+          : ""
+      }
     </div>
   `;
+}
+
+function renderAdminSettingsLogoPage(container) {
+  const savedLogo = sanitizeSafeUrl(state.appConfig?.appLogoUrl || "", true);
+  const brandName = getEffectiveBrandName();
+  const SQUARE_DIAM = 220;
+  const MINI_DIAM = 42;
+  const OUT_SIZE = 256;
+
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">অ্যাপের লোগো পরিবর্তন</h3>
+      <p class="row-sub" style="margin-bottom:12px;">
+        নতুন লোগো আপলোড বা ছবির URL দিয়ে হাত দিয়ে টেনে ও জুম করে ফ্রেমে বসান। সেভ করলে Home, Matches, Leaderboard এবং Wallet-এর উপরের বারে নতুন লোগো দেখা যাবে।
+      </p>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+        <label class="btn btn-sky btn-sm" for="admAppLogoFile" style="cursor:pointer;">গ্যালারি / ফাইল থেকে ছবি নিন</label>
+        <input id="admAppLogoFile" type="file" accept="image/*" class="hidden" />
+        <button type="button" id="admAppLogoResetBtn" class="btn btn-outline btn-sm">ডিফল্ট লোগো</button>
+      </div>
+
+      <div class="form-group" style="margin-bottom:6px;">
+        <label for="admAppLogoUrlInput">অথবা ছবির URL দিন (ঐচ্ছিক)</label>
+        <div style="display:flex;gap:8px;">
+          <input id="admAppLogoUrlInput" type="text" placeholder="https://..." value="${savedLogo && !savedLogo.startsWith("data:") ? esc(savedLogo) : ""}" />
+          <button type="button" id="admAppLogoUrlLoadBtn" class="btn btn-secondary btn-sm">লোড</button>
+        </div>
+      </div>
+
+      <div class="chat-crop-shell">
+        <div id="admAppLogoCropStage" class="chat-crop-stage">
+          <img id="admAppLogoCropImg" class="chat-crop-img hidden" alt="App Logo Crop" referrerpolicy="no-referrer" />
+          <div id="admAppLogoCropEmpty" class="chat-crop-empty ${savedLogo ? "hidden" : ""}">
+            <img src="./icon.svg" alt="${esc(brandName)}" style="width:52px;height:52px;border-radius:12px;object-fit:cover;" />
+            <span>উপর থেকে নতুন লোগো সিলেক্ট করলে এখানে টেনে ও জুম করে এডজাস্ট করতে পারবেন</span>
+          </div>
+          <div class="chat-crop-mask" aria-hidden="true">
+            <div class="app-logo-crop-ring"></div>
+          </div>
+        </div>
+
+        <div class="chat-crop-controls">
+          <div class="chat-crop-zoom-row">
+            <button type="button" id="admAppLogoZoomOutBtn" class="btn btn-outline btn-xs" aria-label="Zoom out">−</button>
+            <input id="admAppLogoZoom" type="range" min="1" max="3" step="0.02" value="1" ${savedLogo ? "" : "disabled"} />
+            <button type="button" id="admAppLogoZoomInBtn" class="btn btn-outline btn-xs" aria-label="Zoom in">+</button>
+            <button type="button" id="admAppLogoCenterBtn" class="btn btn-outline btn-xs">মাঝে আনুন</button>
+          </div>
+        </div>
+
+        <div class="chat-crop-preview-row">
+          <div>
+            <strong style="font-size:13px;display:block;">হেডার প্রিভিউ</strong>
+            <span class="row-sub">Matches, Leaderboard ও Wallet-এ যেমন দেখাবে</span>
+          </div>
+          <div class="app-logo-preview-pill">
+            <div id="admAppLogoLiveMini" class="app-logo-crop-mini">
+              <img src="${esc(savedLogo || "./icon.svg")}" alt="${esc(brandName)}" style="width:100%;height:100%;object-fit:cover;" />
+            </div>
+            <strong data-i18n-skip="true">${esc(brandName)}</strong>
+          </div>
+        </div>
+
+        <button type="button" id="admSaveAppLogoBtn" class="btn btn-primary btn-full" style="max-width:340px;" ${savedLogo ? "" : "disabled"}>
+          লোগো সেভ করুন
+        </button>
+      </div>
+    </div>
+  `;
+
+  const stageEl = document.getElementById("admAppLogoCropStage");
+  const cropImgEl = document.getElementById("admAppLogoCropImg");
+  const emptyEl = document.getElementById("admAppLogoCropEmpty");
+  const miniEl = document.getElementById("admAppLogoLiveMini");
+  const zoomRangeEl = document.getElementById("admAppLogoZoom");
+  const saveBtnEl = document.getElementById("admSaveAppLogoBtn");
+  const fileInputEl = document.getElementById("admAppLogoFile");
+  const urlInputEl = document.getElementById("admAppLogoUrlInput");
+
+  let activeSrc = "";
+  let natW = 0;
+  let natH = 0;
+  let zoom = 1;
+  let offsetX = 0;
+  let offsetY = 0;
+  let loadedImgObj = null;
+  let canCanvasExport = false;
+
+  const getBaseScale = () => {
+    if (!natW || !natH) return 1;
+    return Math.max(SQUARE_DIAM / natW, SQUARE_DIAM / natH);
+  };
+
+  const clampOffsets = () => {
+    const scale = getBaseScale() * zoom;
+    const dispW = natW * scale;
+    const dispH = natH * scale;
+    const maxPanX = Math.max(0, (dispW - SQUARE_DIAM) / 2);
+    const maxPanY = Math.max(0, (dispH - SQUARE_DIAM) / 2);
+    offsetX = Math.max(-maxPanX, Math.min(maxPanX, offsetX));
+    offsetY = Math.max(-maxPanY, Math.min(maxPanY, offsetY));
+    return { dispW, dispH };
+  };
+
+  const renderCropFrame = () => {
+    if (!loadedImgObj || !natW || !natH) return;
+    const { dispW, dispH } = clampOffsets();
+    cropImgEl.classList.remove("hidden");
+    emptyEl?.classList.add("hidden");
+    cropImgEl.style.width = `${dispW}px`;
+    cropImgEl.style.height = `${dispH}px`;
+    cropImgEl.style.left = `calc(50% + ${offsetX}px)`;
+    cropImgEl.style.top = `calc(50% + ${offsetY}px)`;
+
+    const miniRatio = MINI_DIAM / SQUARE_DIAM;
+    miniEl.innerHTML = "";
+    const miniImg = document.createElement("img");
+    miniImg.src = activeSrc;
+    miniImg.alt = brandName;
+    miniImg.referrerPolicy = "no-referrer";
+    miniImg.style.width = `${dispW * miniRatio}px`;
+    miniImg.style.height = `${dispH * miniRatio}px`;
+    miniImg.style.left = `calc(50% + ${offsetX * miniRatio}px)`;
+    miniImg.style.top = `calc(50% + ${offsetY * miniRatio}px)`;
+    miniEl.appendChild(miniImg);
+  };
+
+  const loadSourceIntoCropper = (src, isUserTriggered = false) => {
+    const safe = sanitizeSafeUrl(src, true);
+    if (!safe) {
+      showToast("সঠিক ছবি পাওয়া যায়নি।", "warning");
+      return;
+    }
+    const probe = new Image();
+    if (!safe.startsWith("data:")) {
+      probe.crossOrigin = "anonymous";
+    }
+    probe.onload = () => {
+      activeSrc = safe;
+      loadedImgObj = probe;
+      natW = probe.naturalWidth || probe.width || SQUARE_DIAM;
+      natH = probe.naturalHeight || probe.height || SQUARE_DIAM;
+      zoom = 1;
+      offsetX = 0;
+      offsetY = 0;
+      canCanvasExport = true;
+      cropImgEl.src = safe;
+      if (zoomRangeEl) {
+        zoomRangeEl.value = "1";
+        zoomRangeEl.disabled = false;
+      }
+      if (saveBtnEl) saveBtnEl.disabled = false;
+      renderCropFrame();
+      if (isUserTriggered) {
+        showToast("ছবি লোড হয়েছে! আঙুল দিয়ে টেনে ও জুম করে ফ্রেমে বসান।", "success");
+      }
+    };
+    probe.onerror = () => {
+      if (!safe.startsWith("data:")) {
+        const fallbackProbe = new Image();
+        fallbackProbe.onload = () => {
+          activeSrc = safe;
+          loadedImgObj = fallbackProbe;
+          natW = fallbackProbe.naturalWidth || fallbackProbe.width || SQUARE_DIAM;
+          natH = fallbackProbe.naturalHeight || fallbackProbe.height || SQUARE_DIAM;
+          zoom = 1;
+          offsetX = 0;
+          offsetY = 0;
+          canCanvasExport = false;
+          cropImgEl.src = safe;
+          if (zoomRangeEl) {
+            zoomRangeEl.value = "1";
+            zoomRangeEl.disabled = false;
+          }
+          if (saveBtnEl) saveBtnEl.disabled = false;
+          renderCropFrame();
+          showToast("URL লোড হয়েছে। ক্রপ সেভ করতে চাইলে গ্যালারি থেকে ছবি নিন।", "info");
+        };
+        fallbackProbe.onerror = () => showToast("এই URL থেকে ছবি লোড করা যায়নি।", "error");
+        fallbackProbe.src = safe;
+      } else {
+        showToast("ছবিটি লোড করা যায়নি।", "error");
+      }
+    };
+    probe.src = safe;
+  };
+
+  if (savedLogo) {
+    loadSourceIntoCropper(savedLogo, false);
+  }
+
+  fileInputEl?.addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      e.target.value = "";
+      return showToast("দয়া করে একটি সঠিক ছবি (PNG/JPG) সিলেক্ট করুন।", "warning");
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      loadSourceIntoCropper(String(reader.result || ""), true);
+    };
+    reader.onerror = () => showToast("ছবি পড়া যায়নি।", "error");
+    reader.readAsDataURL(file);
+    e.target.value = "";
+  });
+
+  document.getElementById("admAppLogoUrlLoadBtn")?.addEventListener("click", () => {
+    const rawUrl = urlInputEl?.value.trim() || "";
+    if (!rawUrl) return showToast("একটি ছবির URL লিখুন।", "warning");
+    loadSourceIntoCropper(rawUrl, true);
+  });
+
+  let dragging = false;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let startOffX = 0;
+  let startOffY = 0;
+
+  stageEl?.addEventListener("pointerdown", (e) => {
+    if (!loadedImgObj) return;
+    dragging = true;
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    startOffX = offsetX;
+    startOffY = offsetY;
+    try {
+      stageEl.setPointerCapture(e.pointerId);
+    } catch {}
+  });
+
+  stageEl?.addEventListener("pointermove", (e) => {
+    if (!dragging || !loadedImgObj) return;
+    offsetX = startOffX + (e.clientX - dragStartX);
+    offsetY = startOffY + (e.clientY - dragStartY);
+    renderCropFrame();
+  });
+
+  const endDrag = () => {
+    dragging = false;
+  };
+  stageEl?.addEventListener("pointerup", endDrag);
+  stageEl?.addEventListener("pointercancel", endDrag);
+
+  zoomRangeEl?.addEventListener("input", () => {
+    zoom = Math.min(3, Math.max(1, Number(zoomRangeEl.value || 1)));
+    renderCropFrame();
+  });
+
+  document.getElementById("admAppLogoZoomOutBtn")?.addEventListener("click", () => {
+    if (!loadedImgObj) return;
+    zoom = Math.max(1, Number((zoom - 0.15).toFixed(2)));
+    if (zoomRangeEl) zoomRangeEl.value = String(zoom);
+    renderCropFrame();
+  });
+
+  document.getElementById("admAppLogoZoomInBtn")?.addEventListener("click", () => {
+    if (!loadedImgObj) return;
+    zoom = Math.min(3, Number((zoom + 0.15).toFixed(2)));
+    if (zoomRangeEl) zoomRangeEl.value = String(zoom);
+    renderCropFrame();
+  });
+
+  document.getElementById("admAppLogoCenterBtn")?.addEventListener("click", () => {
+    if (!loadedImgObj) return;
+    zoom = 1;
+    offsetX = 0;
+    offsetY = 0;
+    if (zoomRangeEl) zoomRangeEl.value = "1";
+    renderCropFrame();
+  });
+
+  saveBtnEl?.addEventListener("click", async () => {
+    if (!loadedImgObj || !activeSrc) return;
+    saveBtnEl.disabled = true;
+    try {
+      let finalLogoUrl = activeSrc;
+      if (canCanvasExport) {
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = OUT_SIZE;
+          canvas.height = OUT_SIZE;
+          const ctx = canvas.getContext("2d");
+          ctx.clearRect(0, 0, OUT_SIZE, OUT_SIZE);
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = "high";
+
+          const { dispW, dispH } = clampOffsets();
+          const ratio = OUT_SIZE / SQUARE_DIAM;
+          const drawW = dispW * ratio;
+          const drawH = dispH * ratio;
+          const drawX = OUT_SIZE / 2 + offsetX * ratio - drawW / 2;
+          const drawY = OUT_SIZE / 2 + offsetY * ratio - drawH / 2;
+          ctx.drawImage(loadedImgObj, drawX, drawY, drawW, drawH);
+
+          let exported = canvas.toDataURL("image/png");
+          if (exported.length > 120000) {
+            const jpgCanvas = document.createElement("canvas");
+            jpgCanvas.width = OUT_SIZE;
+            jpgCanvas.height = OUT_SIZE;
+            const jctx = jpgCanvas.getContext("2d");
+            jctx.fillStyle = "#0b111e";
+            jctx.fillRect(0, 0, OUT_SIZE, OUT_SIZE);
+            jctx.drawImage(canvas, 0, 0);
+            exported = jpgCanvas.toDataURL("image/jpeg", 0.86);
+            if (exported.length > 140000) {
+              exported = jpgCanvas.toDataURL("image/jpeg", 0.68);
+            }
+          }
+          finalLogoUrl = exported;
+        } catch {
+          if (activeSrc.startsWith("data:")) throw new Error("ছবি প্রসেস করতে সমস্যা হয়েছে।");
+        }
+      }
+
+      if (finalLogoUrl.length > 145000) {
+        throw new Error("ছবির ফাইল সাইজ বেশি বড় হয়ে গেছে।");
+      }
+
+      await setDoc(doc(db, "app_config", "public"), { appLogoUrl: finalLogoUrl }, { merge: true });
+      state.appConfig.appLogoUrl = finalLogoUrl;
+      syncAppBrandDom();
+      showToast("অ্যাপের লোগো সেভ হয়েছে!", "success");
+    } catch (err) {
+      showToast("সেভ ব্যর্থ: " + (err.message || ""), "error");
+    } finally {
+      saveBtnEl.disabled = false;
+    }
+  });
+
+  document.getElementById("admAppLogoResetBtn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      await setDoc(doc(db, "app_config", "public"), { appLogoUrl: "" }, { merge: true });
+      state.appConfig.appLogoUrl = "";
+      syncAppBrandDom();
+      showToast("ডিফল্ট অ্যাপ লোগো চালু হয়েছে!", "info");
+      renderAdminSettingsLogoPage(container);
+    } catch (err) {
+      btn.disabled = false;
+      showToast("রিসেট ব্যর্থ: " + (err.message || ""), "error");
+    }
+  });
 }
 
 function renderAdminSettingsGeneralPage(container) {
@@ -14261,14 +16474,19 @@ function renderAdminSettingsPromoPage(container) {
 }
 
 function renderAdminSettingsPasscodePage(container) {
+  if (!state.isSuperAdmin) {
+    container.innerHTML = `<div class="empty-state">শুধুমাত্র ফুল কন্ট্রোল বা সুপার অ্যাডমিন পাসকোড পরিবর্তন করতে পারবেন।</div>`;
+    return;
+  }
+  const usingRootPass = isActiveRootOwner(state.user);
   container.innerHTML = `
     <div class="card-surface">
       <h3 class="card-title">অ্যাডমিন পাসকোড পরিবর্তন</h3>
-      <p class="card-desc">অ্যাডমিন প্যানেলে প্রবেশের জন্য নতুন পাসকোড সেট করুন।</p>
+      <p class="card-desc">${usingRootPass ? "অ্যাডমিন প্যানেলে প্রবেশের জন্য নতুন পাসকোড সেট করুন।" : "আপনার নিজস্ব অ্যাডমিন অ্যাকাউন্টে প্রবেশের নতুন পাসওয়ার্ড সেট করুন।"}</p>
       <form id="admPassChangeForm" class="stack-form">
         <div class="form-group">
-          <label for="admNewPassInput">নতুন পাসকোড</label>
-          <input id="admNewPassInput" type="password" required placeholder="নতুন পাসকোড লিখুন" />
+          <label for="admNewPassInput">নতুন পাসওয়ার্ড / পাসকোড (কমপক্ষে ৪ অক্ষর)</label>
+          <input id="admNewPassInput" type="password" required minlength="4" maxlength="32" placeholder="নতুন পাসওয়ার্ড লিখুন" />
         </div>
         <button type="submit" class="btn btn-primary btn-full">পাসকোড পরিবর্তন করুন</button>
       </form>
@@ -14279,17 +16497,606 @@ function renderAdminSettingsPasscodePage(container) {
     e.preventDefault();
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const passcode = document.getElementById("admNewPassInput").value.trim();
-    if (!passcode) return;
+    if (passcode.length < 4 || passcode.length > 32) {
+      return showToast("পাসওয়ার্ড কমপক্ষে ৪ থেকে সর্বোচ্চ ৩২ অক্ষরের দিন।", "warning");
+    }
     if (submitBtn) submitBtn.disabled = true;
     try {
-      await setDoc(doc(db, "admin_secrets", "config"), { passcode, updatedAt: serverTimestamp() });
-      state.adminPasscode = passcode;
+      if (usingRootPass) {
+        await setDoc(doc(db, "admin_secrets", "config"), { passcode, updatedAt: serverTimestamp() });
+        state.adminPasscode = passcode;
+      } else {
+        const myEmail = normalizeAdminEmailKey(state.user?.email || "");
+        const passSalt = generateRolePassSalt();
+        const passHash = await hashRolePasscode(passcode, passSalt);
+        await updateDoc(doc(db, "admin_roles", myEmail), {
+          passSalt,
+          passHash,
+          updatedAtMs: Date.now(),
+          updatedBy: myEmail,
+          updatedAt: serverTimestamp()
+        });
+        state.unlockedPassHash = passHash;
+      }
       e.target.reset();
       showToast("অ্যাডমিন পাসকোড আপডেট হয়েছে!", "success");
     } catch (err) {
       showToast("পাসকোড আপডেট ব্যর্থ হয়েছে: " + (err.message || ""), "error");
     } finally {
       if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
+
+let pendingDeleteAdminEmail = "";
+
+function refreshAdminRolesListDom() {
+  const listWrap = document.getElementById("admRolesListWrap");
+  const countEl = document.getElementById("admRolesTotalBadge");
+  if (!listWrap) return;
+
+  const roles = Array.isArray(state.adminRoles) ? state.adminRoles : [];
+  const rootEmailKey = normalizeAdminEmailKey(BRAND_CONFIG.adminEmail);
+  const myEmailKey = normalizeAdminEmailKey(state.user?.email || "");
+  const rootManagedInRoles = roles.some((r) => normalizeAdminEmailKey(r.email) === rootEmailKey);
+  const showBootstrappedRootCard = !state.rootRevoked && !rootManagedInRoles;
+  const totalCount = roles.length + (showBootstrappedRootCard ? 1 : 0);
+  const activeCount = roles.filter((r) => r.active === true).length + (showBootstrappedRootCard ? 1 : 0);
+
+  if (countEl) {
+    countEl.textContent = `মোট ${totalCount}টি · সক্রিয় ${activeCount}টি`;
+  }
+
+  if (!totalCount) {
+    listWrap.innerHTML = `
+      <div class="empty-state">
+        এখনো কোনো অ্যাডমিন ইমেইল যুক্ত করা হয়নি। উপরে ইমেইল, পাসওয়ার্ড ও পারমিশন টিক দিয়ে সেভ করুন।
+      </div>`;
+    return;
+  }
+
+  const rootCardHtml = showBootstrappedRootCard
+    ? (() => {
+        const isConfirmingRootDel = pendingDeleteAdminEmail === rootEmailKey;
+        const isSelf = myEmailKey === rootEmailKey;
+        return `
+        <div class="adm-role-card adm-role-card-full" data-adm-role-card="${esc(rootEmailKey)}">
+          <div class="adm-role-head">
+            <div class="adm-role-identity">
+              <strong class="adm-role-email" data-i18n-skip="true">${esc(rootEmailKey)}</strong>
+              <span class="adm-role-note">প্রাথমিক সুপার অ্যাডমিন (Root)${isSelf ? " · আপনি" : ""}</span>
+            </div>
+            <span class="status-label status-approved">ACTIVE</span>
+          </div>
+          <div class="adm-role-chips">
+            <span class="adm-role-chip is-full">👑 ফুল অ্যাডমিন কন্ট্রোল (সকল পারমিশন)</span>
+          </div>
+          <div class="admin-btn-row" style="margin-top:10px;">
+            <button type="button" class="btn btn-sky btn-xs" data-adm-root-edit="1">অ্যাক্সেস এডিট</button>
+            <button type="button" class="btn btn-outline btn-xs" data-adm-root-pause="1">অ্যাক্সেস বন্ধ</button>
+            <button type="button" class="btn ${isConfirmingRootDel ? "btn-danger" : "btn-danger-outline"} btn-xs" data-adm-root-delete="1">${isConfirmingRootDel ? "নিশ্চিত মুছে ফেলুন?" : "মুছে ফেলুন"}</button>
+          </div>
+        </div>
+      `;
+      })()
+    : "";
+
+  const rolesHtml = roles
+    .map((role) => {
+      const granted = getDelegatedGrantedList(role);
+      const isActive = role.active === true;
+      const hasFull = granted.includes("admin_control");
+      const hasPass = Boolean(role.passHash && role.passSalt);
+      const isConfirmingDel = pendingDeleteAdminEmail === role.email;
+      const isSelf = myEmailKey === normalizeAdminEmailKey(role.email);
+      const chipsHtml = granted
+        .map((k) => {
+          const meta = ADMIN_PERMISSION_META[k];
+          return `<span class="adm-role-chip ${k === "admin_control" ? "is-full" : ""}">${meta ? `${meta.icon} ` : ""}${esc(meta?.label || k)}</span>`;
+        })
+        .join("");
+      return `
+        <div class="adm-role-card ${isActive ? "" : "is-paused"} ${hasFull ? "adm-role-card-full" : ""}" data-adm-role-card="${esc(role.email)}">
+          <div class="adm-role-head">
+            <div class="adm-role-identity">
+              <strong class="adm-role-email" data-i18n-skip="true">${esc(role.email)}</strong>
+              ${
+                role.note || isSelf
+                  ? `<span class="adm-role-note">${esc(role.note || "অ্যাডমিন")}${isSelf ? " · আপনি" : ""}</span>`
+                  : ""
+              }
+            </div>
+            <span class="status-label ${isActive ? "status-approved" : "status-rejected"}">${isActive ? "ACTIVE" : "PAUSED"}</span>
+          </div>
+          <div class="adm-role-chips">
+            ${hasPass ? "" : `<span class="adm-role-chip is-warn">⚠️ পাসওয়ার্ড সেট করা নেই</span>`}
+            ${chipsHtml || `<span class="row-sub">কোনো পারমিশন নেই</span>`}
+          </div>
+          <div class="admin-btn-row" style="margin-top:10px;">
+            <button type="button" class="btn btn-sky btn-xs" data-adm-role-edit="${esc(role.email)}">অ্যাক্সেস এডিট</button>
+            <button type="button" class="btn ${isActive ? "btn-outline" : "btn-emerald"} btn-xs" data-adm-role-toggle="${esc(role.email)}">${isActive ? "অ্যাক্সেস বন্ধ" : "অ্যাক্সেস চালু"}</button>
+            <button type="button" class="btn ${isConfirmingDel ? "btn-danger" : "btn-danger-outline"} btn-xs" data-adm-role-delete="${esc(role.email)}">${isConfirmingDel ? "নিশ্চিত মুছে ফেলুন?" : "মুছে ফেলুন"}</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  listWrap.innerHTML = rootCardHtml + rolesHtml;
+}
+
+function renderAdminAccessPage(container) {
+  if (!state.isSuperAdmin) {
+    container.innerHTML = `<div class="empty-state">শুধুমাত্র ফুল কন্ট্রোল বা সুপার অ্যাডমিন এই পেজটি ব্যবহার করতে পারবেন।</div>`;
+    return;
+  }
+
+  pendingDeleteAdminEmail = "";
+
+  const groupsHtml = ADMIN_PERMISSION_GROUPS.map((grp) => {
+    const isFullGrp = grp.id === "full_control";
+    const itemsHtml = grp.items
+      .map(
+        (it) => `
+      <label class="adm-perm-check ${isFullGrp ? "is-full-control" : ""}">
+        <input type="checkbox" class="adm-perm-cb" value="${esc(it.key)}" />
+        <span class="adm-perm-check-body">
+          <span class="adm-perm-check-title">${it.icon} ${esc(it.label)}</span>
+          <span class="adm-perm-check-desc">${esc(it.desc)}</span>
+        </span>
+      </label>
+    `
+      )
+      .join("");
+    return `
+      <div class="adm-perm-group">
+        <div class="adm-perm-group-title">${esc(grp.title)}</div>
+        <div class="adm-perm-grid ${isFullGrp ? "adm-perm-grid-single" : ""}">${itemsHtml}</div>
+      </div>
+    `;
+  }).join("");
+
+  container.innerHTML = `
+    <div class="card-surface" style="margin-bottom:14px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <h3 class="card-title" id="admRoleFormHeading" style="margin:0;">নতুন অ্যাডমিন অ্যাক্সেস দিন</h3>
+        <button type="button" id="admRoleCancelEditBtn" class="btn btn-outline btn-xs hidden">এডিট বাতিল</button>
+      </div>
+      <p class="card-desc">যাকে অ্যাডমিন অ্যাক্সেস দেবেন তার ভেরিফায়েড Gmail ঠিকানা, লগইন পাসওয়ার্ড এবং নিচের প্রতিটি অপশনের পাশে টিক মার্ক দিয়ে সেভ করুন। <strong>অ্যাডমিন কন্ট্রোল</strong> টিক দিলে সে আপনার ইমেইলসহ সবকিছু কন্ট্রোল ও ডিলিট করতে পারবে।</p>
+      <form id="admRoleForm" class="stack-form">
+        <div class="form-group">
+          <label for="admRoleEmailInput">অ্যাডমিনের ইমেইল (Gmail)</label>
+          <input id="admRoleEmailInput" type="email" required maxlength="160" autocomplete="off" placeholder="example@gmail.com" />
+        </div>
+        <div class="form-group">
+          <label for="admRolePasscodeInput" id="admRolePassLabel">অ্যাডমিন প্যানেল পাসওয়ার্ড *</label>
+          <div class="adm-pass-input-wrap">
+            <input id="admRolePasscodeInput" type="password" minlength="4" maxlength="32" autocomplete="new-password" placeholder="কমপক্ষে ৪ অক্ষরের পাসওয়ার্ড দিন" />
+            <button type="button" id="admRoleTogglePassVisBtn" class="btn btn-outline btn-xs">দেখুন</button>
+          </div>
+          <span id="admRolePassHint" class="row-sub" style="margin-top:4px;display:block;">এই পাসওয়ার্ড দিয়েই সে অ্যাডমিন প্যানেলে লগইন করতে পারবে।</span>
+        </div>
+        <div class="form-group">
+          <label for="admRoleNoteInput">পরিচিতি বা পদের নাম (ঐচ্ছিক)</label>
+          <input id="admRoleNoteInput" type="text" maxlength="60" placeholder="যেমন: ম্যাচ মডারেটর / পেমেন্ট অ্যাডমিন" />
+        </div>
+        <label class="adm-role-active-row">
+          <input type="checkbox" id="admRoleActiveToggle" checked />
+          <span>অ্যাক্সেস এখনই চালু (Active) রাখুন</span>
+        </label>
+
+        <div class="adm-perm-toolbar">
+          <span id="admRoleSelectedCount" class="adm-perm-count">০ / ${ADMIN_ALL_PERMISSION_KEYS.length} সিলেক্টেড</span>
+          <div class="admin-btn-row" style="margin:0;">
+            <button type="button" id="admRoleSelectAllBtn" class="btn btn-outline btn-xs">সব টিক দিন</button>
+            <button type="button" id="admRoleClearAllBtn" class="btn btn-outline btn-xs">সব আনচেক</button>
+          </div>
+        </div>
+
+        ${groupsHtml}
+
+        <button type="submit" id="admRoleSubmitBtn" class="btn btn-primary btn-full">অ্যাক্সেস সেভ ও চালু করুন</button>
+      </form>
+    </div>
+
+    <div class="card-surface">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        <h3 class="card-title" style="margin:0;">অনুমোদিত অ্যাডমিন তালিকা</h3>
+        <span id="admRolesTotalBadge" class="row-sub"></span>
+      </div>
+      <div id="admRolesListWrap"></div>
+    </div>
+  `;
+
+  refreshAdminRolesListDom();
+
+  const emailInput = document.getElementById("admRoleEmailInput");
+  const passInput = document.getElementById("admRolePasscodeInput");
+  const passVisBtn = document.getElementById("admRoleTogglePassVisBtn");
+  const passHint = document.getElementById("admRolePassHint");
+  const noteInput = document.getElementById("admRoleNoteInput");
+  const activeToggle = document.getElementById("admRoleActiveToggle");
+  const countBadge = document.getElementById("admRoleSelectedCount");
+  const formHeading = document.getElementById("admRoleFormHeading");
+  const submitBtn = document.getElementById("admRoleSubmitBtn");
+  const cancelEditBtn = document.getElementById("admRoleCancelEditBtn");
+  const checkboxes = () => [...container.querySelectorAll(".adm-perm-cb")];
+  let editingTargetEmail = "";
+
+  const syncSelectedCount = () => {
+    const checked = checkboxes().filter((cb) => cb.checked).length;
+    if (countBadge) {
+      countBadge.textContent = `${checked} / ${ADMIN_ALL_PERMISSION_KEYS.length} সিলেক্টেড`;
+    }
+  };
+
+  const resetRoleFormMode = () => {
+    editingTargetEmail = "";
+    document.getElementById("admRoleForm")?.reset();
+    if (activeToggle) activeToggle.checked = true;
+    checkboxes().forEach((cb) => {
+      cb.checked = false;
+    });
+    if (emailInput) emailInput.readOnly = false;
+    if (passInput) {
+      passInput.value = "";
+      passInput.type = "password";
+      passInput.placeholder = "কমপক্ষে ৪ অক্ষরের পাসওয়ার্ড দিন";
+    }
+    if (passVisBtn) passVisBtn.textContent = "দেখুন";
+    if (passHint) passHint.textContent = "এই পাসওয়ার্ড দিয়েই সে অ্যাডমিন প্যানেলে লগইন করতে পারবে।";
+    if (formHeading) formHeading.textContent = "নতুন অ্যাডমিন অ্যাক্সেস দিন";
+    if (submitBtn) submitBtn.textContent = "অ্যাক্সেস সেভ ও চালু করুন";
+    cancelEditBtn?.classList.add("hidden");
+    syncSelectedCount();
+  };
+
+  passVisBtn?.addEventListener("click", () => {
+    if (!passInput) return;
+    const isHidden = passInput.type === "password";
+    passInput.type = isHidden ? "text" : "password";
+    passVisBtn.textContent = isHidden ? "লুকান" : "দেখুন";
+  });
+
+  container.addEventListener("change", (ev) => {
+    if (ev.target.classList?.contains("adm-perm-cb")) {
+      if (ev.target.value === "admin_control" && ev.target.checked) {
+        checkboxes().forEach((cb) => {
+          cb.checked = true;
+        });
+      }
+      syncSelectedCount();
+    }
+  });
+
+  document.getElementById("admRoleSelectAllBtn")?.addEventListener("click", () => {
+    checkboxes().forEach((cb) => {
+      cb.checked = true;
+    });
+    syncSelectedCount();
+  });
+
+  document.getElementById("admRoleClearAllBtn")?.addEventListener("click", () => {
+    checkboxes().forEach((cb) => {
+      cb.checked = false;
+    });
+    syncSelectedCount();
+  });
+
+  cancelEditBtn?.addEventListener("click", resetRoleFormMode);
+
+  document.getElementById("admRoleForm")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const emailKey = normalizeAdminEmailKey(emailInput?.value || "");
+    const rawPass = String(passInput?.value || "").trim();
+    const note = String(noteInput?.value || "").trim().slice(0, 60);
+    const active = Boolean(activeToggle?.checked);
+    const emailRegex = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
+    const rootEmailKey = normalizeAdminEmailKey(BRAND_CONFIG.adminEmail);
+    const myEmailKey = normalizeAdminEmailKey(state.user?.email || "");
+
+    if (!emailRegex.test(emailKey)) {
+      return showToast("সঠিক ইমেইল ঠিকানা লিখুন (যেমন: example@gmail.com)।", "warning");
+    }
+
+    const grantedList = checkboxes()
+      .filter((cb) => cb.checked && ADMIN_ALL_PERMISSION_KEYS.includes(cb.value))
+      .map((cb) => cb.value);
+
+    if (!grantedList.length) {
+      return showToast("কমপক্ষে ১টি অ্যাডমিন সেকশনের পাশে টিক মার্ক দিন।", "warning");
+    }
+
+    const existing = (state.adminRoles || []).find((r) => normalizeAdminEmailKey(r.email) === emailKey);
+    const isConvertingBootstrappedRoot = emailKey === rootEmailKey && !existing && !state.rootRevoked;
+    const hasExistingPass = Boolean(existing?.passHash && existing?.passSalt);
+
+    if (rawPass && (rawPass.length < 4 || rawPass.length > 32)) {
+      return showToast("অ্যাডমিন পাসওয়ার্ড ৪ থেকে ৩২ অক্ষরের মধ্যে দিন।", "warning");
+    }
+    if (!rawPass && !hasExistingPass && !isConvertingBootstrappedRoot) {
+      return showToast("অ্যাডমিন প্যানেল লগইনের জন্য একটি পাসওয়ার্ড সেট করুন (কমপক্ষে ৪ অক্ষর)।", "warning");
+    }
+
+    // Safety check: don't let the ONLY full-control admin strip their own full control
+    if (
+      emailKey === myEmailKey &&
+      (!active || !grantedList.includes("admin_control")) &&
+      countRemainingFullControlAdmins(myEmailKey) === 0
+    ) {
+      return showToast("নিজের অ্যাডমিন কন্ট্রোল সরালে আর কোনো ফুল-কন্ট্রোল অ্যাডমিন থাকবে না—আগে অন্য কাউকে Admin Control দিন।", "warning");
+    }
+
+    const permissions = {};
+    grantedList.forEach((k) => {
+      permissions[k] = true;
+    });
+
+    const nowMs = Date.now();
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      let passSalt = existing?.passSalt || "";
+      let passHash = existing?.passHash || "";
+      if (rawPass) {
+        passSalt = generateRolePassSalt();
+        passHash = await hashRolePasscode(rawPass, passSalt);
+      } else if (isConvertingBootstrappedRoot) {
+        passSalt = generateRolePassSalt();
+        passHash = await hashRolePasscode(state.adminPasscode || "2026", passSalt);
+      }
+
+      const payload = {
+        email: emailKey,
+        note: note || (emailKey === rootEmailKey && isConvertingBootstrappedRoot ? "প্রাথমিক সুপার অ্যাডমিন" : ""),
+        active,
+        permissions,
+        grantedList,
+        passSalt,
+        passHash,
+        createdAtMs: Number(existing?.createdAtMs || nowMs),
+        updatedAtMs: nowMs,
+        updatedBy: myEmailKey || rootEmailKey,
+        createdAt: existing?.createdAt || serverTimestamp(),
+        updatedAt: serverTimestamp()
+      };
+
+      if (emailKey === rootEmailKey) {
+        const batch = writeBatch(db);
+        batch.set(doc(db, "admin_secrets", "root_status"), {
+          rootRevoked: true,
+          updatedAtMs: nowMs,
+          updatedBy: myEmailKey || rootEmailKey,
+          updatedAt: serverTimestamp()
+        });
+        batch.set(doc(db, "admin_roles", emailKey), payload);
+        await batch.commit();
+      } else {
+        await setDoc(doc(db, "admin_roles", emailKey), payload);
+      }
+
+      showToast(existing || editingTargetEmail ? `${emailKey}-এর অ্যাক্সেস আপডেট হয়েছে!` : `${emailKey}-কে পাসওয়ার্ডসহ অ্যাডমিন অ্যাক্সেস দেওয়া হয়েছে!`, "success");
+      resetRoleFormMode();
+    } catch (err) {
+      showToast("অ্যাক্সেস সেভ ব্যর্থ: " + (err.message || ""), "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  document.getElementById("admRolesListWrap")?.addEventListener("click", async (ev) => {
+    const rootEmailKey = normalizeAdminEmailKey(BRAND_CONFIG.adminEmail);
+    const myEmailKey = normalizeAdminEmailKey(state.user?.email || "");
+
+    const rootEditBtn = ev.target.closest("[data-adm-root-edit]");
+    if (rootEditBtn) {
+      pendingDeleteAdminEmail = "";
+      editingTargetEmail = rootEmailKey;
+      if (emailInput) {
+        emailInput.value = rootEmailKey;
+        emailInput.readOnly = true;
+      }
+      if (passInput) {
+        passInput.value = "";
+        passInput.placeholder = "নতুন পাসওয়ার্ড (খালি রাখলে আগেরটি থাকবে)";
+      }
+      if (passHint) {
+        passHint.textContent = "নতুন পাসওয়ার্ড দিলে সেভ হবে; খালি রাখলে আগের পাসকোডই বহাল থাকবে।";
+      }
+      if (noteInput) noteInput.value = "প্রাথমিক সুপার অ্যাডমিন";
+      if (activeToggle) activeToggle.checked = true;
+      checkboxes().forEach((cb) => {
+        cb.checked = true;
+      });
+      if (formHeading) formHeading.textContent = `অ্যাক্সেস এডিট: ${rootEmailKey}`;
+      if (submitBtn) submitBtn.textContent = "পরিবর্তন সেভ করুন";
+      cancelEditBtn?.classList.remove("hidden");
+      syncSelectedCount();
+      container.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+
+    const rootPauseBtn = ev.target.closest("[data-adm-root-pause]");
+    if (rootPauseBtn) {
+      if (myEmailKey === rootEmailKey && countRemainingFullControlAdmins(rootEmailKey) === 0) {
+        return showToast("নিজের অ্যাক্সেস বন্ধ করলে আর কোনো ফুল-কন্ট্রোল অ্যাডমিন থাকবে না—আগে অন্য কাউকে Admin Control দিন।", "warning");
+      }
+      rootPauseBtn.disabled = true;
+      try {
+        const nowMs = Date.now();
+        const passSalt = generateRolePassSalt();
+        const passHash = await hashRolePasscode(state.adminPasscode || "2026", passSalt);
+        const allPerms = {};
+        ADMIN_ALL_PERMISSION_KEYS.forEach((k) => {
+          allPerms[k] = true;
+        });
+        const batch = writeBatch(db);
+        batch.set(doc(db, "admin_secrets", "root_status"), {
+          rootRevoked: true,
+          updatedAtMs: nowMs,
+          updatedBy: myEmailKey || rootEmailKey,
+          updatedAt: serverTimestamp()
+        });
+        batch.set(doc(db, "admin_roles", rootEmailKey), {
+          email: rootEmailKey,
+          note: "প্রাথমিক সুপার অ্যাডমিন",
+          active: false,
+          permissions: allPerms,
+          grantedList: [...ADMIN_ALL_PERMISSION_KEYS],
+          passSalt,
+          passHash,
+          createdAtMs: nowMs,
+          updatedAtMs: nowMs,
+          updatedBy: myEmailKey || rootEmailKey,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+        await batch.commit();
+        showToast(`${rootEmailKey}-এর অ্যাক্সেস বন্ধ করা হয়েছে।`, "info");
+      } catch (err) {
+        rootPauseBtn.disabled = false;
+        showToast("স্ট্যাটাস পরিবর্তন ব্যর্থ: " + (err.message || ""), "error");
+      }
+      return;
+    }
+
+    const rootDelBtn = ev.target.closest("[data-adm-root-delete]");
+    if (rootDelBtn) {
+      if (myEmailKey === rootEmailKey && countRemainingFullControlAdmins(rootEmailKey) === 0) {
+        return showToast("নিজের ইমেইল মুছলে আর কোনো ফুল-কন্ট্রোল অ্যাডমিন থাকবে না—আগে অন্য কাউকে Admin Control দিন।", "warning");
+      }
+      if (pendingDeleteAdminEmail !== rootEmailKey) {
+        pendingDeleteAdminEmail = rootEmailKey;
+        refreshAdminRolesListDom();
+        showToast("নিশ্চিত করতে আবার 'নিশ্চিত মুছে ফেলুন?' বাটনে চাপ দিন।", "warning");
+        return;
+      }
+      rootDelBtn.disabled = true;
+      try {
+        const nowMs = Date.now();
+        const batch = writeBatch(db);
+        batch.set(doc(db, "admin_secrets", "root_status"), {
+          rootRevoked: true,
+          updatedAtMs: nowMs,
+          updatedBy: myEmailKey,
+          updatedAt: serverTimestamp()
+        });
+        batch.delete(doc(db, "admin_roles", rootEmailKey));
+        await batch.commit();
+        pendingDeleteAdminEmail = "";
+        if (emailInput?.readOnly && normalizeAdminEmailKey(emailInput.value) === rootEmailKey) {
+          resetRoleFormMode();
+        }
+        showToast(`${rootEmailKey}-এর অ্যাডমিন অ্যাক্সেস সম্পূর্ণ মুছে ফেলা হয়েছে!`, "info");
+      } catch (err) {
+        rootDelBtn.disabled = false;
+        showToast("মুছে ফেলতে সমস্যা হয়েছে: " + (err.message || ""), "error");
+      }
+      return;
+    }
+
+    const editBtn = ev.target.closest("[data-adm-role-edit]");
+    if (editBtn) {
+      const emailKey = editBtn.dataset.admRoleEdit;
+      const role = (state.adminRoles || []).find((r) => r.email === emailKey);
+      if (!role) return;
+      pendingDeleteAdminEmail = "";
+      editingTargetEmail = role.email;
+      if (emailInput) {
+        emailInput.value = role.email;
+        emailInput.readOnly = true;
+      }
+      if (passInput) {
+        passInput.value = "";
+        passInput.placeholder = role.passHash ? "নতুন পাসওয়ার্ড (খালি রাখলে আগেরটি থাকবে)" : "নতুন পাসওয়ার্ড দিন (কমপক্ষে ৪ অক্ষর)";
+      }
+      if (passHint) {
+        passHint.textContent = role.passHash
+          ? "পাসওয়ার্ড পরিবর্তন করতে চাইলে নতুন লিখুন; আগেরটি রাখতে খালি রাখুন।"
+          : "এই ইমেইলের জন্য এখনো পাসওয়ার্ড সেট করা নেই—নতুন পাসওয়ার্ড সেট করুন।";
+      }
+      if (noteInput) noteInput.value = role.note || "";
+      if (activeToggle) activeToggle.checked = role.active === true;
+      const grantedSet = new Set(getDelegatedGrantedList(role));
+      checkboxes().forEach((cb) => {
+        cb.checked = grantedSet.has(cb.value);
+      });
+      if (formHeading) formHeading.textContent = `অ্যাক্সেস এডিট: ${role.email}`;
+      if (submitBtn) submitBtn.textContent = "পরিবর্তন সেভ করুন";
+      cancelEditBtn?.classList.remove("hidden");
+      syncSelectedCount();
+      container.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+
+    const toggleBtn = ev.target.closest("[data-adm-role-toggle]");
+    if (toggleBtn) {
+      const emailKey = toggleBtn.dataset.admRoleToggle;
+      const role = (state.adminRoles || []).find((r) => r.email === emailKey);
+      if (!role) return;
+      const nextActive = role.active !== true;
+      if (
+        !nextActive &&
+        normalizeAdminEmailKey(emailKey) === myEmailKey &&
+        countRemainingFullControlAdmins(myEmailKey) === 0
+      ) {
+        return showToast("নিজের অ্যাক্সেস বন্ধ করলে আর কোনো ফুল-কন্ট্রোল অ্যাডমিন থাকবে না।", "warning");
+      }
+      toggleBtn.disabled = true;
+      try {
+        await updateDoc(doc(db, "admin_roles", emailKey), {
+          active: nextActive,
+          updatedAtMs: Date.now(),
+          updatedBy: myEmailKey || rootEmailKey,
+          updatedAt: serverTimestamp()
+        });
+        showToast(nextActive ? `${emailKey}-এর অ্যাক্সেস চালু করা হয়েছে।` : `${emailKey}-এর অ্যাক্সেস বন্ধ করা হয়েছে।`, "info");
+      } catch (err) {
+        toggleBtn.disabled = false;
+        showToast("স্ট্যাটাস পরিবর্তন ব্যর্থ: " + (err.message || ""), "error");
+      }
+      return;
+    }
+
+    const delBtn = ev.target.closest("[data-adm-role-delete]");
+    if (delBtn) {
+      const emailKey = delBtn.dataset.admRoleDelete;
+      if (!emailKey) return;
+      if (
+        normalizeAdminEmailKey(emailKey) === myEmailKey &&
+        countRemainingFullControlAdmins(myEmailKey) === 0
+      ) {
+        return showToast("নিজের ইমেইল মুছলে আর কোনো ফুল-কন্ট্রোল অ্যাডমিন থাকবে না—আগে অন্য কাউকে Admin Control দিন।", "warning");
+      }
+      if (pendingDeleteAdminEmail !== emailKey) {
+        pendingDeleteAdminEmail = emailKey;
+        refreshAdminRolesListDom();
+        showToast("নিশ্চিত করতে আবার 'নিশ্চিত মুছে ফেলুন?' বাটনে চাপ দিন।", "warning");
+        return;
+      }
+      delBtn.disabled = true;
+      try {
+        if (normalizeAdminEmailKey(emailKey) === rootEmailKey) {
+          const batch = writeBatch(db);
+          batch.set(doc(db, "admin_secrets", "root_status"), {
+            rootRevoked: true,
+            updatedAtMs: Date.now(),
+            updatedBy: myEmailKey,
+            updatedAt: serverTimestamp()
+          });
+          batch.delete(doc(db, "admin_roles", emailKey));
+          await batch.commit();
+        } else {
+          await deleteDoc(doc(db, "admin_roles", emailKey));
+        }
+        pendingDeleteAdminEmail = "";
+        if (emailInput?.readOnly && normalizeAdminEmailKey(emailInput.value) === emailKey) {
+          resetRoleFormMode();
+        }
+        showToast(`${emailKey}-এর অ্যাডমিন অ্যাক্সেস সম্পূর্ণ মুছে ফেলা হয়েছে!`, "info");
+      } catch (err) {
+        delBtn.disabled = false;
+        showToast("মুছে ফেলতে সমস্যা হয়েছে: " + (err.message || ""), "error");
+      }
     }
   });
 }
@@ -14319,7 +17126,8 @@ function renderAdminUsers(container) {
         (u.name || "").toLowerCase().includes(term) ||
         (u.email || "").toLowerCase().includes(term) ||
         String(u.numericId || "").includes(term) ||
-        (u.ign || "").toLowerCase().includes(term)
+        (u.ign || "").toLowerCase().includes(term) ||
+        String(u.phone || "").includes(term)
     );
     const hintEl = document.getElementById("admUsersCountHint");
     if (hintEl) {
@@ -14359,7 +17167,7 @@ async function renderAdminUserInspectPage(container, targetUid, fallbackName = "
   container.innerHTML = `<div class="card-surface"><p class="row-sub">ইউজারের তথ্য লোড হচ্ছে...</p></div>`;
 
   let userObj = targetUid ? findParticipantLookupUser(targetUid, state.adminUsers) : null;
-  if (targetUid && (!userObj || !userObj.email || !userObj.username)) {
+  if (targetUid && (!userObj || !userObj.email || !userObj.username || userObj.phone === undefined)) {
     try {
       const snap = await getDoc(doc(db, "users", targetUid));
       if (snap.exists()) {
@@ -14373,6 +17181,9 @@ async function renderAdminUserInspectPage(container, targetUid, fallbackName = "
   const cleanUsername = String(userObj?.username || "").replace(/^@+/, "").trim();
   const email = String(userObj?.email || "").trim();
   const ign = String(userObj?.ign || "").trim();
+  const currentPhoneNorm = normalizeBdPhoneInput(userObj?.phone || "");
+  const isPhoneVerifiedUser = isUserPhoneVerified(userObj);
+  const initialPhoneVal = currentPhoneNorm.valid ? currentPhoneNorm.phone : "";
 
   const idCodeDisplay = numericId ? `#${numericId}` : "তথ্য পাওয়া যায়নি";
   const usernameDisplay = cleanUsername ? `@${cleanUsername}` : "তথ্য পাওয়া যায়নি";
@@ -14423,6 +17234,31 @@ async function renderAdminUserInspectPage(container, targetUid, fallbackName = "
             </div>
             ${email ? `<button type="button" class="btn btn-outline btn-xs" data-adm-copy-user-val="${esc(email)}">কপি</button>` : ""}
           </div>
+          ${
+            targetUid
+              ? `<div class="adm-user-popup-row adm-user-phone-row">
+                  <div class="adm-user-popup-meta">
+                    <div class="adm-user-phone-label-row">
+                      <span class="adm-user-popup-label">মোবাইল নম্বর</span>
+                      <span id="admInspectPhoneBadge" class="phone-status-badge ${isPhoneVerifiedUser ? "is-verified" : "is-unverified"}">${isPhoneVerifiedUser ? "Verified ✓" : "আনভেরিফাইড নম্বর"}</span>
+                    </div>
+                    <input
+                      id="admInspectPhoneInput"
+                      class="adm-inspect-phone-input"
+                      type="tel"
+                      inputmode="numeric"
+                      maxlength="11"
+                      autocomplete="off"
+                      value="${esc(initialPhoneVal)}"
+                      placeholder="আনভেরিফাইড নম্বর"
+                      aria-label="ইউজারের মোবাইল নম্বর"
+                    />
+                    <span id="admInspectPhoneHint" class="adm-inspect-phone-hint">নম্বর পরিবর্তন করতে সরাসরি নম্বরের উপর টাচ করুন</span>
+                  </div>
+                  <button type="button" id="admInspectCopyPhoneBtn" class="btn btn-outline btn-xs ${initialPhoneVal ? "" : "hidden"}" data-adm-copy-user-val="${esc(initialPhoneVal)}">কপি</button>
+                </div>`
+              : ""
+          }
         </div>
       </div>
 
@@ -14444,7 +17280,168 @@ async function renderAdminUserInspectPage(container, targetUid, fallbackName = "
     });
   });
 
-  document.getElementById("admInspectBackBtn")?.addEventListener("click", () => popAdminPage());
+  const phoneInputEl = document.getElementById("admInspectPhoneInput");
+  const phoneBadgeEl = document.getElementById("admInspectPhoneBadge");
+  const phoneHintEl = document.getElementById("admInspectPhoneHint");
+  const phoneCopyBtnEl = document.getElementById("admInspectCopyPhoneBtn");
+
+  let savedPhone = initialPhoneVal;
+  let savedVerified = isPhoneVerifiedUser;
+  let phoneSaveTimer = null;
+  let activePhoneSavePromise = null;
+
+  const setPhoneHint = (text, mode = "") => {
+    if (!phoneHintEl) return;
+    phoneHintEl.className = `adm-inspect-phone-hint${mode ? ` is-${mode}` : ""}`;
+    phoneHintEl.textContent = text;
+  };
+
+  const sanitizePhoneDigits = (raw) => {
+    const bnToEn = { "০": "0", "১": "1", "২": "2", "৩": "3", "৪": "4", "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9" };
+    return String(raw || "")
+      .replace(/[০-৯]/g, (ch) => bnToEn[ch] || ch)
+      .replace(/\D/g, "")
+      .slice(0, 11);
+  };
+
+  const commitAdminPhoneChange = async (rawVal, { revertOnInvalid = false } = {}) => {
+    if (!targetUid || !phoneInputEl) return;
+    if (activePhoneSavePromise) {
+      await activePhoneSavePromise.catch(() => {});
+    }
+    const cleanDigits = sanitizePhoneDigits(rawVal);
+    if (cleanDigits !== phoneInputEl.value) {
+      phoneInputEl.value = cleanDigits;
+    }
+    const norm = normalizeBdPhoneInput(cleanDigits);
+
+    if (!norm.valid) {
+      if (revertOnInvalid) {
+        phoneInputEl.classList.remove("is-error");
+        phoneInputEl.value = savedPhone;
+        if (cleanDigits.length > 0 && cleanDigits.length < 11) {
+          setPhoneHint("পরিবর্তন বাতিল — ১১ ডিজিটের পূর্ণ নম্বর লিখুন", "error");
+        } else {
+          setPhoneHint("নম্বর পরিবর্তন করতে সরাসরি নম্বরের উপর টাচ করুন");
+        }
+      }
+      return;
+    }
+
+    if (norm.phone === savedPhone && savedVerified) {
+      phoneInputEl.classList.remove("is-error");
+      setPhoneHint("নম্বর পরিবর্তন করতে সরাসরি নম্বরের উপর টাচ করুন");
+      return;
+    }
+
+    phoneInputEl.classList.remove("is-error");
+    setPhoneHint("সেভ হচ্ছে...", "saving");
+
+    const runSave = (async () => {
+      try {
+        await claimPhoneNumberLock(norm.phone, targetUid, savedPhone);
+        await updateDoc(doc(db, "users", targetUid), {
+          phone: norm.phone,
+          phoneVerified: true,
+          updatedAt: serverTimestamp()
+        });
+        savedPhone = norm.phone;
+        savedVerified = true;
+        if (userObj) {
+          userObj.phone = norm.phone;
+          userObj.phoneVerified = true;
+        }
+        const idx = state.adminUsers.findIndex((u) => u.uid === targetUid);
+        if (idx >= 0) {
+          state.adminUsers[idx] = { ...state.adminUsers[idx], phone: norm.phone, phoneVerified: true };
+        }
+        if (state.user?.uid === targetUid && state.profile) {
+          state.profile = { ...state.profile, phone: norm.phone, phoneVerified: true };
+        }
+        if (phoneBadgeEl) {
+          phoneBadgeEl.className = "phone-status-badge is-verified";
+          phoneBadgeEl.textContent = "Verified ✓";
+        }
+        if (phoneCopyBtnEl) {
+          phoneCopyBtnEl.dataset.admCopyUserVal = norm.phone;
+          phoneCopyBtnEl.classList.remove("hidden");
+        }
+        setPhoneHint("✓ নম্বর আপডেট সম্পন্ন হয়েছে", "saved");
+        showToast("ইউজারের মোবাইল নম্বর আপডেট হয়েছে!", "success");
+      } catch (err) {
+        const msg = formatFriendlyError(
+          err,
+          "নম্বর পরিবর্তন করা যায়নি। আবার চেষ্টা করুন।",
+          getAppLang()
+        );
+        phoneInputEl.classList.add("is-error");
+        setPhoneHint(msg, "error");
+        showToast(msg, "error");
+        if (revertOnInvalid) {
+          phoneInputEl.value = savedPhone;
+        }
+      } finally {
+        activePhoneSavePromise = null;
+      }
+    })();
+
+    activePhoneSavePromise = runSave;
+    await runSave;
+  };
+
+  if (phoneInputEl) {
+    phoneInputEl.addEventListener("input", () => {
+      const digits = sanitizePhoneDigits(phoneInputEl.value);
+      if (digits !== phoneInputEl.value) {
+        phoneInputEl.value = digits;
+      }
+      phoneInputEl.classList.remove("is-error");
+      clearTimeout(phoneSaveTimer);
+
+      if (digits.length === 11) {
+        const norm = normalizeBdPhoneInput(digits);
+        if (!norm.valid) {
+          phoneInputEl.classList.add("is-error");
+          setPhoneHint("সঠিক ১১ ডিজিটের BD নম্বর দিন (013–019...)", "error");
+          return;
+        }
+        if (norm.phone !== savedPhone || !savedVerified) {
+          setPhoneHint("সেভ হচ্ছে...", "saving");
+          phoneSaveTimer = setTimeout(() => {
+            commitAdminPhoneChange(digits, { revertOnInvalid: false });
+          }, 420);
+        } else {
+          setPhoneHint("নম্বর পরিবর্তন করতে সরাসরি নম্বরের উপর টাচ করুন");
+        }
+      } else if (digits.length > 0) {
+        setPhoneHint(`১১ ডিজিট পূর্ণ করুন (${digits.length}/11)...`, "saving");
+      } else {
+        setPhoneHint(savedVerified ? "নতুন ১১ ডিজিটের নম্বর লিখুন..." : "আনভেরিফাইড নম্বর — নতুন ১১ ডিজিটের নম্বর দিন");
+      }
+    });
+
+    phoneInputEl.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        clearTimeout(phoneSaveTimer);
+        commitAdminPhoneChange(phoneInputEl.value, { revertOnInvalid: true });
+        phoneInputEl.blur();
+      }
+    });
+
+    phoneInputEl.addEventListener("blur", () => {
+      clearTimeout(phoneSaveTimer);
+      commitAdminPhoneChange(phoneInputEl.value, { revertOnInvalid: true });
+    });
+  }
+
+  document.getElementById("admInspectBackBtn")?.addEventListener("click", async () => {
+    clearTimeout(phoneSaveTimer);
+    if (phoneInputEl) {
+      await commitAdminPhoneChange(phoneInputEl.value, { revertOnInvalid: true });
+    }
+    popAdminPage();
+  });
 
   document.getElementById("admInspectBanBtn")?.addEventListener("click", async (ev) => {
     if (!targetUid) return;
@@ -16177,18 +19174,43 @@ function setupAdminDelegation() {
     setTimeout(() => targetBtn.classList.remove("is-adm-clicked"), 420);
   });
 
-  document.getElementById("adminPasscodeForm")?.addEventListener("submit", (e) => {
+  document.getElementById("adminPasscodeForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const entered = document.getElementById("adminPasscodeInput").value.trim();
-    if (entered === state.adminPasscode) {
-      state.adminUnlocked = true;
-      state.adminPageStack = [];
-      document.getElementById("adminPasscodeInput").value = "";
-      renderAdminView(true);
-      showToast("অ্যাডমিন প্যানেল আনলক হয়েছে!", "success");
-      requestNotificationPermissionPrompt(false);
-    } else {
-      showToast("ভুল পাসকোড!", "error");
+    const inputEl = document.getElementById("adminPasscodeInput");
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    const entered = String(inputEl?.value || "").trim();
+    if (!entered || !state.isAdmin) return;
+
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      let unlocked = false;
+      let matchedHash = "";
+      if (isActiveRootOwner(state.user)) {
+        unlocked = entered === state.adminPasscode;
+      } else if (state.delegatedAdminRole) {
+        const role = state.delegatedAdminRole;
+        if (!role.passHash || !role.passSalt) {
+          showToast("এই অ্যাকাউন্টের জন্য এখনো অ্যাডমিন পাসওয়ার্ড সেট করা হয়নি।", "warning");
+          return;
+        }
+        const enteredHash = await hashRolePasscode(entered, role.passSalt);
+        unlocked = enteredHash === role.passHash;
+        if (unlocked) matchedHash = role.passHash;
+      }
+
+      if (unlocked) {
+        state.adminUnlocked = true;
+        state.unlockedPassHash = matchedHash;
+        state.adminPageStack = [];
+        if (inputEl) inputEl.value = "";
+        renderAdminView(true);
+        showToast("অ্যাডমিন প্যানেল আনলক হয়েছে!", "success");
+        requestNotificationPermissionPrompt(false);
+      } else {
+        showToast("ভুল পাসওয়ার্ড / পাসকোড!", "error");
+      }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -16392,6 +19414,10 @@ function setupAdminDelegation() {
     // Inspect user info (ID code, Username, Gmail) -> Full-Screen User Inspect Page
     const inspectUserBtn = e.target.closest("[data-adm-inspect-user]");
     if (inspectUserBtn) {
+      if (!hasAdminPermission("users")) {
+        showToast("ইউজারের পূর্ণ তথ্য দেখার অ্যাক্সেস নেই।", "warning");
+        return;
+      }
       pushAdminPage({
         type: "user_inspect",
         uid: String(inspectUserBtn.dataset.admInspectUser || "").trim(),
@@ -16808,6 +19834,7 @@ function setupAdminDelegation() {
     // User Ban & Direct Balance Add Full-Screen Page
     const banBtn = e.target.closest("[data-adm-ban-user]");
     if (banBtn) {
+      if (!hasAdminPermission("users")) return;
       const u = state.adminUsers.find((x) => x.uid === banBtn.dataset.admBanUser);
       if (u) {
         try {
@@ -16821,6 +19848,7 @@ function setupAdminDelegation() {
     }
     const addBalBtn = e.target.closest("[data-adm-add-bal]");
     if (addBalBtn) {
+      if (!hasAdminPermission("users")) return;
       pushAdminPage({ type: "user_add_balance", uid: addBalBtn.dataset.admAddBal });
       return;
     }
@@ -17071,6 +20099,7 @@ function renderAll() {
   renderReferView();
   renderRulesView();
   renderPrivacyPolicyView();
+  renderLudoView();
   renderAdminView();
   syncLangSwitchButtons();
   applyDomLanguage(document.body, getAppLang());
@@ -17838,6 +20867,7 @@ function setupGlobalEvents() {
   let spinInProgress = false;
   document.getElementById("openLuckySpinBtn")?.addEventListener("click", () => {
     if (!state.user || !state.profile) return openAuthModal("login");
+    if (requireVerifiedPhone(() => document.getElementById("openLuckySpinBtn")?.click())) return;
     if (state.profile.banned) return showToast("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।", "error");
     if (spinInProgress) return showToast("স্পিন প্রসেস চলছে, অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করুন।", "info");
     const lastSpin = Number(state.profile.lastSpinClaim || 0);
@@ -17970,20 +21000,60 @@ setupProfileForms();
 setupChallengeHandlers();
 setupAdminDelegation();
 setupGlobalEvents();
+initLudoModule({
+  db,
+  fs: {
+    collection,
+    doc,
+    getDoc,
+    getDocs,
+    setDoc,
+    updateDoc,
+    deleteDoc,
+    query,
+    where,
+    orderBy,
+    limit,
+    onSnapshot,
+    runTransaction,
+    writeBatch,
+    serverTimestamp
+  },
+  state,
+  helpers: {
+    esc,
+    showToast,
+    openModal,
+    closeModal,
+    navigateTo,
+    openAuthModal,
+    openPhoneVerifyModal,
+    isUserPhoneVerified,
+    buildAvatarInnerHtml,
+    playUiSound,
+    handleFirestoreError
+  }
+});
 setAppLang(getAppLang(), { applyNow: true });
 startLanguageObserver();
 attachPublicListeners();
 
 onAuthStateChanged(auth, async (user) => {
   state.user = user;
-  state.isAdmin = isStrictAdminUser(user);
+  state.delegatedAdminRole = null;
+  state.rootRevoked = false;
+  state.rootStatusLoaded = false;
+  syncComputedAdminState(user);
   syncLiveTickerAuthScope(user?.uid || "");
   if (user) {
     attachUserListeners(user);
     try {
       await ensureUserProfile(user);
-      if (state.isAdmin) {
+      sweepExpiredOpenChallenges();
+      if (state.isSuperAdmin) {
         await seedDefaultsIfAdmin(user);
+      }
+      if (hasAdminPermission("matches")) {
         autoSyncExpiredMatchesToLive();
       }
     } catch (err) {

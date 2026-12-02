@@ -16,6 +16,7 @@
         "ign": { "type": "string", "maxLength": 40 },
         "gameUid": { "type": "string", "maxLength": 30 },
         "phone": { "type": "string", "maxLength": 15 },
+        "phoneVerified": { "type": "boolean" },
         "photoURL": { "type": "string", "maxLength": 150000 },
         "coverUrl": { "type": "string", "maxLength": 200000 },
         "avatarId": { "type": "string", "maxLength": 24 },
@@ -70,6 +71,7 @@
       "type": "object",
       "properties": {
         "brandName": { "type": "string", "maxLength": 40 },
+        "appLogoUrl": { "type": "string", "maxLength": 150000 },
         "maintenanceMode": { "type": "boolean" },
         "maintenanceMessage": { "type": "string", "maxLength": 500 },
         "communityChatLogo": { "type": "string", "maxLength": 150000 },
@@ -82,12 +84,15 @@
     },
     "AdminSecret": {
       "title": "AdminSecret",
-      "description": "Restricted admin panel passcode and administrative settings",
+      "description": "Restricted admin panel passcode and root admin revocation status",
       "type": "object",
       "properties": {
-        "passcode": { "type": "string", "maxLength": 32 }
+        "passcode": { "type": "string", "maxLength": 64 },
+        "rootRevoked": { "type": "boolean" },
+        "updatedAtMs": { "type": "number" },
+        "updatedBy": { "type": "string", "maxLength": 160 }
       },
-      "required": ["passcode"]
+      "required": []
     },
     "Category": {
       "title": "Category",
@@ -343,7 +348,11 @@
         "entryFee": { "type": "number" },
         "commissionPercent": { "type": "number" },
         "status": { "type": "string", "enum": ["open", "accepted", "proof_submitted", "completed", "cancelled"] },
-        "rules": { "type": "string", "maxLength": 1000 }
+        "rules": { "type": "string", "maxLength": 1000 },
+        "publishedAtMs": { "type": "number" },
+        "expiresAtMs": { "type": "number" },
+        "graceExpiresAtMs": { "type": "number" },
+        "republishCount": { "type": "number" }
       },
       "required": ["id", "creatorUid", "creatorName", "creatorIgn", "title", "mode", "map", "entryFee", "commissionPercent", "status", "rules"]
     },
@@ -409,13 +418,101 @@
         "updatedAtMs": { "type": "number" }
       },
       "required": ["uid", "username", "updatedAtMs"]
+    },
+    "PhoneReservation": {
+      "title": "PhoneReservation",
+      "description": "Unique 11-digit BD mobile number claim lock enforcing 1 phone number per user account",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "phone": { "type": "string", "minLength": 11, "maxLength": 11 },
+        "updatedAtMs": { "type": "number" }
+      },
+      "required": ["uid", "phone", "updatedAtMs"]
+    },
+    "LudoQueueEntry": {
+      "title": "LudoQueueEntry",
+      "description": "Active 60-second Ludo matchmaking queue entry per player",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "tierId": { "type": "string", "maxLength": 40 },
+        "tierName": { "type": "string", "maxLength": 40 },
+        "betAmount": { "type": "number" },
+        "winAmount": { "type": "number" },
+        "name": { "type": "string", "maxLength": 80 },
+        "photoURL": { "type": "string", "maxLength": 150000 },
+        "avatarId": { "type": "string", "maxLength": 24 },
+        "status": { "type": "string", "enum": ["waiting", "matched"] },
+        "matchId": { "type": "string", "maxLength": 128 },
+        "matchedWithUid": { "type": "string", "maxLength": 128 },
+        "createdAtMs": { "type": "number" },
+        "expiresAtMs": { "type": "number" }
+      },
+      "required": ["uid", "tierId", "tierName", "betAmount", "winAmount", "name", "status", "createdAtMs", "expiresAtMs"]
+    },
+    "LudoMatch": {
+      "title": "LudoMatch",
+      "description": "Real-time 1v1 Ludo match state, turn timer, token positions, and escrow payout",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "tierId": { "type": "string", "maxLength": 40 },
+        "tierName": { "type": "string", "maxLength": 40 },
+        "betAmount": { "type": "number" },
+        "winAmount": { "type": "number" },
+        "commissionPercent": { "type": "number" },
+        "p1Uid": { "type": "string", "maxLength": 128 },
+        "p1Name": { "type": "string", "maxLength": 80 },
+        "p1Photo": { "type": "string", "maxLength": 150000 },
+        "p1AvatarId": { "type": "string", "maxLength": 24 },
+        "p2Uid": { "type": "string", "maxLength": 128 },
+        "p2Name": { "type": "string", "maxLength": 80 },
+        "p2Photo": { "type": "string", "maxLength": 150000 },
+        "p2AvatarId": { "type": "string", "maxLength": 24 },
+        "p1Paid": { "type": "boolean" },
+        "p2Paid": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["staking", "active", "finished", "cancelled"] },
+        "turnUid": { "type": "string", "maxLength": 128 },
+        "turnPhase": { "type": "string", "enum": ["roll", "move"] },
+        "diceValue": { "type": "number" },
+        "consecutiveSixes": { "type": "number" },
+        "turnSequence": { "type": "number" },
+        "turnStartedAtMs": { "type": "number" },
+        "turnDeadlineMs": { "type": "number" },
+        "tokens": { "type": "object" },
+        "winnerUid": { "type": "string", "maxLength": 128 },
+        "forfeitBy": { "type": "string", "maxLength": 128 },
+        "finishReason": { "type": "string", "enum": ["", "board_win", "leave", "unstaked_timeout", "admin_cancel"] },
+        "payoutClaimed": { "type": "boolean" }
+      },
+      "required": ["id", "tierId", "betAmount", "winAmount", "p1Uid", "p2Uid", "p1Paid", "p2Paid", "status", "turnUid", "tokens", "payoutClaimed"]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Delegated admin email role with granular per-section permissions, optional full control, and salted admin login passcode hash",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 160 },
+        "note": { "type": "string", "maxLength": 60 },
+        "active": { "type": "boolean" },
+        "permissions": { "type": "object" },
+        "grantedList": { "type": "array", "items": { "type": "string" } },
+        "passSalt": { "type": "string", "maxLength": 64 },
+        "passHash": { "type": "string", "maxLength": 128 },
+        "createdAtMs": { "type": "number" },
+        "updatedAtMs": { "type": "number" },
+        "updatedBy": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["email", "active", "permissions", "grantedList", "createdAtMs", "updatedAtMs"]
     }
   },
   "firestore": {
     "/users/{uid}": { "schema": { "$ref": "#/entities/User" }, "description": "Private user profiles & wallets" },
     "/leaderboard/{uid}": { "schema": { "$ref": "#/entities/LeaderboardEntry" }, "description": "Public leaderboard entries" },
     "/app_config/{docId}": { "schema": { "$ref": "#/entities/AppConfig" }, "description": "Public app configuration" },
-    "/admin_secrets/{docId}": { "schema": { "$ref": "#/entities/AdminSecret" }, "description": "Admin-only secrets" },
+    "/admin_secrets/{docId}": { "schema": { "$ref": "#/entities/AdminSecret" }, "description": "Super-admin-only secrets" },
+    "/admin_roles/{emailKey}": { "schema": { "$ref": "#/entities/AdminRole" }, "description": "Delegated admin access roles keyed by lowercase email" },
     "/categories/{categoryId}": { "schema": { "$ref": "#/entities/Category" }, "description": "Tournament categories" },
     "/matches/{matchId}": { "schema": { "$ref": "#/entities/Match" }, "description": "Tournament matches" },
     "/matches/{matchId}/private/{docId}": { "schema": { "$ref": "#/entities/MatchRoomSecret" }, "description": "Private room ID & password" },
@@ -437,6 +534,9 @@
     "/custom_challenges/{challengeId}/private/{docId}": { "schema": { "$ref": "#/entities/CustomChallengeRoomSecret" }, "description": "Private room credentials for custom challenges" },
     "/custom_challenges/{challengeId}/chat/{msgId}": { "schema": { "$ref": "#/entities/CustomChallengeChatMessage" }, "description": "Private 1-to-1 text & voice chat strictly between challenge creator and opponent" },
     "/community_chat/{msgId}": { "schema": { "$ref": "#/entities/CommunityChatMessage" }, "description": "Real-time community player chat messages" },
-    "/usernames/{usernameLower}": { "schema": { "$ref": "#/entities/UsernameReservation" }, "description": "Unique lowercase username claim lock" }
+    "/usernames/{usernameLower}": { "schema": { "$ref": "#/entities/UsernameReservation" }, "description": "Unique lowercase username claim lock" },
+    "/phone_numbers/{phone}": { "schema": { "$ref": "#/entities/PhoneReservation" }, "description": "Unique 11-digit BD mobile number lock" },
+    "/ludo_queue/{uid}": { "schema": { "$ref": "#/entities/LudoQueueEntry" }, "description": "Active 1v1 Ludo matchmaking queue entries" },
+    "/ludo_matches/{matchId}": { "schema": { "$ref": "#/entities/LudoMatch" }, "description": "Real-time 1v1 Ludo matches, board state, and payouts" }
   }
 }
