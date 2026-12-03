@@ -4266,6 +4266,10 @@ function syncAppBrandDom() {
   document.querySelectorAll(".subpage-brand-badge").forEach((btn) => {
     btn.setAttribute("aria-label", `${brandName} Home`);
   });
+  document.querySelectorAll(".ludo-home-brand-logo").forEach((img) => {
+    img.src = logoSrc;
+    img.alt = brandName;
+  });
 
   const faviconEl = document.getElementById("appFaviconSvg");
   if (faviconEl) {
@@ -21031,7 +21035,9 @@ initLudoModule({
     isUserPhoneVerified,
     buildAvatarInnerHtml,
     playUiSound,
-    handleFirestoreError
+    handleFirestoreError,
+    getEffectiveAppLogoUrl,
+    sanitizeSafeUrl
   }
 });
 setAppLang(getAppLang(), { applyNow: true });

@@ -86,6 +86,7 @@ const ludoState = {
   reconnectTimer: null,
   isRollingAnim: false,
   actionBusy: false,
+  cornerMenuOpen: false,
   leaveConfirmOpen: false,
   claimedMatchIds: new Set(),
   refundedMatchIds: new Set(),
@@ -116,6 +117,14 @@ function getSafePhoto(raw) {
     return s;
   }
   return "";
+}
+
+function getLudoAppLogoUrl() {
+  const getter = ctxRef?.helpers?.getEffectiveAppLogoUrl;
+  if (typeof getter === "function") return getter();
+  const raw = String(ctxRef?.state?.appConfig?.appLogoUrl || "").trim();
+  const safe = ctxRef?.helpers?.sanitizeSafeUrl ? ctxRef.helpers.sanitizeSafeUrl(raw, true) : getSafePhoto(raw);
+  return safe || "./icon.svg";
 }
 
 function ensureLudoAudioCtx() {
@@ -413,7 +422,9 @@ export function cleanupLudoResources() {
   ludoState.matchData = null;
   ludoState.isRollingAnim = false;
   ludoState.actionBusy = false;
+  ludoState.cornerMenuOpen = false;
   ludoState.leaveConfirmOpen = false;
+  document.getElementById("view-ludo")?.classList.remove("is-match-playing");
   ludoState.lastTimeoutSeqAttempt = -1;
   ludoState.lastTurnMsg = "";
   ludoState.boardHtmlCacheMatchId = "";
@@ -446,6 +457,7 @@ function startLobbyView() {
   ludoState.lastCountdownTickSec = -1;
   ludoState.matchId = "";
   ludoState.matchData = null;
+  ludoState.cornerMenuOpen = false;
   ludoState.leaveConfirmOpen = false;
   ludoState.actionBusy = false;
   ludoState.resultHtmlCacheMatchId = "";
@@ -1009,6 +1021,7 @@ function attachMatchListener(matchId, showMatchFoundFirst = false) {
       if (m.status === "finished") {
         stopLudoTimers();
         ludoState.screen = "finished";
+        ludoState.cornerMenuOpen = false;
         ludoState.leaveConfirmOpen = false;
         if (prevStatus === "active") {
           if (m.winnerUid === state.user?.uid) {
@@ -1070,18 +1083,21 @@ function startMatchTickers() {
     const otherTimerEl = document.getElementById(activeRole === "my" ? "ludoOppTurnSec" : "ludoMyTurnSec");
     const otherRingEl = document.getElementById(activeRole === "my" ? "ludoOppAvatarRing" : "ludoMyAvatarRing");
 
-    if (timerEl) timerEl.textContent = `${remSec}s`;
+    if (timerEl) {
+      timerEl.textContent = `${remSec}s`;
+      timerEl.classList.add("is-active");
+    }
     if (ringEl) ringEl.style.setProperty("--turn-deg", `${deg}deg`);
-    if (otherTimerEl) otherTimerEl.textContent = "";
+    if (otherTimerEl) {
+      otherTimerEl.textContent = "";
+      otherTimerEl.classList.remove("is-active");
+    }
     if (otherRingEl) otherRingEl.style.setProperty("--turn-deg", "0deg");
 
     // Check if opponent's online status changed
     const oppSeen = Number(m[`${oppKey}LastSeenMs`] || m.updatedAtMs || 0);
-    const oppStatusEl = document.getElementById("ludoOppPresence");
-    if (oppStatusEl) {
-      const offline = nowMs - oppSeen > 18000;
-      oppStatusEl.textContent = offline ? "নেটওয়ার্ক বিচ্ছিন্ন · টার্ন টাইমার চলছে" : "অনলাইন · খেলছেন";
-    }
+    const offline = nowMs - oppSeen > 18000;
+    document.getElementById("ludoOppOfflineDot")?.classList.toggle("is-visible", offline);
 
     // Turn timeout: pass turn to opponent (never forfeit on disconnect!)
     const waitGrace = m.turnUid === state.user.uid ? 1500 : 750;
@@ -1365,6 +1381,7 @@ async function confirmLeaveActiveMatch() {
       finishedAtMs: nowMs,
       updatedAtMs: nowMs
     });
+    ludoState.cornerMenuOpen = false;
     ludoState.leaveConfirmOpen = false;
     helpers.showToast("আপনি ম্যাচ Leave করেছেন। প্রতিপক্ষ বিজয়ী ঘোষণা হয়েছে।", "info");
   } catch (err) {
@@ -1446,6 +1463,7 @@ function renderDiceControlState() {
   const btn = document.getElementById("ludoDiceRollBtn");
   const isMyTurn = m.turnUid === state.user.uid;
   const canRoll = m.status === "active" && isMyTurn && m.turnPhase === "roll" && !ludoState.actionBusy;
+  const isMovePhase = m.status === "active" && isMyTurn && m.turnPhase === "move";
 
   if (cube) {
     cube.classList.toggle("is-rolling", ludoState.isRollingAnim);
@@ -1453,6 +1471,9 @@ function renderDiceControlState() {
   }
   if (btn) {
     btn.disabled = !canRoll;
+    btn.classList.toggle("is-can-roll", canRoll && !ludoState.isRollingAnim);
+    btn.classList.toggle("is-move-phase", isMovePhase);
+    btn.classList.toggle("is-rolling", ludoState.isRollingAnim);
   }
 }
 
@@ -1504,6 +1525,8 @@ function buildBoardStaticGridHtml(isFlipped) {
     ? "background:conic-gradient(from 45deg, #ef4444 0deg 90deg, #334155 90deg 180deg, #10b981 180deg 270deg, #334155 270deg 360deg);"
     : "";
 
+  const esc = getEsc();
+  const logoSrc = getLudoAppLogoUrl();
   return `
     <div class="ludo-yard ludo-yard-deco-tl"><div class="ludo-yard-inner"><span>1v1</span></div></div>
     <div class="ludo-yard ludo-yard-p2" style="${topYardStyle}">
@@ -1520,7 +1543,10 @@ function buildBoardStaticGridHtml(isFlipped) {
     </div>
     <div class="ludo-yard ludo-yard-deco-br"><div class="ludo-yard-inner"><span>HOME</span></div></div>
     <div class="ludo-home-center" style="${centerStyle}">
-      <div class="ludo-home-center-badge">WIN</div>
+      <div class="ludo-home-center-badge">
+        <span class="ludo-home-brand-name" data-i18n-skip="true">BooyahDesk</span>
+        <img src="${esc(logoSrc)}" alt="BooyahDesk" class="ludo-home-brand-logo" />
+      </div>
     </div>
     ${cellsHtml}
     <div id="ludoTokensOverlay" class="ludo-tokens-overlay"></div>
@@ -1742,9 +1768,13 @@ export function renderLudoView() {
 
   const { state, helpers } = ctxRef;
   const esc = getEsc();
+  const ludoSection = document.getElementById("view-ludo");
+  const isPlayingActive = ludoState.screen === "playing" && Boolean(ludoState.matchData);
+  ludoSection?.classList.toggle("is-match-playing", isPlayingActive);
 
   if (ludoState.screen !== "playing") {
     ludoState.boardHtmlCacheMatchId = "";
+    ludoState.cornerMenuOpen = false;
   }
   if (ludoState.screen !== "finished") {
     ludoState.resultHtmlCacheMatchId = "";
@@ -1811,42 +1841,78 @@ export function renderLudoView() {
     const isFlipped = !amP1;
     const isMyTurn = m.turnUid === state.user?.uid;
 
-    const myName = amP1 ? m.p1Name : m.p2Name;
+    const myName = String((amP1 ? m.p1Name : m.p2Name) || state.profile?.username || state.profile?.name || "You").trim();
     const myPhoto = amP1 ? m.p1Photo : m.p2Photo;
     const myAvatarId = amP1 ? m.p1AvatarId : m.p2AvatarId;
-    const oppName = amP1 ? m.p2Name : m.p1Name;
+    const oppName = String((amP1 ? m.p2Name : m.p1Name) || "Opponent").trim();
     const oppPhoto = amP1 ? m.p2Photo : m.p1Photo;
     const oppAvatarId = amP1 ? m.p2AvatarId : m.p1AvatarId;
 
-    const myTokens = Array.isArray(m.tokens?.[myKey]) ? m.tokens[myKey] : [-1, -1, -1, -1];
-    const oppTokens = Array.isArray(m.tokens?.[oppKey]) ? m.tokens[oppKey] : [-1, -1, -1, -1];
-    const myHomeCount = myTokens.filter((v) => Number(v) === 56).length;
-    const oppHomeCount = oppTokens.filter((v) => Number(v) === 56).length;
+    const myColorClass = myKey === "p1" ? "is-p1" : "is-p2";
+    const oppColorClass = oppKey === "p1" ? "is-p1" : "is-p2";
     const oppOffline = Date.now() - Number(m[`${oppKey}LastSeenMs`] || m.updatedAtMs || 0) > 18000;
+    const winFmt = Number(m.winAmount || 0).toLocaleString("en-US");
 
     if (ludoState.boardHtmlCacheMatchId !== m.id || !document.getElementById("ludoBoardGrid")) {
       ludoState.boardHtmlCacheMatchId = m.id;
       stage.innerHTML = `
         <div class="ludo-arena-wrap">
-          <div class="ludo-match-strip">
-            <span class="ludo-match-strip-meta">${esc(m.tierName)} · Bet ৳${Number(m.betAmount || 0)}</span>
-            <span class="ludo-match-strip-meta">Win <strong>৳${Number(m.winAmount || 0)}</strong></span>
-          </div>
-
-          <!-- Opponent HUD -->
-          <div id="ludoOppHud" class="ludo-player-hud${!isMyTurn ? " is-turn" : ""}">
-            <div class="ludo-hud-left">
-              <div id="ludoOppAvatarRing" class="ludo-hud-avatar-wrap">
-                <div class="ludo-hud-avatar">${renderMiniAvatar({ name: oppName, photoURL: oppPhoto, avatarId: oppAvatarId })}</div>
+          <!-- Clean Compact Top Area: Left Player Avatar, Center Total Winning Prize ONLY, Right Opponent Avatar + Corner Menu Arrow -->
+          <div class="ludo-match-top-bar">
+            <div id="ludoMyHud" class="ludo-corner-player is-left${isMyTurn ? " is-turn" : ""}">
+              <div id="ludoMyAvatarRing" class="ludo-corner-avatar-ring ${myColorClass}">
+                <div class="ludo-corner-avatar">${renderMiniAvatar({ name: myName, photoURL: myPhoto, avatarId: myAvatarId })}</div>
+                <span class="ludo-corner-color-dot ${myColorClass}" aria-hidden="true"></span>
+                <span id="ludoMyTurnSec" class="ludo-corner-turn-sec tabular"></span>
               </div>
-              <div class="ludo-hud-meta">
-                <strong class="ludo-hud-name">${esc(oppName)}</strong>
-                <span id="ludoOppPresence" class="ludo-hud-sub"></span>
+              <span class="ludo-corner-uname" data-i18n-skip="true" title="${esc(myName)}">${esc(myName)}</span>
+            </div>
+
+            <div class="ludo-top-prize" aria-label="উইনিং প্রাইজ">
+              <span class="ludo-top-prize-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/>
+                  <path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/>
+                  <path d="M4 22h16"/>
+                  <path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/>
+                  <path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/>
+                  <path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/>
+                </svg>
+              </span>
+              <div class="ludo-top-prize-copy">
+                <span class="ludo-top-prize-lbl">উইনিং প্রাইজ</span>
+                <strong class="ludo-top-prize-val tabular">৳${winFmt}</strong>
               </div>
             </div>
-            <div class="ludo-hud-right">
-              <span id="ludoOppHomeCount" class="row-sub tabular" style="font-size:12px;"></span>
-              <span id="ludoOppTurnSec" class="ludo-turn-countdown"></span>
+
+            <div class="ludo-corner-right-group">
+              <div id="ludoOppHud" class="ludo-corner-player is-right${!isMyTurn ? " is-turn" : ""}">
+                <div id="ludoOppAvatarRing" class="ludo-corner-avatar-ring ${oppColorClass}">
+                  <div class="ludo-corner-avatar">${renderMiniAvatar({ name: oppName, photoURL: oppPhoto, avatarId: oppAvatarId })}</div>
+                  <span class="ludo-corner-color-dot ${oppColorClass}" aria-hidden="true"></span>
+                  <span id="ludoOppOfflineDot" class="ludo-corner-offline-dot${oppOffline ? " is-visible" : ""}" title="Disconnected" aria-hidden="true"></span>
+                  <span id="ludoOppTurnSec" class="ludo-corner-turn-sec tabular"></span>
+                </div>
+                <span class="ludo-corner-uname" data-i18n-skip="true" title="${esc(oppName)}">${esc(oppName)}</span>
+              </div>
+
+              <div class="ludo-corner-menu-wrap">
+                <button type="button" id="ludoCornerMenuBtn" class="ludo-corner-menu-btn" aria-haspopup="menu" aria-expanded="false" aria-label="ম্যাচের অপশন">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="6 9 12 15 18 9"/>
+                  </svg>
+                </button>
+                <div id="ludoCornerPopover" class="ludo-corner-popover hidden" role="menu">
+                  <button type="button" id="ludoMenuLeaveBtn" class="ludo-popover-item is-danger" role="menuitem">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+                      <polyline points="16 17 21 12 16 7"/>
+                      <line x1="21" y1="12" x2="9" y2="12"/>
+                    </svg>
+                    <span>Leave</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1857,39 +1923,31 @@ export function renderLudoView() {
             </div>
           </div>
 
-          <!-- My HUD -->
-          <div id="ludoMyHud" class="ludo-player-hud${isMyTurn ? " is-turn" : ""}">
-            <div class="ludo-hud-left">
-              <div id="ludoMyAvatarRing" class="ludo-hud-avatar-wrap">
-                <div class="ludo-hud-avatar">${renderMiniAvatar({ name: myName, photoURL: myPhoto, avatarId: myAvatarId })}</div>
-              </div>
-              <div class="ludo-hud-meta">
-                <strong class="ludo-hud-name">${esc(myName)} (আপনি)</strong>
-                <span id="ludoMySubStatus" class="ludo-hud-sub"></span>
-              </div>
-            </div>
-            <div class="ludo-hud-right">
-              <span id="ludoMyHomeCount" class="row-sub tabular" style="font-size:12px;"></span>
-              <span id="ludoMyTurnSec" class="ludo-turn-countdown"></span>
-            </div>
-          </div>
-
-          <!-- Dice + Turn Guidance + Leave Button -->
-          <div class="ludo-dice-controls">
+          <!-- Centered Dice Dock Directly Below the Board -->
+          <div class="ludo-dice-dock">
             <button type="button" id="ludoDiceRollBtn" class="ludo-dice-btn">
               <span id="ludoDiceCube" class="ludo-dice-cube"></span>
-              <span id="ludoDiceBtnLabel"></span>
+              <span id="ludoDiceBtnLabel" class="ludo-dice-btn-label"></span>
             </button>
             <div id="ludoTurnHint" class="ludo-turn-hint"></div>
-            <button type="button" id="ludoLeaveMatchBtn" class="ludo-leave-match-btn">Leave</button>
           </div>
 
-          <div id="ludoLeaveConfirmBox" class="card-surface hidden" style="border-color:rgba(239,68,68,0.5);margin-top:4px;">
-            <strong style="display:block;font-size:14px;color:#fca5a5;margin-bottom:4px;">ম্যাচ Leave করবেন?</strong>
-            <p class="row-sub" style="margin:0 0 10px;">এখন Leave করলে আপনি হেরে যাবেন, আপনার বেট ৳${Number(m.betAmount || 0)} কাটা থাকবে এবং প্রতিপক্ষ বিজয়ী হবে।</p>
-            <div class="admin-btn-row" style="justify-content:flex-end;">
-              <button type="button" id="ludoLeaveCancelBtn" class="btn btn-secondary btn-xs">খেলা চালিয়ে যান</button>
-              <button type="button" id="ludoLeaveConfirmBtn" class="btn btn-danger btn-xs">হ্যাঁ, Leave করুন</button>
+          <!-- Step 2: Large Confirmation Modal for Leaving Match -->
+          <div id="ludoLeaveModalOverlay" class="ludo-leave-modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="ludoLeaveModalTitle">
+            <div class="ludo-leave-modal-card">
+              <div class="ludo-leave-modal-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+                  <line x1="12" y1="9" x2="12" y2="13"/>
+                  <line x1="12" y1="17" x2="12.01" y2="17"/>
+                </svg>
+              </div>
+              <h3 id="ludoLeaveModalTitle" class="ludo-leave-modal-title">ম্যাচ Leave করবেন?</h3>
+              <p class="ludo-leave-modal-desc">এখন Leave করলে আপনি হেরে যাবেন, আপনার বেট ৳${Number(m.betAmount || 0)} কাটা থাকবে এবং প্রতিপক্ষ বিজয়ী হবে।</p>
+              <div class="ludo-leave-modal-actions">
+                <button type="button" id="ludoLeaveCancelBtn" class="btn btn-secondary ludo-leave-modal-btn">বাতিল করুন</button>
+                <button type="button" id="ludoLeaveConfirmBtn" class="btn btn-danger ludo-leave-modal-btn">Leave</button>
+              </div>
             </div>
           </div>
         </div>
@@ -1899,18 +1957,8 @@ export function renderLudoView() {
     // In-place smooth HUD & token state updates (zero board rebuild flicker)
     document.getElementById("ludoOppHud")?.classList.toggle("is-turn", !isMyTurn);
     document.getElementById("ludoMyHud")?.classList.toggle("is-turn", isMyTurn);
-    const oppPresEl = document.getElementById("ludoOppPresence");
-    if (oppPresEl) oppPresEl.textContent = oppOffline ? "নেটওয়ার্ক বিচ্ছিন্ন · টার্ন টাইমার চলছে" : "অনলাইন · খেলছেন";
-    const oppHomeEl = document.getElementById("ludoOppHomeCount");
-    if (oppHomeEl) oppHomeEl.textContent = `Home ${oppHomeCount}/4`;
-    const myHomeEl = document.getElementById("ludoMyHomeCount");
-    if (myHomeEl) myHomeEl.textContent = `Home ${myHomeCount}/4`;
-    const mySubEl = document.getElementById("ludoMySubStatus");
-    if (mySubEl) {
-      mySubEl.textContent = isMyTurn
-        ? (m.turnPhase === "roll" ? "আপনার চাল — ডাইস রোল করুন" : "টোকেন সিলেক্ট করুন")
-        : "প্রতিপক্ষের চাল চলছে";
-    }
+    document.getElementById("ludoOppOfflineDot")?.classList.toggle("is-visible", oppOffline);
+
     const diceLblEl = document.getElementById("ludoDiceBtnLabel");
     if (diceLblEl) {
       diceLblEl.textContent = isMyTurn
@@ -1921,7 +1969,18 @@ export function renderLudoView() {
     if (hintEl) {
       hintEl.textContent = ludoState.lastTurnMsg || (isMyTurn ? "আপনার চাল।" : "প্রতিপক্ষের চালের অপেক্ষায়...");
     }
-    document.getElementById("ludoLeaveConfirmBox")?.classList.toggle("hidden", !ludoState.leaveConfirmOpen);
+
+    const menuBtn = document.getElementById("ludoCornerMenuBtn");
+    const popoverEl = document.getElementById("ludoCornerPopover");
+    if (menuBtn) {
+      menuBtn.classList.toggle("is-open", ludoState.cornerMenuOpen);
+      menuBtn.setAttribute("aria-expanded", ludoState.cornerMenuOpen ? "true" : "false");
+    }
+    if (popoverEl) {
+      popoverEl.classList.toggle("hidden", !ludoState.cornerMenuOpen);
+    }
+
+    document.getElementById("ludoLeaveModalOverlay")?.classList.toggle("hidden", !ludoState.leaveConfirmOpen);
 
     renderDiceControlState();
     renderTokensOnBoard(m, myKey, isFlipped);
@@ -2233,14 +2292,22 @@ export function initLudoModule(context) {
       return;
     }
 
-    if (e.target.closest("#ludoLeaveMatchBtn")) {
+    if (e.target.closest("#ludoCornerMenuBtn")) {
       playLudoSfx("tap");
+      ludoState.cornerMenuOpen = !ludoState.cornerMenuOpen;
+      renderLudoView();
+      return;
+    }
+
+    if (e.target.closest("#ludoMenuLeaveBtn")) {
+      playLudoSfx("tap");
+      ludoState.cornerMenuOpen = false;
       ludoState.leaveConfirmOpen = true;
       renderLudoView();
       return;
     }
 
-    if (e.target.closest("#ludoLeaveCancelBtn")) {
+    if (e.target.closest("#ludoLeaveCancelBtn") || e.target.id === "ludoLeaveModalOverlay") {
       playLudoSfx("tap");
       ludoState.leaveConfirmOpen = false;
       renderLudoView();
@@ -2256,6 +2323,24 @@ export function initLudoModule(context) {
     if (e.target.closest("#ludoBackToLobbyBtn")) {
       playLudoSfx("tap");
       startLobbyView();
+    }
+  });
+
+  document.addEventListener("pointerdown", (e) => {
+    if (ludoState.cornerMenuOpen && !e.target.closest(".ludo-corner-menu-wrap")) {
+      ludoState.cornerMenuOpen = false;
+      renderLudoView();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (ludoState.leaveConfirmOpen) {
+      ludoState.leaveConfirmOpen = false;
+      renderLudoView();
+    } else if (ludoState.cornerMenuOpen) {
+      ludoState.cornerMenuOpen = false;
+      renderLudoView();
     }
   });
 

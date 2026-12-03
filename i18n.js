@@ -825,7 +825,8 @@ const BN_TO_EN = {
   "নিজের অ্যাক্সেস বন্ধ করলে আর কোনো ফুল-কন্ট্রোল অ্যাডমিন থাকবে না—আগে অন্য কাউকে Admin Control দিন।": "Pausing your own access leaves no full-control admin — grant Admin Control to someone else first.",
   "নিজের ইমেইল মুছলে আর কোনো ফুল-কন্ট্রোল অ্যাডমিন থাকবে না—আগে অন্য কাউকে Admin Control দিন।": "Deleting your own email leaves no full-control admin — grant Admin Control to someone else first.",
   "নিজের অ্যাক্সেস বন্ধ করলে আর কোনো ফুল-কন্ট্রোল অ্যাডমিন থাকবে না।": "Pausing your own access would leave no full-control admin.",
-  "এখনো কোনো অ্যাডমিন ইমেইল যুক্ত করা হয়নি। উপরে ইমেইল, পাসওয়ার্ড ও পারমিশন টিক দিয়ে সেভ করুন।": "No admin emails added yet. Enter an email, password & permissions above to save."
+  "এখনো কোনো অ্যাডমিন ইমেইল যুক্ত করা হয়নি। উপরে ইমেইল, পাসওয়ার্ড ও পারমিশন টিক দিয়ে সেভ করুন।": "No admin emails added yet. Enter an email, password & permissions above to save.",
+  "ম্যাচের অপশন": "Match options"
 };
 
 const EN_TO_BN = {
@@ -1114,7 +1115,9 @@ const SKIP_SELECTORS = [
   ".room-cred-val",
   ".chat-msg-text",
   ".lb-podium-name",
-  ".lb-row-name"
+  ".lb-row-name",
+  ".ludo-corner-uname",
+  ".ludo-home-brand-name"
 ];
 
 let _applyingDomLang = false;
