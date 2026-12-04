@@ -37,6 +37,7 @@ import {
   where,
   orderBy,
   limit,
+  startAfter,
   onSnapshot,
   runTransaction,
   writeBatch,
@@ -591,6 +592,8 @@ const state = {
   popupDismissedThisSession: false,
   deferredInstallPrompt: null,
   chatUnsub: null,
+  chatPollUnsub: null,
+  admPollUnsub: null,
   challengeChatUnsub: null,
   unsubs: [],
   userUnsubs: [],
@@ -1026,7 +1029,22 @@ async function checkPhoneAvailability(rawPhone, excludeUid = "") {
   return { available: true, taken: false, valid: true, phone: norm.phone };
 }
 
-async function claimPhoneNumberLock(rawPhone, uid, oldPhone = "") {
+async function cleanupOldPhoneNumberLock(oldPhone, uid, newPhone = "") {
+  const oldNorm = normalizeBdPhoneInput(oldPhone);
+  const newNorm = normalizeBdPhoneInput(newPhone);
+  if (!uid || !oldNorm.valid || (newNorm.valid && oldNorm.phone === newNorm.phone)) return;
+  try {
+    const oldRef = doc(db, "phone_numbers", oldNorm.phone);
+    const oldSnap = await getDoc(oldRef);
+    if (oldSnap.exists() && String(oldSnap.data()?.uid || "") === uid) {
+      await deleteDoc(oldRef);
+    }
+  } catch {
+    // Non-critical cleanup if previous lock doesn't exist
+  }
+}
+
+async function claimPhoneNumberLock(rawPhone, uid, oldPhone = "", options = {}) {
   const norm = normalizeBdPhoneInput(rawPhone);
   if (!norm.valid || !uid) {
     throw new Error("INVALID_BD_PHONE");
@@ -1047,17 +1065,8 @@ async function claimPhoneNumberLock(rawPhone, uid, oldPhone = "") {
     });
   });
 
-  const oldNorm = normalizeBdPhoneInput(oldPhone);
-  if (oldNorm.valid && oldNorm.phone !== norm.phone) {
-    try {
-      const oldRef = doc(db, "phone_numbers", oldNorm.phone);
-      const oldSnap = await getDoc(oldRef);
-      if (oldSnap.exists() && String(oldSnap.data()?.uid || "") === uid) {
-        await deleteDoc(oldRef);
-      }
-    } catch {
-      // Non-critical cleanup if previous lock doesn't exist
-    }
+  if (!options?.deferOldCleanup) {
+    await cleanupOldPhoneNumberLock(oldPhone, uid, norm.phone);
   }
   return { ok: true, phone: norm.phone };
 }
@@ -1158,12 +1167,14 @@ function setupPhoneVerifyModalHandlers() {
       submitBtn.textContent = t("যাচাই হচ্ছে...", "Verifying...", lang);
     }
     try {
-      await claimPhoneNumberLock(phoneNorm.phone, state.user.uid, state.profile.phone || "");
+      const prevPhone = state.profile.phone || "";
+      await claimPhoneNumberLock(phoneNorm.phone, state.user.uid, prevPhone, { deferOldCleanup: true });
       await updateDoc(doc(db, "users", state.user.uid), {
         phone: phoneNorm.phone,
         phoneVerified: true,
         updatedAt: serverTimestamp()
       });
+      await cleanupOldPhoneNumberLock(prevPhone, state.user.uid, phoneNorm.phone);
       state.profile = { ...state.profile, phone: phoneNorm.phone, phoneVerified: true };
       closeModal("phoneVerifyModal");
       renderProfileView();
@@ -1260,7 +1271,7 @@ const ADMIN_PERMISSION_GROUPS = [
       { key: "overview", icon: "📊", label: "ড্যাশবোর্ড ও ব্রডকাস্ট", desc: "লাইভ আয়-ব্যয় ও ব্রডকাস্ট মেসেজ" },
       { key: "content", icon: "🖼️", label: "স্লাইডার ও নোটিশ", desc: "নোটিশ বার, পপআপ ও ব্যানার স্লাইডার" },
       { key: "settings", icon: "⚙️", label: "সেটিংস ও প্রোমো", desc: "অ্যাপ লোগো, রেফার, ডেইলি বোনাস, স্পিন ও প্রোমো" },
-      { key: "community_chat", icon: "💬", label: "কমিউনিটি চ্যাট", desc: "চ্যাট লোগো পরিবর্তন ও মেসেজ ডিলিট" },
+      { key: "community_chat", icon: "💬", label: "কমিউনিটি চ্যাট", desc: "চ্যাট পোল তৈরি, লোগো ও মেসেজ নিয়ন্ত্রণ" },
       { key: "quests", icon: "🎯", label: "মিশন ও টাস্ক", desc: "ডেইলি ও সাপ্তাহিক মিশন নিয়ন্ত্রণ" },
       { key: "faqs", icon: "❓", label: "প্রশ্ন ও উত্তর (FAQ)", desc: "হোম FAQ প্রশ্নোত্তর যোগ ও এডিট" },
       { key: "guides", icon: "📘", label: "FULL GUIDE", desc: "টিউটোরিয়াল ও গাইড ম্যানেজমেন্ট" },
@@ -1913,6 +1924,17 @@ function cleanupCommunityChatResources() {
     state.chatUnsub();
     state.chatUnsub = null;
   }
+  if (typeof state.chatPollUnsub === "function") {
+    state.chatPollUnsub();
+    state.chatPollUnsub = null;
+  }
+}
+
+function cleanupAdminChatPollListener() {
+  if (typeof state.admPollUnsub === "function") {
+    state.admPollUnsub();
+    state.admPollUnsub = null;
+  }
 }
 
 function cleanupChallengeChatResources() {
@@ -1939,6 +1961,9 @@ function navigateTo(view) {
   const prevView = state.activeView;
   if (prevView === "community-chat" && view !== "community-chat") {
     cleanupCommunityChatResources();
+  }
+  if (prevView === "admin" && view !== "admin") {
+    cleanupAdminChatPollListener();
   }
   state.activeView = view;
   document.body.dataset.view = view;
@@ -8720,12 +8745,14 @@ function openEditInfoModal(initialTab = "info") {
       qBtn.textContent = "যাচাই হচ্ছে...";
     }
     try {
-      await claimPhoneNumberLock(phoneNorm.phone, state.user.uid, state.profile?.phone || "");
+      const prevPhone = state.profile?.phone || "";
+      await claimPhoneNumberLock(phoneNorm.phone, state.user.uid, prevPhone, { deferOldCleanup: true });
       await updateDoc(doc(db, "users", state.user.uid), {
         phone: phoneNorm.phone,
         phoneVerified: true,
         updatedAt: serverTimestamp()
       });
+      await cleanupOldPhoneNumberLock(prevPhone, state.user.uid, phoneNorm.phone);
       state.profile = { ...state.profile, phone: phoneNorm.phone, phoneVerified: true };
       if (phoneInput) {
         phoneInput.value = phoneNorm.phone;
@@ -8791,8 +8818,9 @@ function openEditInfoModal(initialTab = "info") {
         return;
       }
 
+      const prevPhone = currentProfile?.phone || "";
       if (!phoneAlreadyLocked && phoneNorm.valid) {
-        await claimPhoneNumberLock(phoneNorm.phone, state.user.uid, currentProfile?.phone || "");
+        await claimPhoneNumberLock(phoneNorm.phone, state.user.uid, prevPhone, { deferOldCleanup: true });
       }
 
       await claimUsernameLock(unameNorm.clean, state.user.uid, p.username || "");
@@ -8810,6 +8838,9 @@ function openEditInfoModal(initialTab = "info") {
       };
 
       await updateDoc(doc(db, "users", state.user.uid), payload);
+      if (!phoneAlreadyLocked && phoneNorm.valid) {
+        await cleanupOldPhoneNumberLock(prevPhone, state.user.uid, phoneNorm.phone);
+      }
       await setDoc(
         doc(db, "leaderboard", state.user.uid),
         {
@@ -9213,6 +9244,7 @@ function openCommunityChatPage() {
 
   hostEl.innerHTML = `
     <div class="chat-modal-wrap">
+      <div id="communityChatPollDock" class="chat-poll-dock hidden"></div>
       <div id="communityChatFeed" class="chat-modal-feed">
         <div class="empty-state">চ্যাট লোড হচ্ছে...</div>
       </div>
@@ -9231,6 +9263,7 @@ function openCommunityChatPage() {
     </div>
   `;
 
+  const pollDockEl = document.getElementById("communityChatPollDock");
   const feedEl = document.getElementById("communityChatFeed");
   const pendingBarEl = document.getElementById("chatPendingMediaBar");
   const imgInputEl = document.getElementById("chatImageInput");
@@ -9313,6 +9346,221 @@ function openCommunityChatPage() {
     pendingBarEl.classList.add("hidden");
     pendingBarEl.innerHTML = "";
   };
+
+  let visiblePolls = [];
+  const myPollVotes = {};
+  let pollsCollapsed = false;
+  let votingPollId = "";
+
+  const renderPollDock = () => {
+    if (!pollDockEl) return;
+    if (!visiblePolls.length) {
+      pollDockEl.classList.add("hidden");
+      pollDockEl.innerHTML = "";
+      return;
+    }
+    pollDockEl.classList.remove("hidden");
+
+    const activeCount = visiblePolls.filter((p) => p.active === true).length;
+    const headerNote = activeCount > 0 ? `${activeCount}টি চলমান` : "ফলাফল";
+    const cardsHtml = pollsCollapsed
+      ? ""
+      : `<div class="chat-poll-list">${visiblePolls
+          .map((poll) => {
+            const opts = Array.isArray(poll.options) ? poll.options : [];
+            const counts = poll.counts || {};
+            const sumCounts = opts.reduce((acc, _, idx) => acc + Math.max(0, Math.trunc(Number(counts[String(idx)] || 0))), 0);
+            const totalVotes = Math.max(Math.trunc(Number(poll.totalVotes || 0)), sumCounts);
+            const myVoteState = myPollVotes[poll.id];
+            const myOptIdx = myVoteState && typeof myVoteState.optionIndex === "number" ? myVoteState.optionIndex : null;
+            const showResults = myOptIdx !== null || !poll.active || totalVotes > 0;
+            const isBusy = votingPollId === poll.id;
+            const isOpen = poll.active === true;
+
+            const optsHtml = opts
+              .map((optText, idx) => {
+                const cnt = Math.max(0, Math.trunc(Number(counts[String(idx)] || 0)));
+                const pct = totalVotes > 0 ? Math.round((cnt / totalVotes) * 100) : 0;
+                const isSelected = myOptIdx === idx;
+                return `
+                  <button type="button"
+                    class="chat-poll-opt-btn ${isSelected ? "is-voted" : ""} ${!isOpen ? "is-closed" : ""}"
+                    data-poll-id="${esc(poll.id)}"
+                    data-poll-opt="${idx}"
+                    ${!isOpen || isBusy ? "disabled" : ""}>
+                    <span class="chat-poll-opt-bar" style="width:${showResults ? pct : 0}%;"></span>
+                    <span class="chat-poll-opt-content">
+                      <span class="chat-poll-opt-label">
+                        <span class="chat-poll-opt-check" aria-hidden="true">${isSelected ? "✓" : ""}</span>
+                        <span>${esc(optText)}</span>
+                      </span>
+                      ${showResults ? `<span class="chat-poll-opt-stat tabular">${cnt} · ${pct}%</span>` : ""}
+                    </span>
+                  </button>
+                `;
+              })
+              .join("");
+
+            return `
+              <div class="chat-poll-card ${!isOpen ? "is-closed" : ""}">
+                <div class="chat-poll-card-top">
+                  <span class="chat-poll-badge ${isOpen ? "is-live" : "is-ended"}">${isOpen ? "📊 পোল" : "ভোট বন্ধ"}</span>
+                  <span class="chat-poll-meta">অ্যাডমিন · ${totalVotes} ভোট</span>
+                </div>
+                <div class="chat-poll-question">${esc(poll.question)}</div>
+                <div class="chat-poll-options">${optsHtml}</div>
+                <div class="chat-poll-foot">
+                  ${
+                    !isOpen
+                      ? "অ্যাডমিন ভোট গ্রহণ বন্ধ করেছেন"
+                      : myOptIdx !== null
+                      ? "ভোট দেওয়া হয়েছে (চাইলে অন্য অপশনে পরিবর্তন করতে পারেন)"
+                      : "পছন্দের অপশনে ট্যাপ করে ভোট দিন"
+                  }
+                </div>
+              </div>
+            `;
+          })
+          .join("")}</div>`;
+
+    pollDockEl.innerHTML = `
+      <div class="chat-poll-dock-head">
+        <div class="chat-poll-dock-title">
+          <span>📊 কমিউনিটি পোল</span>
+          <span class="chat-poll-dock-pill">${esc(headerNote)}</span>
+        </div>
+        <button type="button" class="chat-poll-collapse-btn" data-toggle-poll-dock="1">
+          ${pollsCollapsed ? "দেখুন ▼" : "লুকান ▲"}
+        </button>
+      </div>
+      ${cardsHtml}
+    `;
+  };
+
+  const qPolls = query(collection(db, "community_polls"), orderBy("createdAtMs", "desc"), limit(5));
+  state.chatPollUnsub = onSnapshot(
+    qPolls,
+    (snap) => {
+      const nowMs = Date.now();
+      const rawPolls = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      visiblePolls = rawPolls
+        .filter((p) => p.active === true || (Number(p.createdAtMs || 0) > 0 && nowMs - Number(p.createdAtMs) < RETENTION_24H_MS))
+        .sort((a, b) => {
+          if ((a.active === true) !== (b.active === true)) return a.active === true ? -1 : 1;
+          return Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0);
+        })
+        .slice(0, 3);
+
+      visiblePolls.forEach((p) => {
+        if (!myPollVotes[p.id] && state.user?.uid) {
+          myPollVotes[p.id] = { loaded: false, optionIndex: null };
+          getDoc(doc(db, "community_polls", p.id, "votes", state.user.uid))
+            .then((vSnap) => {
+              myPollVotes[p.id] = {
+                loaded: true,
+                optionIndex: vSnap.exists() ? Math.trunc(Number(vSnap.data()?.optionIndex)) : null
+              };
+              renderPollDock();
+            })
+            .catch(() => {
+              myPollVotes[p.id] = { loaded: true, optionIndex: null };
+            });
+        }
+      });
+
+      renderPollDock();
+    },
+    (err) => {
+      console.warn("Community polls snapshot error:", err);
+    }
+  );
+
+  pollDockEl?.addEventListener("click", async (ev) => {
+    const toggleBtn = ev.target.closest("[data-toggle-poll-dock]");
+    if (toggleBtn) {
+      pollsCollapsed = !pollsCollapsed;
+      renderPollDock();
+      return;
+    }
+
+    const optBtn = ev.target.closest("[data-poll-opt]");
+    if (!optBtn) return;
+    if (state.profile?.banned) {
+      return showToast("ব্যান করা অ্যাকাউন্ট থেকে ভোট দেওয়া যাবে না।", "error");
+    }
+
+    const pollId = String(optBtn.dataset.pollId || "");
+    const optIdx = Math.trunc(Number(optBtn.dataset.pollOpt));
+    if (!pollId || Number.isNaN(optIdx) || optIdx < 0 || optIdx > 5) return;
+    if (votingPollId) return;
+
+    const currentVoteIdx = myPollVotes[pollId]?.optionIndex;
+    if (typeof currentVoteIdx === "number" && currentVoteIdx === optIdx) {
+      return;
+    }
+
+    votingPollId = pollId;
+    renderPollDock();
+    try {
+      const changed = await runTransaction(db, async (tx) => {
+        const pollRef = doc(db, "community_polls", pollId);
+        const voteRef = doc(db, "community_polls", pollId, "votes", state.user.uid);
+        const [pollSnap, voteSnap] = await Promise.all([tx.get(pollRef), tx.get(voteRef)]);
+        if (!pollSnap.exists()) throw new Error("পোলটি পাওয়া যায়নি বা মুছে ফেলা হয়েছে।");
+        const pData = pollSnap.data();
+        if (pData.active !== true) throw new Error("এই পোলে ভোট গ্রহণ বন্ধ করা হয়েছে।");
+        const opts = Array.isArray(pData.options) ? pData.options : [];
+        if (optIdx < 0 || optIdx >= opts.length) throw new Error("সঠিক অপশন সিলেক্ট করুন।");
+
+        const oldIdx = voteSnap.exists() ? Math.trunc(Number(voteSnap.data()?.optionIndex)) : -1;
+        if (oldIdx === optIdx) return false;
+
+        const oldCounts = pData.counts || {};
+        const nextCounts = {
+          "0": Math.max(0, Math.trunc(Number(oldCounts["0"] || 0))),
+          "1": Math.max(0, Math.trunc(Number(oldCounts["1"] || 0))),
+          "2": Math.max(0, Math.trunc(Number(oldCounts["2"] || 0))),
+          "3": Math.max(0, Math.trunc(Number(oldCounts["3"] || 0))),
+          "4": Math.max(0, Math.trunc(Number(oldCounts["4"] || 0))),
+          "5": Math.max(0, Math.trunc(Number(oldCounts["5"] || 0)))
+        };
+        if (oldIdx >= 0 && oldIdx <= 5) {
+          const oldKey = String(oldIdx);
+          nextCounts[oldKey] = Math.max(0, nextCounts[oldKey] - 1);
+        }
+        const newKey = String(optIdx);
+        nextCounts[newKey] = nextCounts[newKey] + 1;
+
+        const baseTotal = Math.max(0, Math.trunc(Number(pData.totalVotes || 0)));
+        const nextTotal = oldIdx >= 0 ? baseTotal : baseTotal + 1;
+        const nowMs = Date.now();
+
+        tx.set(voteRef, {
+          uid: state.user.uid,
+          pollId,
+          optionIndex: optIdx,
+          votedAtMs: nowMs
+        });
+        tx.update(pollRef, {
+          counts: nextCounts,
+          totalVotes: nextTotal,
+          updatedAtMs: nowMs,
+          updatedAt: serverTimestamp()
+        });
+        return true;
+      });
+
+      myPollVotes[pollId] = { loaded: true, optionIndex: optIdx };
+      if (changed) {
+        playUiSound("notify");
+      }
+    } catch (err) {
+      showToast("ভোট দিতে সমস্যা হয়েছে: " + (err.message || ""), "error");
+    } finally {
+      votingPollId = "";
+      renderPollDock();
+    }
+  });
 
   const qChat = query(collection(db, "community_chat"), orderBy("createdAtMs", "desc"), limit(60));
   state.chatUnsub = onSnapshot(
@@ -11839,7 +12087,7 @@ function getAdminSubPageMeta(page) {
     shop_product_add: { title: "নতুন শপ প্রোডাক্ট", sub: "শপে নতুন প্রোডাক্ট যুক্ত করুন" },
     create_settings: { title: "Create / তৈরী সেটিং", sub: "কাস্টম চ্যালেঞ্জ সিস্টেম চালু বা বন্ধ করুন" },
     ludo_settings: { title: "লুডু গেম সেটিং", sub: "টিয়ার, বেট, উইন অ্যামাউন্ট ও কমিশন % নিয়ন্ত্রণ" },
-    community_chat: { title: "কমিউনিটি চ্যাট লোগো", sub: "হোম স্ক্রিন আইকন ক্রপ ও আপডেট করুন" },
+    community_chat: { title: "কমিউনিটি চ্যাট ও পোল", sub: "অ্যাডমিন পোল তৈরি ও চ্যাট লোগো নিয়ন্ত্রণ করুন" },
     disputes: { title: "ডিসপিউট ও রিপোর্ট", sub: "প্লেয়ারদের চিটিং ও নিয়ম ভঙ্গের অভিযোগ" },
     content: { title: "স্লাইডার ও নোটিশ", sub: "হোম ব্যানার, মারকিউ নোটিশ ও পপআপ ঘোষণা সেট করুন" },
     content_notice: { title: "স্ক্রলিং মারকিউ নোটিশ বার", sub: "হোম স্ক্রিনের টপ নোটিশ আপডেট করুন" },
@@ -12024,7 +12272,7 @@ function renderAdminHub(container) {
     { perm: "overview", type: "overview", icon: "📊", title: "ড্যাশবোর্ড ও ব্রডকাস্ট", sub: "আয়-ব্যয় ও নোটিফিকেশন" },
     { perm: "content", type: "content", icon: "🖼️", title: "স্লাইডার ও নোটিশ", sub: "নোটিশ, পপআপ, ব্যানার" },
     { perm: "settings", type: "settings", icon: "⚙️", title: "সেটিংস ও প্রোমো", sub: state.isSuperAdmin ? "অ্যাপ লোগো, রেফার, স্পিন, প্রোমো, পাসকোড" : "অ্যাপ লোগো, রেফার, ডেইলি বোনাস, স্পিন" },
-    { perm: "community_chat", type: "community_chat", icon: "💬", title: "কমিউনিটি চ্যাট", sub: "হোম চ্যাট লোগো ক্রপ" },
+    { perm: "community_chat", type: "community_chat", icon: "💬", title: "কমিউনিটি চ্যাট ও পোল", sub: "পোল তৈরি ও চ্যাট লোগো" },
     { perm: "quests", type: "quests", icon: "🎯", title: "মিশন ও টাস্ক", sub: "ডেইলি ও সাপ্তাহিক মিশন" },
     { perm: "faqs", type: "faqs", icon: "❓", title: "প্রশ্ন ও উত্তর (FAQ)", sub: "হোম FAQ তালিকা" },
     { perm: "guides", type: "guides", icon: "📘", title: "FULL GUIDE", sub: "টিউটোরিয়াল ও গাইড" },
@@ -12130,6 +12378,7 @@ function renderAdminView(force = false) {
   const content = document.getElementById("adminTabContent");
 
   if (stack.length === 0) {
+    cleanupAdminChatPollListener();
     closeAdminFullscreenTextEditor(false);
     hubView?.classList.remove("hidden");
     subPageView?.classList.add("hidden");
@@ -12143,12 +12392,17 @@ function renderAdminView(force = false) {
 
   const topPage = stack[stack.length - 1];
   if (!canAccessAdminPage(topPage.type)) {
+    cleanupAdminChatPollListener();
     state.adminPageStack = [];
     hubView?.classList.remove("hidden");
     subPageView?.classList.add("hidden");
     state.adminTab = "hub";
     if (hubBody) renderAdminHub(hubBody);
     return;
+  }
+
+  if (topPage.type !== "community_chat") {
+    cleanupAdminChatPollListener();
   }
 
   state.adminTab = topPage.type;
@@ -14396,6 +14650,8 @@ function renderAdminLudoSettings(container) {
 }
 
 function renderAdminCommunityChatSettings(container) {
+  cleanupAdminChatPollListener();
+
   const savedLogo = sanitizeSafeUrl(state.appConfig?.communityChatLogo || "", true);
   const STAGE_SIZE = 240;
   const CIRCLE_DIAM = 220;
@@ -14403,6 +14659,33 @@ function renderAdminCommunityChatSettings(container) {
   const OUT_SIZE = 256;
 
   container.innerHTML = `
+    <div class="card-surface" style="margin-bottom:14px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+        <h3 class="card-title" style="margin:0;">📊 কমিউনিটি চ্যাট পোল (Admin Only)</h3>
+        <span id="admChatPollsCountBadge" class="row-sub"></span>
+      </div>
+      <p class="row-sub" style="margin-bottom:12px;">
+        শুধুমাত্র অ্যাডমিন এখান থেকে কমিউনিটি চ্যাটে পোল প্রকাশ, ভোট বন্ধ/চালু এবং ডিলিট করতে পারবেন। ইউজাররা চ্যাটের উপরে লাইভ ভোট দিতে পারবেন।
+      </p>
+
+      <form id="admChatPollForm" class="stack-form" style="margin-bottom:16px;">
+        <div class="form-group">
+          <label for="admChatPollQuestion">পোলের প্রশ্ন / বিষয় *</label>
+          <input id="admChatPollQuestion" type="text" required minlength="3" maxlength="240" autocomplete="off" placeholder="যেমন: আগামীকাল কোন মোডের টুর্নামেন্ট চান?" />
+        </div>
+        <div class="form-group">
+          <label>ভোটের অপশন (সর্বনিম্ন ২টি, সর্বোচ্চ ৬টি)</label>
+          <div id="admChatPollOptionsList" class="adm-poll-options-list"></div>
+          <button type="button" id="admChatPollAddOptBtn" class="btn btn-outline btn-xs" style="margin-top:8px;">+ অপশন যোগ করুন</button>
+        </div>
+        <button type="submit" id="admChatPollSubmitBtn" class="btn btn-primary btn-full">পোল পাবলিশ করুন</button>
+      </form>
+
+      <div id="admChatPollsList" class="adm-poll-admin-list">
+        <div class="empty-state">পোল তালিকা লোড হচ্ছে...</div>
+      </div>
+    </div>
+
     <div class="card-surface">
       <h3 class="card-title">কমিউনিটি চ্যাট লোগো (হোম স্ক্রিন আইকন)</h3>
       <p class="row-sub" style="margin-bottom:12px;">
@@ -14460,6 +14743,243 @@ function renderAdminCommunityChatSettings(container) {
       </div>
     </div>
   `;
+
+  // --- Admin Community Poll Creator & Live Manager ---
+  const pollFormEl = document.getElementById("admChatPollForm");
+  const pollQEl = document.getElementById("admChatPollQuestion");
+  const pollOptsListEl = document.getElementById("admChatPollOptionsList");
+  const addOptBtnEl = document.getElementById("admChatPollAddOptBtn");
+  const pollSubmitBtnEl = document.getElementById("admChatPollSubmitBtn");
+  const pollsListEl = document.getElementById("admChatPollsList");
+  const pollsCountBadgeEl = document.getElementById("admChatPollsCountBadge");
+
+  let draftOptions = ["", ""];
+  let admPollsCache = [];
+  let pendingDeletePollId = "";
+
+  const syncDraftOptionsFromDom = () => {
+    if (!pollOptsListEl) return;
+    const inputs = [...pollOptsListEl.querySelectorAll(".adm-poll-opt-input")];
+    if (inputs.length) {
+      draftOptions = inputs.map((inp) => String(inp.value || ""));
+    }
+  };
+
+  const renderDraftOptionsDom = () => {
+    if (!pollOptsListEl) return;
+    pollOptsListEl.innerHTML = draftOptions
+      .map(
+        (val, idx) => `
+      <div class="adm-poll-opt-row">
+        <span class="adm-poll-opt-num">${idx + 1}.</span>
+        <input type="text" class="adm-poll-opt-input" maxlength="80" placeholder="অপশন ${idx + 1}" value="${esc(val)}" data-adm-poll-opt-idx="${idx}" />
+        ${
+          draftOptions.length > 2
+            ? `<button type="button" class="btn btn-danger-outline btn-xs adm-poll-opt-del" data-adm-poll-rm-opt="${idx}" aria-label="Remove option">×</button>`
+            : ""
+        }
+      </div>
+    `
+      )
+      .join("");
+    if (addOptBtnEl) {
+      addOptBtnEl.disabled = draftOptions.length >= 6;
+    }
+  };
+
+  renderDraftOptionsDom();
+
+  addOptBtnEl?.addEventListener("click", () => {
+    syncDraftOptionsFromDom();
+    if (draftOptions.length >= 6) return;
+    draftOptions.push("");
+    renderDraftOptionsDom();
+    const lastInp = pollOptsListEl?.querySelectorAll(".adm-poll-opt-input");
+    lastInp?.[lastInp.length - 1]?.focus();
+  });
+
+  pollOptsListEl?.addEventListener("click", (ev) => {
+    const rmBtn = ev.target.closest("[data-adm-poll-rm-opt]");
+    if (!rmBtn) return;
+    syncDraftOptionsFromDom();
+    if (draftOptions.length <= 2) return;
+    const idx = Number(rmBtn.dataset.admPollRmOpt);
+    if (idx >= 0 && idx < draftOptions.length) {
+      draftOptions.splice(idx, 1);
+      renderDraftOptionsDom();
+    }
+  });
+
+  pollFormEl?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    syncDraftOptionsFromDom();
+    const question = String(pollQEl?.value || "").trim().slice(0, 240);
+    if (question.length < 3) {
+      return showToast("পোলের প্রশ্ন কমপক্ষে ৩ অক্ষরের দিন।", "warning");
+    }
+    const cleanOpts = draftOptions
+      .map((s) => String(s || "").trim().slice(0, 80))
+      .filter(Boolean);
+    if (cleanOpts.length < 2) {
+      return showToast("কমপক্ষে ২টি সঠিক ভোটের অপশন দিন।", "warning");
+    }
+    if (cleanOpts.length > 6) {
+      return showToast("সর্বোচ্চ ৬টি অপশন দেওয়া যাবে।", "warning");
+    }
+
+    const nowMs = Date.now();
+    const pollId = `poll_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+    if (pollSubmitBtnEl) pollSubmitBtnEl.disabled = true;
+    try {
+      await setDoc(doc(db, "community_polls", pollId), {
+        id: pollId,
+        question,
+        options: cleanOpts,
+        counts: { "0": 0, "1": 0, "2": 0, "3": 0, "4": 0, "5": 0 },
+        totalVotes: 0,
+        active: true,
+        createdByUid: state.user.uid,
+        createdByName: String(state.profile?.name || "Admin").slice(0, 80),
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+      if (pollQEl) pollQEl.value = "";
+      draftOptions = ["", ""];
+      renderDraftOptionsDom();
+      showToast("নতুন পোল কমিউনিটি চ্যাটে পাবলিশ হয়েছে!", "success");
+    } catch (err) {
+      showToast("পোল পাবলিশ ব্যর্থ: " + (err.message || ""), "error");
+    } finally {
+      if (pollSubmitBtnEl) pollSubmitBtnEl.disabled = false;
+    }
+  });
+
+  const renderAdminPollsList = () => {
+    if (!pollsListEl) return;
+    if (pollsCountBadgeEl) {
+      const activeCnt = admPollsCache.filter((p) => p.active === true).length;
+      pollsCountBadgeEl.textContent = `মোট ${admPollsCache.length}টি · চালু ${activeCnt}টি`;
+    }
+    if (!admPollsCache.length) {
+      pollsListEl.innerHTML = `<div class="empty-state">এখনো কোনো কমিউনিটি পোল তৈরি করা হয়নি।</div>`;
+      return;
+    }
+    pollsListEl.innerHTML = admPollsCache
+      .map((poll) => {
+        const opts = Array.isArray(poll.options) ? poll.options : [];
+        const counts = poll.counts || {};
+        const sumCounts = opts.reduce((acc, _, idx) => acc + Math.max(0, Math.trunc(Number(counts[String(idx)] || 0))), 0);
+        const totalVotes = Math.max(Math.trunc(Number(poll.totalVotes || 0)), sumCounts);
+        const isOpen = poll.active === true;
+        const isConfirmDel = pendingDeletePollId === poll.id;
+        const createdTime = poll.createdAtMs
+          ? new Date(Number(poll.createdAtMs)).toLocaleString("bn-BD", {
+              day: "2-digit",
+              month: "short",
+              hour: "2-digit",
+              minute: "2-digit"
+            })
+          : "";
+
+        const breakdownHtml = opts
+          .map((optText, idx) => {
+            const cnt = Math.max(0, Math.trunc(Number(counts[String(idx)] || 0)));
+            const pct = totalVotes > 0 ? Math.round((cnt / totalVotes) * 100) : 0;
+            return `
+              <div class="adm-poll-result-row">
+                <span class="adm-poll-result-bar" style="width:${pct}%;"></span>
+                <span class="adm-poll-result-text">${esc(optText)}</span>
+                <span class="adm-poll-result-stat tabular">${cnt} (${pct}%)</span>
+              </div>
+            `;
+          })
+          .join("");
+
+        return `
+          <div class="adm-poll-card ${isOpen ? "" : "is-paused"}">
+            <div class="adm-poll-card-head">
+              <div>
+                <strong class="adm-poll-card-q">${esc(poll.question)}</strong>
+                <span class="row-sub">${esc(poll.createdByName || "Admin")}${createdTime ? ` · ${esc(createdTime)}` : ""} · মোট ${totalVotes} ভোট</span>
+              </div>
+              <span class="status-label ${isOpen ? "status-approved" : "status-rejected"}">${isOpen ? "LIVE" : "CLOSED"}</span>
+            </div>
+            <div class="adm-poll-results">${breakdownHtml}</div>
+            <div class="admin-btn-row" style="margin-top:10px;">
+              <button type="button" class="btn ${isOpen ? "btn-outline" : "btn-emerald"} btn-xs" data-adm-poll-toggle="${esc(poll.id)}">
+                ${isOpen ? "ভোট বন্ধ করুন" : "পুনরায় চালু করুন"}
+              </button>
+              <button type="button" class="btn ${isConfirmDel ? "btn-danger" : "btn-danger-outline"} btn-xs" data-adm-poll-delete="${esc(poll.id)}">
+                ${isConfirmDel ? "নিশ্চিত ডিলিট?" : "ডিলিট"}
+              </button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  };
+
+  state.admPollUnsub = onSnapshot(
+    query(collection(db, "community_polls"), orderBy("createdAtMs", "desc"), limit(20)),
+    (snap) => {
+      admPollsCache = snap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0));
+      renderAdminPollsList();
+    },
+    (err) => {
+      if (pollsListEl) {
+        pollsListEl.innerHTML = `<div class="empty-state">পোল লোড করতে সমস্যা হয়েছে।</div>`;
+      }
+      console.warn("Admin polls snapshot error:", err);
+    }
+  );
+
+  pollsListEl?.addEventListener("click", async (ev) => {
+    const toggleBtn = ev.target.closest("[data-adm-poll-toggle]");
+    if (toggleBtn) {
+      const pollId = toggleBtn.dataset.admPollToggle;
+      const poll = admPollsCache.find((p) => p.id === pollId);
+      if (!poll) return;
+      const nextActive = poll.active !== true;
+      toggleBtn.disabled = true;
+      try {
+        await updateDoc(doc(db, "community_polls", pollId), {
+          active: nextActive,
+          updatedAtMs: Date.now(),
+          updatedAt: serverTimestamp()
+        });
+        showToast(nextActive ? "পোলে ভোট গ্রহণ পুনরায় চালু হয়েছে!" : "পোলের ভোট গ্রহণ বন্ধ করা হয়েছে।", "info");
+      } catch (err) {
+        toggleBtn.disabled = false;
+        showToast("স্ট্যাটাস আপডেট ব্যর্থ: " + (err.message || ""), "error");
+      }
+      return;
+    }
+
+    const delBtn = ev.target.closest("[data-adm-poll-delete]");
+    if (delBtn) {
+      const pollId = delBtn.dataset.admPollDelete;
+      if (!pollId) return;
+      if (pendingDeletePollId !== pollId) {
+        pendingDeletePollId = pollId;
+        renderAdminPollsList();
+        showToast("নিশ্চিত করতে আবার 'নিশ্চিত ডিলিট?' বাটনে চাপ দিন।", "warning");
+        return;
+      }
+      delBtn.disabled = true;
+      try {
+        await deleteDoc(doc(db, "community_polls", pollId));
+        pendingDeletePollId = "";
+        showToast("পোলটি ডিলিট করা হয়েছে!", "info");
+      } catch (err) {
+        delBtn.disabled = false;
+        showToast("পোল ডিলিট ব্যর্থ: " + (err.message || ""), "error");
+      }
+    }
+  });
 
   const stageEl = document.getElementById("admChatCropStage");
   const cropImgEl = document.getElementById("admChatCropImg");
@@ -16561,8 +17081,8 @@ function refreshAdminRolesListDom() {
 
   const rootCardHtml = showBootstrappedRootCard
     ? (() => {
-        const isConfirmingRootDel = pendingDeleteAdminEmail === rootEmailKey;
         const isSelf = myEmailKey === rootEmailKey;
+        const isConfirmingRootDel = !isSelf && pendingDeleteAdminEmail === rootEmailKey;
         return `
         <div class="adm-role-card adm-role-card-full" data-adm-role-card="${esc(rootEmailKey)}">
           <div class="adm-role-head">
@@ -16575,10 +17095,16 @@ function refreshAdminRolesListDom() {
           <div class="adm-role-chips">
             <span class="adm-role-chip is-full">👑 ফুল অ্যাডমিন কন্ট্রোল (সকল পারমিশন)</span>
           </div>
-          <div class="admin-btn-row" style="margin-top:10px;">
+          <div class="admin-btn-row" style="margin-top:10px;align-items:center;">
             <button type="button" class="btn btn-sky btn-xs" data-adm-root-edit="1">অ্যাক্সেস এডিট</button>
-            <button type="button" class="btn btn-outline btn-xs" data-adm-root-pause="1">অ্যাক্সেস বন্ধ</button>
-            <button type="button" class="btn ${isConfirmingRootDel ? "btn-danger" : "btn-danger-outline"} btn-xs" data-adm-root-delete="1">${isConfirmingRootDel ? "নিশ্চিত মুছে ফেলুন?" : "মুছে ফেলুন"}</button>
+            ${
+              isSelf
+                ? `<span class="adm-role-self-lock">🔒 নিজের অ্যাক্সেস (ডিলিট/বন্ধ সুরক্ষিত)</span>`
+                : `
+              <button type="button" class="btn btn-outline btn-xs" data-adm-root-pause="1">অ্যাক্সেস বন্ধ</button>
+              <button type="button" class="btn ${isConfirmingRootDel ? "btn-danger" : "btn-danger-outline"} btn-xs" data-adm-root-delete="1">${isConfirmingRootDel ? "নিশ্চিত মুছে ফেলুন?" : "মুছে ফেলুন"}</button>
+            `
+            }
           </div>
         </div>
       `;
@@ -16591,8 +17117,8 @@ function refreshAdminRolesListDom() {
       const isActive = role.active === true;
       const hasFull = granted.includes("admin_control");
       const hasPass = Boolean(role.passHash && role.passSalt);
-      const isConfirmingDel = pendingDeleteAdminEmail === role.email;
       const isSelf = myEmailKey === normalizeAdminEmailKey(role.email);
+      const isConfirmingDel = !isSelf && pendingDeleteAdminEmail === role.email;
       const chipsHtml = granted
         .map((k) => {
           const meta = ADMIN_PERMISSION_META[k];
@@ -16616,10 +17142,16 @@ function refreshAdminRolesListDom() {
             ${hasPass ? "" : `<span class="adm-role-chip is-warn">⚠️ পাসওয়ার্ড সেট করা নেই</span>`}
             ${chipsHtml || `<span class="row-sub">কোনো পারমিশন নেই</span>`}
           </div>
-          <div class="admin-btn-row" style="margin-top:10px;">
+          <div class="admin-btn-row" style="margin-top:10px;align-items:center;">
             <button type="button" class="btn btn-sky btn-xs" data-adm-role-edit="${esc(role.email)}">অ্যাক্সেস এডিট</button>
-            <button type="button" class="btn ${isActive ? "btn-outline" : "btn-emerald"} btn-xs" data-adm-role-toggle="${esc(role.email)}">${isActive ? "অ্যাক্সেস বন্ধ" : "অ্যাক্সেস চালু"}</button>
-            <button type="button" class="btn ${isConfirmingDel ? "btn-danger" : "btn-danger-outline"} btn-xs" data-adm-role-delete="${esc(role.email)}">${isConfirmingDel ? "নিশ্চিত মুছে ফেলুন?" : "মুছে ফেলুন"}</button>
+            ${
+              isSelf
+                ? `<span class="adm-role-self-lock">🔒 নিজের অ্যাক্সেস (ডিলিট/বন্ধ সুরক্ষিত)</span>`
+                : `
+              <button type="button" class="btn ${isActive ? "btn-outline" : "btn-emerald"} btn-xs" data-adm-role-toggle="${esc(role.email)}">${isActive ? "অ্যাক্সেস বন্ধ" : "অ্যাক্সেস চালু"}</button>
+              <button type="button" class="btn ${isConfirmingDel ? "btn-danger" : "btn-danger-outline"} btn-xs" data-adm-role-delete="${esc(role.email)}">${isConfirmingDel ? "নিশ্চিত মুছে ফেলুন?" : "মুছে ফেলুন"}</button>
+            `
+            }
           </div>
         </div>
       `;
@@ -16666,7 +17198,7 @@ function renderAdminAccessPage(container) {
         <h3 class="card-title" id="admRoleFormHeading" style="margin:0;">নতুন অ্যাডমিন অ্যাক্সেস দিন</h3>
         <button type="button" id="admRoleCancelEditBtn" class="btn btn-outline btn-xs hidden">এডিট বাতিল</button>
       </div>
-      <p class="card-desc">যাকে অ্যাডমিন অ্যাক্সেস দেবেন তার ভেরিফায়েড Gmail ঠিকানা, লগইন পাসওয়ার্ড এবং নিচের প্রতিটি অপশনের পাশে টিক মার্ক দিয়ে সেভ করুন। <strong>অ্যাডমিন কন্ট্রোল</strong> টিক দিলে সে আপনার ইমেইলসহ সবকিছু কন্ট্রোল ও ডিলিট করতে পারবে।</p>
+      <p class="card-desc">যাকে অ্যাডমিন অ্যাক্সেস দেবেন তার ভেরিফায়েড Gmail ঠিকানা, লগইন পাসওয়ার্ড এবং নিচের প্রতিটি অপশনের পাশে টিক মার্ক দিয়ে সেভ করুন। <strong>অ্যাডমিন কন্ট্রোল</strong> টিক দিলে সে অন্য যেকোনো অ্যাডমিন এডিট/ডিলিট করতে পারবে (তবে নিরাপত্তার কারণে কেউই নিজের অ্যাক্সেস নিজে বন্ধ বা ডিলিট করতে পারবে না)।</p>
       <form id="admRoleForm" class="stack-form">
         <div class="form-group">
           <label for="admRoleEmailInput">অ্যাডমিনের ইমেইল (Gmail)</label>
@@ -16734,12 +17266,32 @@ function renderAdminAccessPage(container) {
     }
   };
 
+  const syncSelfFormProtection = () => {
+    const myEmailKey = normalizeAdminEmailKey(state.user?.email || "");
+    const typedKey = normalizeAdminEmailKey(emailInput?.value || editingTargetEmail || "");
+    const isSelfTarget = Boolean(myEmailKey && typedKey && typedKey === myEmailKey);
+    const adminControlCb = checkboxes().find((cb) => cb.value === "admin_control");
+    if (activeToggle) {
+      if (isSelfTarget) activeToggle.checked = true;
+      activeToggle.disabled = isSelfTarget;
+    }
+    if (adminControlCb) {
+      if (isSelfTarget) adminControlCb.checked = true;
+      adminControlCb.disabled = isSelfTarget;
+    }
+    syncSelectedCount();
+  };
+
   const resetRoleFormMode = () => {
     editingTargetEmail = "";
     document.getElementById("admRoleForm")?.reset();
-    if (activeToggle) activeToggle.checked = true;
+    if (activeToggle) {
+      activeToggle.checked = true;
+      activeToggle.disabled = false;
+    }
     checkboxes().forEach((cb) => {
       cb.checked = false;
+      cb.disabled = false;
     });
     if (emailInput) emailInput.readOnly = false;
     if (passInput) {
@@ -16755,6 +17307,8 @@ function renderAdminAccessPage(container) {
     syncSelectedCount();
   };
 
+  emailInput?.addEventListener("input", syncSelfFormProtection);
+
   passVisBtn?.addEventListener("click", () => {
     if (!passInput) return;
     const isHidden = passInput.type === "password";
@@ -16769,7 +17323,7 @@ function renderAdminAccessPage(container) {
           cb.checked = true;
         });
       }
-      syncSelectedCount();
+      syncSelfFormProtection();
     }
   });
 
@@ -16777,14 +17331,14 @@ function renderAdminAccessPage(container) {
     checkboxes().forEach((cb) => {
       cb.checked = true;
     });
-    syncSelectedCount();
+    syncSelfFormProtection();
   });
 
   document.getElementById("admRoleClearAllBtn")?.addEventListener("click", () => {
     checkboxes().forEach((cb) => {
-      cb.checked = false;
+      if (!cb.disabled) cb.checked = false;
     });
-    syncSelectedCount();
+    syncSelfFormProtection();
   });
 
   cancelEditBtn?.addEventListener("click", resetRoleFormMode);
@@ -16822,13 +17376,9 @@ function renderAdminAccessPage(container) {
       return showToast("অ্যাডমিন প্যানেল লগইনের জন্য একটি পাসওয়ার্ড সেট করুন (কমপক্ষে ৪ অক্ষর)।", "warning");
     }
 
-    // Safety check: don't let the ONLY full-control admin strip their own full control
-    if (
-      emailKey === myEmailKey &&
-      (!active || !grantedList.includes("admin_control")) &&
-      countRemainingFullControlAdmins(myEmailKey) === 0
-    ) {
-      return showToast("নিজের অ্যাডমিন কন্ট্রোল সরালে আর কোনো ফুল-কন্ট্রোল অ্যাডমিন থাকবে না—আগে অন্য কাউকে Admin Control দিন।", "warning");
+    // Strict self-protection: never let any admin pause themselves or strip their own Admin Control
+    if (emailKey === myEmailKey && (!active || !grantedList.includes("admin_control"))) {
+      return showToast("নিরাপত্তার কারণে নিজের অ্যাডমিন অ্যাক্সেস বন্ধ বা অ্যাডমিন কন্ট্রোল সরানো যাবে না।", "warning");
     }
 
     const permissions = {};
@@ -16914,15 +17464,15 @@ function renderAdminAccessPage(container) {
       if (formHeading) formHeading.textContent = `অ্যাক্সেস এডিট: ${rootEmailKey}`;
       if (submitBtn) submitBtn.textContent = "পরিবর্তন সেভ করুন";
       cancelEditBtn?.classList.remove("hidden");
-      syncSelectedCount();
+      syncSelfFormProtection();
       container.scrollIntoView({ behavior: "smooth", block: "start" });
       return;
     }
 
     const rootPauseBtn = ev.target.closest("[data-adm-root-pause]");
     if (rootPauseBtn) {
-      if (myEmailKey === rootEmailKey && countRemainingFullControlAdmins(rootEmailKey) === 0) {
-        return showToast("নিজের অ্যাক্সেস বন্ধ করলে আর কোনো ফুল-কন্ট্রোল অ্যাডমিন থাকবে না—আগে অন্য কাউকে Admin Control দিন।", "warning");
+      if (myEmailKey === rootEmailKey) {
+        return showToast("নিরাপত্তার কারণে নিজের অ্যাডমিন অ্যাক্সেস নিজে বন্ধ করা যাবে না।", "warning");
       }
       rootPauseBtn.disabled = true;
       try {
@@ -16965,8 +17515,8 @@ function renderAdminAccessPage(container) {
 
     const rootDelBtn = ev.target.closest("[data-adm-root-delete]");
     if (rootDelBtn) {
-      if (myEmailKey === rootEmailKey && countRemainingFullControlAdmins(rootEmailKey) === 0) {
-        return showToast("নিজের ইমেইল মুছলে আর কোনো ফুল-কন্ট্রোল অ্যাডমিন থাকবে না—আগে অন্য কাউকে Admin Control দিন।", "warning");
+      if (myEmailKey === rootEmailKey) {
+        return showToast("নিরাপত্তার কারণে নিজের অ্যাডমিন অ্যাক্সেস নিজে ডিলিট করা যাবে না।", "warning");
       }
       if (pendingDeleteAdminEmail !== rootEmailKey) {
         pendingDeleteAdminEmail = rootEmailKey;
@@ -17027,7 +17577,7 @@ function renderAdminAccessPage(container) {
       if (formHeading) formHeading.textContent = `অ্যাক্সেস এডিট: ${role.email}`;
       if (submitBtn) submitBtn.textContent = "পরিবর্তন সেভ করুন";
       cancelEditBtn?.classList.remove("hidden");
-      syncSelectedCount();
+      syncSelfFormProtection();
       container.scrollIntoView({ behavior: "smooth", block: "start" });
       return;
     }
@@ -17038,12 +17588,8 @@ function renderAdminAccessPage(container) {
       const role = (state.adminRoles || []).find((r) => r.email === emailKey);
       if (!role) return;
       const nextActive = role.active !== true;
-      if (
-        !nextActive &&
-        normalizeAdminEmailKey(emailKey) === myEmailKey &&
-        countRemainingFullControlAdmins(myEmailKey) === 0
-      ) {
-        return showToast("নিজের অ্যাক্সেস বন্ধ করলে আর কোনো ফুল-কন্ট্রোল অ্যাডমিন থাকবে না।", "warning");
+      if (!nextActive && normalizeAdminEmailKey(emailKey) === myEmailKey) {
+        return showToast("নিরাপত্তার কারণে নিজের অ্যাডমিন অ্যাক্সেস নিজে বন্ধ করা যাবে না।", "warning");
       }
       toggleBtn.disabled = true;
       try {
@@ -17065,11 +17611,8 @@ function renderAdminAccessPage(container) {
     if (delBtn) {
       const emailKey = delBtn.dataset.admRoleDelete;
       if (!emailKey) return;
-      if (
-        normalizeAdminEmailKey(emailKey) === myEmailKey &&
-        countRemainingFullControlAdmins(myEmailKey) === 0
-      ) {
-        return showToast("নিজের ইমেইল মুছলে আর কোনো ফুল-কন্ট্রোল অ্যাডমিন থাকবে না—আগে অন্য কাউকে Admin Control দিন।", "warning");
+      if (normalizeAdminEmailKey(emailKey) === myEmailKey) {
+        return showToast("নিরাপত্তার কারণে নিজের অ্যাডমিন অ্যাক্সেস নিজে ডিলিট করা যাবে না।", "warning");
       }
       if (pendingDeleteAdminEmail !== emailKey) {
         pendingDeleteAdminEmail = emailKey;
@@ -17343,12 +17886,13 @@ async function renderAdminUserInspectPage(container, targetUid, fallbackName = "
 
     const runSave = (async () => {
       try {
-        await claimPhoneNumberLock(norm.phone, targetUid, savedPhone);
+        await claimPhoneNumberLock(norm.phone, targetUid, savedPhone, { deferOldCleanup: true });
         await updateDoc(doc(db, "users", targetUid), {
           phone: norm.phone,
           phoneVerified: true,
           updatedAt: serverTimestamp()
         });
+        await cleanupOldPhoneNumberLock(savedPhone, targetUid, norm.phone);
         savedPhone = norm.phone;
         savedVerified = true;
         if (userObj) {
@@ -19655,7 +20199,7 @@ function setupAdminDelegation() {
       dispResolve.disabled = true;
       try {
         await updateDoc(doc(db, "disputes", d.id), { status: "resolved", processedAt: serverTimestamp() });
-        const nid = `notif_disp_${Date.now()}`;
+        const nid = `notif_disp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         await setDoc(doc(db, "notifications", nid), {
           id: nid,
           uid: d.uid,
@@ -19681,7 +20225,7 @@ function setupAdminDelegation() {
       dispDismiss.disabled = true;
       try {
         await updateDoc(doc(db, "disputes", d.id), { status: "dismissed", processedAt: serverTimestamp() });
-        const nid = `notif_disp_${Date.now()}`;
+        const nid = `notif_disp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         await setDoc(doc(db, "notifications", nid), {
           id: nid,
           uid: d.uid,
@@ -19738,7 +20282,7 @@ function setupAdminDelegation() {
       const m = state.matches.find((x) => x.id === cloneM.dataset.admCloneMatch);
       if (m) {
         try {
-          const nid = `match_${Date.now()}`;
+          const nid = `match_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
           const nextStart = Date.now() + 24 * 3600 * 1000;
           await setDoc(doc(db, "matches", nid), {
             ...m,
@@ -19935,7 +20479,7 @@ function setupAdminDelegation() {
             updatedAt: serverTimestamp()
           });
 
-          const txId = `tx_chwin_${Date.now()}`;
+          const txId = `tx_chwin_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
           tx.set(doc(db, "transactions", txId), {
             id: txId,
             uid: winnerUid,
@@ -19947,7 +20491,7 @@ function setupAdminDelegation() {
             createdAtMs: Date.now(),
             createdAt: serverTimestamp()
           });
-          const nid = `notif_chwin_${Date.now()}`;
+          const nid = `notif_chwin_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
           tx.set(doc(db, "notifications", nid), {
             id: nid,
             uid: winnerUid,
@@ -20003,7 +20547,7 @@ function setupAdminDelegation() {
               depositBalance: Number(uSnap.data().depositBalance || 0) + fee,
               updatedAt: serverTimestamp()
             });
-            const txId = `tx_chadmref_${Date.now()}_${idx}`;
+            const txId = `tx_chadmref_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
             tx.set(doc(db, "transactions", txId), {
               id: txId,
               uid,
@@ -20015,7 +20559,7 @@ function setupAdminDelegation() {
               createdAtMs: Date.now(),
               createdAt: serverTimestamp()
             });
-            const nid = `notif_chref_${Date.now()}_${idx}`;
+            const nid = `notif_chref_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
             tx.set(doc(db, "notifications", nid), {
               id: nid,
               uid,
@@ -21018,6 +21562,7 @@ initLudoModule({
     where,
     orderBy,
     limit,
+    startAfter,
     onSnapshot,
     runTransaction,
     writeBatch,

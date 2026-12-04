@@ -92,6 +92,7 @@ const ludoState = {
   refundedMatchIds: new Set(),
   stakingInFlightIds: new Set(),
   lastTimeoutSeqAttempt: -1,
+  lastTimeoutAttemptAtMs: 0,
   lastTurnMsg: "",
   boardHtmlCacheMatchId: "",
   resultHtmlCacheMatchId: "",
@@ -426,10 +427,33 @@ export function cleanupLudoResources() {
   ludoState.leaveConfirmOpen = false;
   document.getElementById("view-ludo")?.classList.remove("is-match-playing");
   ludoState.lastTimeoutSeqAttempt = -1;
+  ludoState.lastTimeoutAttemptAtMs = 0;
   ludoState.lastTurnMsg = "";
   ludoState.boardHtmlCacheMatchId = "";
   ludoState.resultHtmlCacheMatchId = "";
   ludoState.needsLobbyScrollToBottom = true;
+}
+
+function getActiveLudoCacheKey(uid) {
+  return uid ? `bd_active_ludo_${uid}` : "";
+}
+
+function saveActiveLudoMatchCache(uid, matchId) {
+  try {
+    const key = getActiveLudoCacheKey(uid);
+    if (key && matchId) localStorage.setItem(key, matchId);
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+function clearActiveLudoMatchCache(uid) {
+  try {
+    const key = getActiveLudoCacheKey(uid);
+    if (key) localStorage.removeItem(key);
+  } catch {
+    // Ignore storage unavailability
+  }
 }
 
 async function deleteOwnQueueEntry() {
@@ -935,11 +959,14 @@ function attachMatchListener(matchId, showMatchFoundFirst = false) {
   ludoState.matchId = matchId;
   ludoState.boardHtmlCacheMatchId = "";
   ludoState.lastTimeoutSeqAttempt = -1;
+  ludoState.lastTimeoutAttemptAtMs = 0;
+  saveActiveLudoMatchCache(state.user?.uid, matchId);
 
   ludoState.matchUnsub = fs.onSnapshot(
     fs.doc(db, "ludo_matches", matchId),
     (snap) => {
       if (!snap.exists()) {
+        clearActiveLudoMatchCache(state.user?.uid);
         startLobbyView();
         return;
       }
@@ -954,11 +981,15 @@ function attachMatchListener(matchId, showMatchFoundFirst = false) {
         if (m.p1Uid === state.user?.uid && m.p1Paid === false) {
           stakeAsPlayerOne(matchId);
         }
+        if (!ludoState.tickTimer) {
+          startMatchTickers();
+        }
         renderLudoView();
         return;
       }
 
       if (m.status === "cancelled") {
+        clearActiveLudoMatchCache(state.user?.uid);
         helpers.showToast("লুডু ম্যাচটি বাতিল হয়েছে।", "info");
         startLobbyView();
         return;
@@ -1019,6 +1050,7 @@ function attachMatchListener(matchId, showMatchFoundFirst = false) {
       }
 
       if (m.status === "finished") {
+        clearActiveLudoMatchCache(state.user?.uid);
         stopLudoTimers();
         ludoState.screen = "finished";
         ludoState.cornerMenuOpen = false;
@@ -1099,10 +1131,14 @@ function startMatchTickers() {
     const offline = nowMs - oppSeen > 18000;
     document.getElementById("ludoOppOfflineDot")?.classList.toggle("is-visible", offline);
 
-    // Turn timeout: pass turn to opponent (never forfeit on disconnect!)
+    // Turn timeout: pass turn to opponent (never forfeit on disconnect! Retry on slight clock skew)
     const waitGrace = m.turnUid === state.user.uid ? 1500 : 750;
-    if (remMs <= 0 && nowMs >= deadlineMs + waitGrace && ludoState.lastTimeoutSeqAttempt !== m.turnSequence) {
+    const canRetryTimeout =
+      ludoState.lastTimeoutSeqAttempt !== m.turnSequence ||
+      nowMs - Number(ludoState.lastTimeoutAttemptAtMs || 0) >= 1600;
+    if (remMs <= 0 && nowMs >= deadlineMs + waitGrace && canRetryTimeout) {
       ludoState.lastTimeoutSeqAttempt = m.turnSequence;
+      ludoState.lastTimeoutAttemptAtMs = nowMs;
       advanceTimedOutTurn(m.id, m.turnSequence);
     }
     void myKey;
@@ -1392,26 +1428,106 @@ async function confirmLeaveActiveMatch() {
   }
 }
 
+async function fetchAllLudoMatchesByField(fieldName, uid) {
+  const { db, fs } = ctxRef;
+  const rows = [];
+  let cursor = null;
+  for (let page = 0; page < 10; page++) {
+    const constraints = [
+      fs.where(fieldName, "==", uid),
+      fs.limit(50)
+    ];
+    if (cursor && typeof fs.startAfter === "function") {
+      constraints.push(fs.startAfter(cursor));
+    }
+    const snap = await fs.getDocs(fs.query(fs.collection(db, "ludo_matches"), ...constraints));
+    if (snap.empty) break;
+    snap.docs.forEach((d) => rows.push({ id: d.id, ...d.data() }));
+    if (snap.docs.length < 50 || typeof fs.startAfter !== "function") break;
+    cursor = snap.docs[snap.docs.length - 1];
+  }
+  return rows;
+}
+
 async function findMyUnfinishedLudoMatch() {
   const { db, fs, state } = ctxRef;
   if (!state.user) return null;
   const uid = state.user.uid;
   try {
-    const [s1, s2] = await Promise.all([
-      fs.getDocs(fs.query(fs.collection(db, "ludo_matches"), fs.where("p1Uid", "==", uid), fs.limit(15))),
-      fs.getDocs(fs.query(fs.collection(db, "ludo_matches"), fs.where("p2Uid", "==", uid), fs.limit(15)))
-    ]);
-    const all = [...s1.docs, ...s2.docs].map((d) => ({ id: d.id, ...d.data() }));
-    all.sort((a, b) => Number(b.updatedAtMs || b.createdAtMs || 0) - Number(a.updatedAtMs || a.createdAtMs || 0));
-
-    // Auto-claim any unclaimed win first (even if user closed app right at finish)
-    for (const m of all) {
-      if (m.status === "finished" && m.winnerUid === uid && m.payoutClaimed === false) {
-        claimLudoWinPayout(m.id);
+    // Fast-path: check locally cached active match ID first
+    let cachedMatchId = "";
+    try {
+      cachedMatchId = localStorage.getItem(getActiveLudoCacheKey(uid)) || "";
+    } catch {
+      cachedMatchId = "";
+    }
+    if (cachedMatchId) {
+      try {
+        const cSnap = await fs.getDoc(fs.doc(db, "ludo_matches", cachedMatchId));
+        if (cSnap.exists()) {
+          const cm = { id: cSnap.id, ...cSnap.data() };
+          if (cm.status === "active" || (cm.status === "staking" && Date.now() < Number(cm.stakingDeadlineMs || 0) + 2000)) {
+            return cm;
+          }
+          if (cm.status === "finished" && cm.winnerUid === uid && cm.payoutClaimed === false) {
+            claimLudoWinPayout(cm.id);
+          } else if (
+            cm.status === "staking" &&
+            cm.p2Uid === uid &&
+            cm.p1Paid === false &&
+            cm.p2Paid === true &&
+            Date.now() >= Number(cm.stakingDeadlineMs || 0)
+          ) {
+            refundUnstakedPlayerTwo(cm.id);
+          }
+        }
+        clearActiveLudoMatchCache(uid);
+      } catch {
+        // Fall through to full paginated query
       }
     }
 
-    const active = all.find((m) => m.status === "active" || (m.status === "staking" && Date.now() < Number(m.stakingDeadlineMs || 0) + 2000));
+    const [p1Rows, p2Rows] = await Promise.all([
+      fetchAllLudoMatchesByField("p1Uid", uid),
+      fetchAllLudoMatchesByField("p2Uid", uid)
+    ]);
+    const uniqueMap = new Map();
+    [...p1Rows, ...p2Rows].forEach((m) => uniqueMap.set(m.id, m));
+    const all = Array.from(uniqueMap.values()).sort(
+      (a, b) => Number(b.updatedAtMs || b.createdAtMs || 0) - Number(a.updatedAtMs || a.createdAtMs || 0)
+    );
+    const nowMs = Date.now();
+
+    // Auto-claim unclaimed wins, auto-refund expired unstaked P2 matches, and prune >24h finished docs
+    for (const m of all) {
+      if (m.status === "finished" && m.winnerUid === uid && m.payoutClaimed === false) {
+        claimLudoWinPayout(m.id);
+      } else if (
+        m.status === "staking" &&
+        m.p2Uid === uid &&
+        m.p1Paid === false &&
+        m.p2Paid === true &&
+        nowMs >= Number(m.stakingDeadlineMs || 0) + 2000
+      ) {
+        refundUnstakedPlayerTwo(m.id);
+      } else if (
+        (m.status === "finished" || m.status === "cancelled") &&
+        (m.status === "cancelled" || m.payoutClaimed === true || m.winnerUid !== uid) &&
+        Number(m.finishedAtMs || 0) > 0 &&
+        nowMs - Number(m.finishedAtMs || 0) >= 86460000
+      ) {
+        fs.deleteDoc(fs.doc(db, "ludo_matches", m.id)).catch(() => {});
+      }
+    }
+
+    const active = all.find(
+      (m) => m.status === "active" || (m.status === "staking" && nowMs < Number(m.stakingDeadlineMs || 0) + 2000)
+    );
+    if (active) {
+      saveActiveLudoMatchCache(uid, active.id);
+    } else {
+      clearActiveLudoMatchCache(uid);
+    }
     return active || null;
   } catch {
     return null;

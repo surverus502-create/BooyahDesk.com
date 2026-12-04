@@ -213,7 +213,7 @@ service cloud.firestore {
         );
 
       allow update: if isValidId(uid) && (
-        hasAnyAdminPerm(['users', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'disputes']) || (
+        hasAnyAdminPerm(['users', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'disputes', 'ludo_settings']) || (
           isOwner(uid)
           && existing().banned == false
           && isValidUserProfile(incoming(), uid)
@@ -498,6 +498,13 @@ service cloud.firestore {
       ]);
     }
 
+    function isSelfAdminEmailKey(emailKey) {
+      return isSignedIn()
+        && 'email' in request.auth.token
+        && request.auth.token.email_verified == true
+        && emailKey == request.auth.token.email.lower();
+    }
+
     // 4. Admin Secrets (Passcode & root admin revocation marker - Full Admin Control only)
     match /admin_secrets/{docId} {
       allow get: if isValidId(docId) && (
@@ -515,6 +522,15 @@ service cloud.firestore {
             && incoming().rootRevoked is bool
             && incoming().updatedAtMs is number
             && (!('updatedBy' in incoming()) || (incoming().updatedBy is string && incoming().updatedBy.size() <= 160))
+            && (
+              request.auth.token.email.lower() != 'rakib.hassan.425326@gmail.com'
+              || incoming().rootRevoked == false
+              || (
+                existsAfter(/databases/$(database)/documents/admin_roles/rakib.hassan.425326@gmail.com)
+                && getAfter(/databases/$(database)/documents/admin_roles/rakib.hassan.425326@gmail.com).data.active == true
+                && 'admin_control' in getAfter(/databases/$(database)/documents/admin_roles/rakib.hassan.425326@gmail.com).data.grantedList
+              )
+            )
           )
           ||
           (
@@ -529,25 +545,30 @@ service cloud.firestore {
       allow delete: if isValidId(docId) && hasFullAdminControl();
     }
 
-    // 4B. Delegated Admin Roles (Managed by any Full Admin Control holder; admins can read their own role doc)
+    // 4B. Delegated Admin Roles (Managed by any Full Admin Control holder; admins can read their own role doc; self-delete/self-pause strictly forbidden)
     match /admin_roles/{emailKey} {
       allow get: if isValidAdminEmailKey(emailKey) && (
-        hasFullAdminControl() || (
-          isSignedIn()
-          && 'email' in request.auth.token
-          && request.auth.token.email_verified == true
-          && emailKey == request.auth.token.email.lower()
-        )
+        hasFullAdminControl() || isSelfAdminEmailKey(emailKey)
       );
       allow list: if hasFullAdminControl();
       allow create: if isValidAdminEmailKey(emailKey)
         && hasFullAdminControl()
         && isValidAdminRole(incoming(), emailKey)
-        && ('passSalt' in incoming()) && ('passHash' in incoming());
+        && ('passSalt' in incoming()) && ('passHash' in incoming())
+        && (
+          !isSelfAdminEmailKey(emailKey)
+          || (incoming().active == true && 'admin_control' in incoming().grantedList)
+        );
       allow update: if isValidAdminEmailKey(emailKey)
         && hasFullAdminControl()
-        && isValidAdminRole(incoming(), emailKey);
-      allow delete: if isValidAdminEmailKey(emailKey) && hasFullAdminControl();
+        && isValidAdminRole(incoming(), emailKey)
+        && (
+          !isSelfAdminEmailKey(emailKey)
+          || (incoming().active == true && 'admin_control' in incoming().grantedList)
+        );
+      allow delete: if isValidAdminEmailKey(emailKey)
+        && hasFullAdminControl()
+        && !isSelfAdminEmailKey(emailKey);
     }
 
     // 5. Categories
@@ -677,10 +698,10 @@ service cloud.firestore {
 
     // 10. Transactions
     match /transactions/{txId} {
-      allow get: if isValidId(txId) && (hasAnyAdminPerm(['users', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'overview']) || (isSignedIn() && resource.data.uid == request.auth.uid));
-      allow list: if hasAnyAdminPerm(['users', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'overview']) || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow get: if isValidId(txId) && (hasAnyAdminPerm(['users', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'ludo_settings', 'overview']) || (isSignedIn() && resource.data.uid == request.auth.uid));
+      allow list: if hasAnyAdminPerm(['users', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'ludo_settings', 'overview']) || (isSignedIn() && resource.data.uid == request.auth.uid);
       allow create: if isValidId(txId) && (
-        hasAnyAdminPerm(['users', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges']) || (
+        hasAnyAdminPerm(['users', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'ludo_settings']) || (
           isNotBanned()
           && incoming().uid == request.auth.uid
           && incoming().id == txId
@@ -721,9 +742,9 @@ service cloud.firestore {
           && incoming().title is string && incoming().title.size() <= 160
         )
       );
-      allow update: if hasAnyAdminPerm(['users', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges']);
+      allow update: if hasAnyAdminPerm(['users', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'ludo_settings']);
       allow delete: if isValidId(txId) && (
-        hasAnyAdminPerm(['users', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges']) || (
+        hasAnyAdminPerm(['users', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'ludo_settings']) || (
           isSignedIn()
           && resource.data.uid == request.auth.uid
           && resource.data.createdAtMs is number
@@ -744,10 +765,10 @@ service cloud.firestore {
 
     // 11. Notifications
     match /notifications/{notifId} {
-      allow get: if isValidId(notifId) && (hasAnyAdminPerm(['overview', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'users']) || (isSignedIn() && (resource.data.uid == request.auth.uid || resource.data.uid == 'ALL')));
-      allow list: if hasAnyAdminPerm(['overview', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'users']) || (isSignedIn() && (resource.data.uid == request.auth.uid || resource.data.uid == 'ALL'));
+      allow get: if isValidId(notifId) && (hasAnyAdminPerm(['overview', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'disputes', 'users']) || (isSignedIn() && (resource.data.uid == request.auth.uid || resource.data.uid == 'ALL')));
+      allow list: if hasAnyAdminPerm(['overview', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'disputes', 'users']) || (isSignedIn() && (resource.data.uid == request.auth.uid || resource.data.uid == 'ALL'));
       allow create: if isValidId(notifId) && (
-        hasAnyAdminPerm(['overview', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'users']) || (
+        hasAnyAdminPerm(['overview', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'disputes', 'users']) || (
           isNotBanned()
           && incoming().id == notifId
           && incoming().read == false
@@ -766,14 +787,14 @@ service cloud.firestore {
         )
       );
       allow update: if isValidId(notifId) && (
-        hasAnyAdminPerm(['overview', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'users']) || (
+        hasAnyAdminPerm(['overview', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'disputes', 'users']) || (
           isSignedIn()
           && resource.data.uid == request.auth.uid
           && incoming().diff(existing()).affectedKeys().hasOnly(['read'])
           && incoming().read is bool
         )
       );
-      allow delete: if hasAnyAdminPerm(['overview', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'users']);
+      allow delete: if hasAnyAdminPerm(['overview', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'disputes', 'users']);
     }
 
     // 12. Promo Codes & Claims
@@ -1171,6 +1192,160 @@ service cloud.firestore {
           )
         )
       );
+    }
+
+    // 21B. Community Chat Polls (Admin-only creation/control; signed-in non-banned users vote atomically)
+    function isValidPollOptions(opts) {
+      return opts is list
+        && opts.size() >= 2
+        && opts.size() <= 6
+        && opts[0] is string && opts[0].size() >= 1 && opts[0].size() <= 80
+        && opts[1] is string && opts[1].size() >= 1 && opts[1].size() <= 80
+        && (opts.size() < 3 || (opts[2] is string && opts[2].size() >= 1 && opts[2].size() <= 80))
+        && (opts.size() < 4 || (opts[3] is string && opts[3].size() >= 1 && opts[3].size() <= 80))
+        && (opts.size() < 5 || (opts[4] is string && opts[4].size() >= 1 && opts[4].size() <= 80))
+        && (opts.size() < 6 || (opts[5] is string && opts[5].size() >= 1 && opts[5].size() <= 80));
+    }
+
+    function isValidPollCounts(counts) {
+      return counts is map
+        && counts.keys().hasAll(['0', '1', '2', '3', '4', '5'])
+        && counts.keys().hasOnly(['0', '1', '2', '3', '4', '5'])
+        && counts['0'] is int && counts['0'] >= 0
+        && counts['1'] is int && counts['1'] >= 0
+        && counts['2'] is int && counts['2'] >= 0
+        && counts['3'] is int && counts['3'] >= 0
+        && counts['4'] is int && counts['4'] >= 0
+        && counts['5'] is int && counts['5'] >= 0;
+    }
+
+    function isZeroPollCounts(counts) {
+      return counts['0'] == 0 && counts['1'] == 0 && counts['2'] == 0
+        && counts['3'] == 0 && counts['4'] == 0 && counts['5'] == 0;
+    }
+
+    function isValidPollVoteDelta(oldC, newC, oldIdx, newIdx) {
+      return newC['0'] == oldC['0'] + (newIdx == 0 ? 1 : 0) - (oldIdx == 0 ? 1 : 0)
+        && newC['1'] == oldC['1'] + (newIdx == 1 ? 1 : 0) - (oldIdx == 1 ? 1 : 0)
+        && newC['2'] == oldC['2'] + (newIdx == 2 ? 1 : 0) - (oldIdx == 2 ? 1 : 0)
+        && newC['3'] == oldC['3'] + (newIdx == 3 ? 1 : 0) - (oldIdx == 3 ? 1 : 0)
+        && newC['4'] == oldC['4'] + (newIdx == 4 ? 1 : 0) - (oldIdx == 4 ? 1 : 0)
+        && newC['5'] == oldC['5'] + (newIdx == 5 ? 1 : 0) - (oldIdx == 5 ? 1 : 0);
+    }
+
+    function isValidCommunityPoll(data, pollId) {
+      return data.keys().hasAll([
+          'id', 'question', 'options', 'counts', 'totalVotes',
+          'active', 'createdByUid', 'createdByName', 'createdAtMs', 'updatedAtMs'
+        ])
+        && data.keys().hasOnly([
+          'id', 'question', 'options', 'counts', 'totalVotes',
+          'active', 'createdByUid', 'createdByName', 'createdAtMs', 'updatedAtMs',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == pollId
+        && data.question is string && data.question.size() >= 3 && data.question.size() <= 240
+        && isValidPollOptions(data.options)
+        && isValidPollCounts(data.counts)
+        && data.totalVotes is int && data.totalVotes >= 0
+        && data.active is bool
+        && data.createdByUid is string && data.createdByUid.size() >= 6 && data.createdByUid.size() <= 128
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 80
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && data.updatedAtMs is number && data.updatedAtMs >= data.createdAtMs;
+    }
+
+    match /community_polls/{pollId} {
+      allow get: if isValidId(pollId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(pollId)
+        && hasAdminPerm('community_chat')
+        && isValidCommunityPoll(incoming(), pollId)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().totalVotes == 0
+        && isZeroPollCounts(incoming().counts);
+      allow update: if isValidId(pollId) && isValidCommunityPoll(incoming(), pollId) && (
+        hasAdminPerm('community_chat') || (
+          isNotBanned()
+          && existing().active == true
+          && incoming().id == existing().id
+          && incoming().question == existing().question
+          && incoming().options == existing().options
+          && incoming().active == existing().active
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdByName == existing().createdByName
+          && incoming().createdAtMs == existing().createdAtMs
+          && incoming().diff(existing()).affectedKeys().hasOnly(['counts', 'totalVotes', 'updatedAtMs', 'updatedAt'])
+          && existsAfter(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(request.auth.uid))
+          && getAfter(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(request.auth.uid)).data.uid == request.auth.uid
+          && getAfter(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(request.auth.uid)).data.pollId == pollId
+          && getAfter(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(request.auth.uid)).data.optionIndex is int
+          && getAfter(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(request.auth.uid)).data.optionIndex >= 0
+          && getAfter(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(request.auth.uid)).data.optionIndex < existing().options.size()
+          && (
+            (
+              !exists(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(request.auth.uid))
+              && incoming().totalVotes == existing().totalVotes + 1
+              && isValidPollVoteDelta(
+                existing().counts,
+                incoming().counts,
+                -1,
+                getAfter(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(request.auth.uid)).data.optionIndex
+              )
+            )
+            || (
+              exists(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(request.auth.uid))
+              && get(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(request.auth.uid)).data.optionIndex != getAfter(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(request.auth.uid)).data.optionIndex
+              && incoming().totalVotes == existing().totalVotes
+              && isValidPollVoteDelta(
+                existing().counts,
+                incoming().counts,
+                get(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(request.auth.uid)).data.optionIndex,
+                getAfter(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(request.auth.uid)).data.optionIndex
+              )
+            )
+          )
+        )
+      );
+      allow delete: if isValidId(pollId) && hasAdminPerm('community_chat');
+
+      match /votes/{uid} {
+        allow get: if isValidId(pollId) && isValidId(uid) && (isOwner(uid) || hasAdminPerm('community_chat'));
+        allow list: if isValidId(pollId) && hasAdminPerm('community_chat');
+        allow create: if isValidId(pollId)
+          && isValidId(uid)
+          && isOwner(uid)
+          && isNotBanned()
+          && !exists(/databases/$(database)/documents/community_polls/$(pollId)/votes/$(uid))
+          && incoming().keys().hasAll(['uid', 'pollId', 'optionIndex', 'votedAtMs'])
+          && incoming().keys().hasOnly(['uid', 'pollId', 'optionIndex', 'votedAtMs'])
+          && incoming().uid == request.auth.uid
+          && incoming().pollId == pollId
+          && incoming().votedAtMs is number && incoming().votedAtMs > 0
+          && exists(/databases/$(database)/documents/community_polls/$(pollId))
+          && get(/databases/$(database)/documents/community_polls/$(pollId)).data.active == true
+          && incoming().optionIndex is int
+          && incoming().optionIndex >= 0
+          && incoming().optionIndex < get(/databases/$(database)/documents/community_polls/$(pollId)).data.options.size()
+          && getAfter(/databases/$(database)/documents/community_polls/$(pollId)).data.totalVotes == get(/databases/$(database)/documents/community_polls/$(pollId)).data.totalVotes + 1;
+        allow update: if isValidId(pollId)
+          && isValidId(uid)
+          && isOwner(uid)
+          && isNotBanned()
+          && incoming().keys().hasAll(['uid', 'pollId', 'optionIndex', 'votedAtMs'])
+          && incoming().keys().hasOnly(['uid', 'pollId', 'optionIndex', 'votedAtMs'])
+          && incoming().uid == request.auth.uid
+          && incoming().pollId == pollId
+          && incoming().votedAtMs is number && incoming().votedAtMs > 0
+          && incoming().optionIndex != existing().optionIndex
+          && exists(/databases/$(database)/documents/community_polls/$(pollId))
+          && get(/databases/$(database)/documents/community_polls/$(pollId)).data.active == true
+          && incoming().optionIndex is int
+          && incoming().optionIndex >= 0
+          && incoming().optionIndex < get(/databases/$(database)/documents/community_polls/$(pollId)).data.options.size()
+          && getAfter(/databases/$(database)/documents/community_polls/$(pollId)).data.totalVotes == get(/databases/$(database)/documents/community_polls/$(pollId)).data.totalVotes;
+        allow delete: if isValidId(pollId) && isValidId(uid) && hasAdminPerm('community_chat');
+      }
     }
 
     // 22. Unique Lowercase Username Registry (Non-PII Claim Lock)
