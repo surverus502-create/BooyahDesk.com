@@ -2623,7 +2623,10 @@ function attachPublicListeners() {
     (snap) => {
       state.customChallenges = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       if (state.isAdmin) sweepExpiredSettledChallenges();
-      if (state.user) sweepExpiredOpenChallenges();
+      if (state.user) {
+        sweepExpiredOpenChallenges();
+        sweepExpiredNoRoomChallenges();
+      }
       renderChallengesView();
       renderLeaderboardView();
       renderAdminView();
@@ -3545,6 +3548,7 @@ const RETENTION_7D_MS = 7 * 24 * 60 * 60 * 1000;
 const CHALLENGE_SETTLED_RETENTION_MS = 10 * 60 * 1000;
 const CHALLENGE_PUBLIC_WINDOW_MS = 5 * 60 * 1000;
 const CHALLENGE_REPUBLISH_GRACE_MS = 1 * 60 * 1000;
+const CHALLENGE_NO_ROOM_TIMEOUT_MS = 15 * 60 * 1000;
 
 function formatChallengeCountdownMmSs(remainingMs) {
   const totalSec = Math.max(0, Math.ceil(Number(remainingMs || 0) / 1000));
@@ -3907,8 +3911,137 @@ async function sweepExpiredOpenChallenges() {
   }
 }
 
+const autoNoRoomExpiredIds = new Set();
+let noRoomChallengeSweepRunning = false;
+
+async function autoExpireNoRoomChallenge(c) {
+  if (!c?.id || !state.user) return false;
+  const isOpponent = Boolean(c.opponentUid && c.opponentUid === state.user.uid);
+  const isCreator = c.creatorUid === state.user.uid;
+  if (!isOpponent && !isCreator && !hasAdminPermission("challenges")) return false;
+  if (autoNoRoomExpiredIds.has(c.id)) return false;
+  autoNoRoomExpiredIds.add(c.id);
+  try {
+    let refundedAmount = 0;
+    let refundedTitle = String(c.title || "কাস্টম চ্যালেঞ্জ");
+    let didRefund = false;
+    const chatSnap = await getDocs(collection(db, "custom_challenges", c.id, "chat")).catch(() => null);
+
+    await runTransaction(db, async (tx) => {
+      const cRef = doc(db, "custom_challenges", c.id);
+      const roomRef = doc(db, "custom_challenges", c.id, "private", "room");
+      const [cSnap, rSnap] = await Promise.all([tx.get(cRef), tx.get(roomRef)]);
+      if (!cSnap.exists()) return;
+      const cData = cSnap.data();
+      if (cData.status !== "accepted" || !cData.opponentUid || cData.roomProvided === true) return;
+
+      const accAt = Number(cData.acceptedAtMs || 0);
+      if (!accAt || Date.now() < accAt + CHALLENGE_NO_ROOM_TIMEOUT_MS) return;
+
+      const rData = rSnap.exists() ? rSnap.data() : null;
+      if (rData && String(rData.roomId || "").trim() && String(rData.roomPassword || "").trim()) {
+        return;
+      }
+
+      const refundAmt = Number(cData.entryFee || 0);
+      const oppUid = String(cData.opponentUid);
+      refundedAmount = refundAmt;
+      refundedTitle = String(cData.title || refundedTitle);
+      const nowTs = Date.now();
+
+      if (refundAmt > 0) {
+        tx.update(doc(db, "users", oppUid), {
+          depositBalance: increment(refundAmt),
+          lastChallengeRefundId: c.id,
+          updatedAt: serverTimestamp()
+        });
+
+        const txId = `tx_chnoroom_${nowTs}_${Math.random().toString(36).slice(2, 6)}`;
+        tx.set(doc(db, "transactions", txId), {
+          id: txId,
+          uid: oppUid,
+          challengeId: c.id,
+          type: "refund",
+          amount: refundAmt,
+          title: `কাস্টম চ্যালেঞ্জ রিফান্ড: ${refundedTitle}`.slice(0, 160),
+          description: "ম্যাচ বাতিল হওয়ায় এন্ট্রি ফি রিফান্ড",
+          balanceType: "deposit",
+          createdAtMs: nowTs,
+          createdAt: serverTimestamp()
+        });
+
+        const nid = `notif_chnoroom_${nowTs}_${oppUid.slice(0, 8)}_${Math.random().toString(36).slice(2, 5)}`;
+        tx.set(doc(db, "notifications", nid), {
+          id: nid,
+          uid: oppUid,
+          challengeId: c.id,
+          title: "কাস্টম চ্যালেঞ্জ রিফান্ড",
+          message: `"${refundedTitle}" বাতিল হওয়ায় ৳${refundAmt} আপনার ব্যালেন্সে রিফান্ড করা হয়েছে।`,
+          type: "info",
+          read: false,
+          createdAtMs: nowTs,
+          createdAt: serverTimestamp()
+        });
+      }
+
+      tx.delete(roomRef);
+      if (chatSnap && !chatSnap.empty) {
+        chatSnap.docs.slice(0, 400).forEach((d) => tx.delete(d.ref));
+      }
+      tx.delete(cRef);
+      didRefund = true;
+    });
+
+    if (didRefund && isOpponent) {
+      showToast(`"${refundedTitle}" বাতিল হওয়ায় ৳${refundedAmount} আপনার ওয়ালেটে রিফান্ড করা হয়েছে!`, "info");
+    }
+    return didRefund;
+  } catch {
+    autoNoRoomExpiredIds.delete(c.id);
+    return false;
+  }
+}
+
+async function sweepExpiredNoRoomChallenges() {
+  if (!state.user || noRoomChallengeSweepRunning) return;
+  const nowMs = Date.now();
+  const candidates = (state.customChallenges || []).filter((c) => {
+    if (!c || c.status !== "accepted" || !c.opponentUid || c.roomProvided === true) return false;
+    const accAt = Number(c.acceptedAtMs || 0);
+    if (!accAt || nowMs < accAt + CHALLENGE_NO_ROOM_TIMEOUT_MS) return false;
+    if (c.opponentUid === state.user.uid || c.creatorUid === state.user.uid) return true;
+    return Boolean(hasAdminPermission("challenges"));
+  });
+  if (!candidates.length) return;
+  noRoomChallengeSweepRunning = true;
+  try {
+    for (const c of candidates) {
+      await autoExpireNoRoomChallenge(c);
+    }
+  } finally {
+    noRoomChallengeSweepRunning = false;
+  }
+}
+
 function tickChallengeCountdowns() {
   const nowMs = Date.now();
+  const hasNoRoomDue =
+    Boolean(state.user) &&
+    (state.customChallenges || []).some((c) => {
+      if (!c || c.status !== "accepted" || !c.opponentUid || c.roomProvided === true) return false;
+      if (autoNoRoomExpiredIds.has(c.id)) return false;
+      const accAt = Number(c.acceptedAtMs || 0);
+      if (!accAt || nowMs < accAt + CHALLENGE_NO_ROOM_TIMEOUT_MS) return false;
+      return (
+        c.opponentUid === state.user.uid ||
+        c.creatorUid === state.user.uid ||
+        hasAdminPermission("challenges")
+      );
+    });
+  if (hasNoRoomDue) {
+    sweepExpiredNoRoomChallenges();
+  }
+
   const openList = (state.customChallenges || []).filter(
     (c) => c && c.status === "open" && (!c.opponentUid || c.opponentUid === "")
   );
@@ -3953,6 +4086,7 @@ setInterval(() => {
   if (state.user) {
     sweepUserExpiredRecords();
     sweepExpiredOpenChallenges();
+    sweepExpiredNoRoomChallenges();
   }
   if (state.isAdmin) {
     sweepExpiredSettledChallenges();
@@ -6981,7 +7115,7 @@ function openDisputeModal(matchId) {
     const violationType = document.getElementById("dispType").value;
     const rawProofUrl = document.getElementById("dispProof").value.trim();
     const proofUrl = normalizeBannerUrl(rawProofUrl).slice(0, 300);
-    const details = document.getElementById("dispDetails").value.trim().slice(0, 1000);
+    const details = document.getElementById("dispDetails").value.trim();
     if (!suspectedIgn) return;
     if (rawProofUrl && !proofUrl) {
       return showToast("সঠিক প্রমাণ লিংক দিন (https://...)।", "warning");
@@ -11243,13 +11377,34 @@ async function openChallengeRoomModal(cid, forceReadOnly = false) {
       const submitBtn = ev.target.querySelector('button[type="submit"]');
       const roomId = document.getElementById("chRoomIdIn").value.trim().slice(0, 60);
       const roomPassword = document.getElementById("chRoomPassIn").value.trim().slice(0, 60);
+      if (!roomId || !roomPassword) {
+        return showToast("সঠিক Room ID ও Password দিন।", "warning");
+      }
+      if (
+        c.status === "accepted" &&
+        c.roomProvided !== true &&
+        Number(c.acceptedAtMs || 0) > 0 &&
+        Date.now() >= Number(c.acceptedAtMs) + CHALLENGE_NO_ROOM_TIMEOUT_MS
+      ) {
+        closeModal("infoModal");
+        sweepExpiredNoRoomChallenges();
+        return showToast("ম্যাচটি ইতিমধ্যে বাতিল হয়ে গেছে।", "warning");
+      }
       if (submitBtn) submitBtn.disabled = true;
       try {
-        await setDoc(doc(db, "custom_challenges", cid, "private", "room"), {
+        const nowMs = Date.now();
+        const batch = writeBatch(db);
+        batch.set(doc(db, "custom_challenges", cid, "private", "room"), {
           roomId,
           roomPassword,
           updatedAt: serverTimestamp()
         });
+        batch.update(doc(db, "custom_challenges", cid), {
+          roomProvided: true,
+          roomProvidedAtMs: nowMs,
+          updatedAt: serverTimestamp()
+        });
+        await batch.commit();
         if (c.opponentUid) {
           const nid = `notif_chroom_${Date.now()}_${c.opponentUid.slice(0, 8)}_${Math.random().toString(36).slice(2, 5)}`;
           localCreatedNotifIds.add(nid);
@@ -11300,7 +11455,7 @@ function openChallengeProofModal(cid) {
       </div>
       <div class="form-group">
         <label for="chProofNote">বিস্তারিত বর্ণনা (কে জিতেছে / কোনো সমস্যা হলে লিখুন)</label>
-        <textarea id="chProofNote" required maxlength="500" placeholder="যেমন: আমি ৭-৩ রাউন্ডে জিতেছি, অথবা প্রতিপক্ষ নিয়ম ভঙ্গ করেছে...">${esc(existingProof?.note || "")}</textarea>
+        <textarea id="chProofNote" required placeholder="যেমন: আমি ৭-৩ রাউন্ডে জিতেছি, অথবা প্রতিপক্ষ নিয়ম ভঙ্গ করেছে...">${esc(existingProof?.note || "")}</textarea>
       </div>
       <button type="submit" class="btn btn-emerald btn-full">প্রমাণ ও বিবরণ সাবমিট করুন</button>
     </form>
@@ -11326,7 +11481,7 @@ function openChallengeProofModal(cid) {
   document.getElementById("challengeProofForm").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const submitBtn = ev.target.querySelector('button[type="submit"]');
-    const note = document.getElementById("chProofNote").value.trim().slice(0, 500);
+    const note = document.getElementById("chProofNote").value.trim();
     const finalImg = sanitizeSafeUrl((uploadedDataUrl || "").slice(0, 320000), true);
     if (!finalImg && !note) {
       return showToast("কমপক্ষে স্ক্রিনশট অথবা বিস্তারিত লিখুন।", "warning");
@@ -11758,7 +11913,7 @@ function setupChallengeHandlers() {
     const entryFee = Number.isFinite(rawFeeNum) ? Math.round(rawFeeNum) : NaN;
     const creatorIgn = document.getElementById("chCreatorIgn").value.trim().slice(0, 60);
     const creatorGameUid = document.getElementById("chCreatorGameUid").value.trim().slice(0, 30);
-    const rules = document.getElementById("chRules").value.trim().slice(0, 1000);
+    const rules = document.getElementById("chRules").value.trim();
     const commPct = Math.min(50, Math.max(0, Number(state.appConfig.limits?.customChallengeCommissionPercent ?? 10)));
 
     if (title.length < 2) return showToast("সঠিক চ্যালেঞ্জের নাম দিন।", "warning");
@@ -11820,6 +11975,7 @@ function setupChallengeHandlers() {
           opponentGameUid: "",
           opponentNote: "",
           status: "open",
+          roomProvided: false,
           publishedAtMs: nowMs,
           expiresAtMs,
           graceExpiresAtMs,
@@ -18333,11 +18489,10 @@ function getSanitizedFaqsDraft() {
 async function saveFaqsToDb(list, msg = "প্রশ্ন ও উত্তর সেভ হয়েছে!") {
   const cleaned = list
     .filter((f) => String(f.question || "").trim() || String(f.answer || "").trim())
-    .slice(0, 30)
     .map((f, idx) => ({
       id: String(f.id || `faq_${idx + 1}`).replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 50),
-      question: String(f.question || "").trim().slice(0, 220) || "প্রশ্ন",
-      answer: String(f.answer || "").trim().slice(0, 1200) || ""
+      question: String(f.question || "").trim() || "প্রশ্ন",
+      answer: String(f.answer || "").trim() || ""
     }));
   await setDoc(doc(db, "app_config", "public"), { faqs: cleaned }, { merge: true });
   showToast(msg, "success");
@@ -18384,11 +18539,11 @@ function renderAdminFaqs(container) {
         </div>
         <div class="form-group">
           <label>প্রশ্ন</label>
-          <input type="text" class="adm-faq-q" data-fidx="${idx}" required maxlength="220" value="${esc(f.question)}" />
+          <input type="text" class="adm-faq-q" data-fidx="${idx}" required value="${esc(f.question)}" />
         </div>
         <div class="form-group" style="margin-top:8px;">
           <label>উত্তর</label>
-          <textarea class="adm-faq-a" data-fidx="${idx}" required maxlength="1200">${esc(f.answer)}</textarea>
+          <textarea class="adm-faq-a" data-fidx="${idx}" required>${esc(f.answer)}</textarea>
         </div>
       </div>`
       )
@@ -18462,11 +18617,11 @@ function renderAdminFaqAddPage(container) {
       <form id="admNewFaqForm" class="stack-form">
         <div class="form-group">
           <label for="admNewFaqQ">প্রশ্ন (Question)</label>
-          <input id="admNewFaqQ" type="text" required maxlength="220" placeholder="যেমন: ম্যাচের টাকা কত মিনিটে পাওয়া যায়?" />
+          <input id="admNewFaqQ" type="text" required placeholder="যেমন: ম্যাচের টাকা কত মিনিটে পাওয়া যায়?" />
         </div>
         <div class="form-group">
           <label for="admNewFaqA">উত্তর (Answer)</label>
-          <textarea id="admNewFaqA" required maxlength="1200" rows="5" placeholder="বিস্তারিত উত্তর এখানে লিখুন..."></textarea>
+          <textarea id="admNewFaqA" required rows="5" placeholder="বিস্তারিত উত্তর এখানে লিখুন..."></textarea>
         </div>
         <div class="admin-btn-row">
           <button type="submit" class="btn btn-emerald" style="flex:1;">+ নতুন প্রশ্ন ও উত্তর যোগ করুন</button>
@@ -18480,7 +18635,6 @@ function renderAdminFaqAddPage(container) {
 
   document.getElementById("admNewFaqForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (draftFaqs.length >= 30) return showToast("সর্বোচ্চ ৩০টি প্রশ্ন রাখা যাবে।", "warning");
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const newItem = {
       id: `faq_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
@@ -18516,11 +18670,10 @@ function getSanitizedGuidesDraft() {
 async function saveGuidesToDb(list, msg = "FULL GUIDE তালিকা সেভ হয়েছে!") {
   const cleaned = list
     .filter((g) => String(g.title || "").trim() || String(g.body || "").trim())
-    .slice(0, 30)
     .map((g, idx) => ({
       id: String(g.id || `guide_${idx + 1}`).replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 50),
-      title: String(g.title || "").trim().slice(0, 140) || "গাইড",
-      body: String(g.body || "").trim().slice(0, 1800) || "",
+      title: String(g.title || "").trim() || "গাইড",
+      body: String(g.body || "").trim() || "",
       linkUrl: sanitizeSafeUrl(g.linkUrl || "") || ""
     }));
   await setDoc(doc(db, "app_config", "public"), { fullGuides: cleaned }, { merge: true });
@@ -18568,11 +18721,11 @@ function renderAdminGuides(container) {
         </div>
         <div class="form-group">
           <label>শিরোনাম</label>
-          <input type="text" class="adm-guide-title" data-gidx="${idx}" required maxlength="140" value="${esc(g.title)}" />
+          <input type="text" class="adm-guide-title" data-gidx="${idx}" required value="${esc(g.title)}" />
         </div>
         <div class="form-group" style="margin-top:8px;">
           <label>বিস্তারিত গাইড</label>
-          <textarea class="adm-guide-body" data-gidx="${idx}" required maxlength="1800">${esc(g.body)}</textarea>
+          <textarea class="adm-guide-body" data-gidx="${idx}" required>${esc(g.body)}</textarea>
         </div>
         <div class="form-group" style="margin-top:8px;">
           <label>টিউটোরিয়াল লিংক (ঐচ্ছিক)</label>
@@ -18651,11 +18804,11 @@ function renderAdminGuideAddPage(container) {
       <form id="admNewGuideForm" class="stack-form">
         <div class="form-group">
           <label for="admNewGuideTitle">গাইডের শিরোনাম</label>
-          <input id="admNewGuideTitle" type="text" required maxlength="140" placeholder="যেমন: ১. কীভাবে ম্যাচে জয়েন করবেন" />
+          <input id="admNewGuideTitle" type="text" required placeholder="যেমন: ১. কীভাবে ম্যাচে জয়েন করবেন" />
         </div>
         <div class="form-group">
           <label for="admNewGuideBody">গাইডের বিস্তারিত বিবরণ</label>
-          <textarea id="admNewGuideBody" required maxlength="1800" rows="5" placeholder="ধাপে ধাপে নিয়ম বা নির্দেশনা লিখুন..."></textarea>
+          <textarea id="admNewGuideBody" required rows="5" placeholder="ধাপে ধাপে নিয়ম বা নির্দেশনা লিখুন..."></textarea>
         </div>
         <div class="form-group">
           <label for="admNewGuideLink">ভিডিও / টিউটোরিয়াল লিংক (ঐচ্ছিক)</label>
@@ -18673,7 +18826,6 @@ function renderAdminGuideAddPage(container) {
 
   document.getElementById("admNewGuideForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (draftGuides.length >= 30) return showToast("সর্বোচ্চ ৩০টি গাইড রাখা যাবে।", "warning");
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const rawLink = document.getElementById("admNewGuideLink").value.trim();
     if (rawLink && !sanitizeSafeUrl(rawLink)) {
@@ -18717,13 +18869,12 @@ function getSanitizedRulesDraft() {
 async function saveRulesToDb(list, msg = "গেম রুলস সেভ হয়েছে!") {
   const cleaned = (list || [])
     .filter((r) => String(r.name || "").trim() || String(r.rules || "").trim())
-    .slice(0, 25)
     .map((r, idx) => ({
       id: String(r.id || `rule_${idx + 1}`).replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 50),
-      name: String(r.name || "").trim().slice(0, 60) || "GAME RULES",
-      subtitle: String(r.subtitle || "").trim().slice(0, 100) || "Game rules and regulations",
+      name: String(r.name || "").trim() || "GAME RULES",
+      subtitle: String(r.subtitle || "").trim() || "Game rules and regulations",
       imageUrl: sanitizeSafeUrl(r.imageUrl || "", true) || "./cat-br.jpg",
-      rules: String(r.rules || "").trim().slice(0, 3000) || "সততার সাথে খেলুন।"
+      rules: String(r.rules || "").trim() || "সততার সাথে খেলুন।"
     }));
   await setDoc(doc(db, "app_config", "public"), { gameRules: cleaned }, { merge: true });
   state.appConfig.gameRules = cleaned;
@@ -18856,16 +19007,16 @@ function renderAdminCreateMatchRulePage(container) {
         <div class="form-grid-2">
           <div class="form-group">
             <label for="admCmRuleTitle">শিরোনাম (Title)</label>
-            <input id="admCmRuleTitle" type="text" required maxlength="80" value="${esc(cfg.title || "Create Match Rules")}" placeholder="Create Match Rules" />
+            <input id="admCmRuleTitle" type="text" required value="${esc(cfg.title || "Create Match Rules")}" placeholder="Create Match Rules" />
           </div>
           <div class="form-group">
             <label for="admCmRuleSub">সাবটাইটেল (Subtitle)</label>
-            <input id="admCmRuleSub" type="text" maxlength="120" value="${esc(cfg.subtitle || "")}" placeholder="1v1 / 2v2 / 4v4 কাস্টম চ্যালেঞ্জ নিয়মাবলী" />
+            <input id="admCmRuleSub" type="text" value="${esc(cfg.subtitle || "")}" placeholder="1v1 / 2v2 / 4v4 কাস্টম চ্যালেঞ্জ নিয়মাবলী" />
           </div>
         </div>
         <div class="form-group">
           <label for="admCmRuleBody">বিস্তারিত নিয়মাবলী</label>
-          <textarea id="admCmRuleBody" required maxlength="4000" rows="9" placeholder="১. নিয়ম এক...&#10;২. নিয়ম দুই...">${esc(cfg.rules || "")}</textarea>
+          <textarea id="admCmRuleBody" required rows="9" placeholder="১. নিয়ম এক...&#10;২. নিয়ম দুই...">${esc(cfg.rules || "")}</textarea>
         </div>
         <div class="admin-btn-row">
           <button type="submit" id="admCmRuleSaveBtn" class="btn btn-primary">Create Match Rules সেভ করুন</button>
@@ -18937,11 +19088,11 @@ function renderAdminRuleFormPage(container, ruleIdx = -1) {
         <div class="form-grid-2">
           <div class="form-group">
             <label for="admRuleName">গেমের নাম (যেমন: BR MATCH)</label>
-            <input id="admRuleName" type="text" required maxlength="60" value="${esc(r?.name || "")}" placeholder="BR MATCH / CLASH SQUAD" />
+            <input id="admRuleName" type="text" required value="${esc(r?.name || "")}" placeholder="BR MATCH / CLASH SQUAD" />
           </div>
           <div class="form-group">
             <label for="admRuleSub">সাবটাইটেল</label>
-            <input id="admRuleSub" type="text" maxlength="100" value="${esc(r?.subtitle || "Game rules and regulations")}" placeholder="Game rules and regulations" />
+            <input id="admRuleSub" type="text" value="${esc(r?.subtitle || "Game rules and regulations")}" placeholder="Game rules and regulations" />
           </div>
         </div>
         <div class="form-group">
@@ -18958,7 +19109,7 @@ function renderAdminRuleFormPage(container, ruleIdx = -1) {
         </div>
         <div class="form-group">
           <label for="admRuleBody">বিস্তারিত নিয়মাবলী (Expandable Details)</label>
-          <textarea id="admRuleBody" required maxlength="3000" rows="8" placeholder="১. নিয়ম এক...&#10;২. নিয়ম দুই...">${esc(r?.rules || "")}</textarea>
+          <textarea id="admRuleBody" required rows="8" placeholder="১. নিয়ম এক...&#10;২. নিয়ম দুই...">${esc(r?.rules || "")}</textarea>
         </div>
         <div class="admin-btn-row">
           <button type="submit" id="admRuleSubmitBtn" class="btn btn-emerald">${isEditing ? "Rules আপডেট করুন" : "+ নতুন গেম Rules যোগ করুন"}</button>
@@ -18986,9 +19137,6 @@ function renderAdminRuleFormPage(container, ruleIdx = -1) {
 
   document.getElementById("admRuleForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!isEditing && draftRules.length >= 25) {
-      return showToast("সর্বোচ্চ ২৫টি গেম রুলস কার্ড যোগ করা যাবে।", "warning");
-    }
     const submitBtn = document.getElementById("admRuleSubmitBtn");
     const item = {
       id: r?.id || `rule_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
@@ -19089,24 +19237,24 @@ function renderAdminPrivacyPolicy(container) {
         <div class="form-grid-2">
           <div class="form-group">
             <label for="admPpTitle">পেজ শিরোনাম (Heading)</label>
-            <input id="admPpTitle" type="text" required maxlength="80" value="${esc(pp.title)}" placeholder="Privacy Policy" />
+            <input id="admPpTitle" type="text" required value="${esc(pp.title)}" placeholder="Privacy Policy" />
           </div>
           <div class="form-group">
             <label for="admPpUpdated">Last updated তারিখ</label>
-            <input id="admPpUpdated" type="text" required maxlength="60" value="${esc(pp.lastUpdated)}" placeholder="November 2026" />
+            <input id="admPpUpdated" type="text" required value="${esc(pp.lastUpdated)}" placeholder="November 2026" />
           </div>
         </div>
         <div class="form-group">
           <label for="admPpBrand">অ্যাপ / ব্র্যান্ডের নাম</label>
-          <input id="admPpBrand" type="text" required maxlength="60" value="${esc(pp.brandName)}" placeholder="BooyahDesk" />
+          <input id="admPpBrand" type="text" required value="${esc(pp.brandName)}" placeholder="BooyahDesk" />
         </div>
         <div class="form-group">
           <label for="admPpTagline">ফুটার সংক্ষিপ্ত বিবরণ (Short Description)</label>
-          <textarea id="admPpTagline" maxlength="400" rows="2">${esc(pp.tagline)}</textarea>
+          <textarea id="admPpTagline" rows="2">${esc(pp.tagline)}</textarea>
         </div>
         <div class="form-group">
           <label for="admPpIntro">উপরের ভূমিকা (Intro Paragraph)</label>
-          <textarea id="admPpIntro" required maxlength="1500" rows="4">${esc(pp.introText)}</textarea>
+          <textarea id="admPpIntro" required rows="4">${esc(pp.introText)}</textarea>
         </div>
       </div>
 
@@ -19114,31 +19262,31 @@ function renderAdminPrivacyPolicy(container) {
         <h3 class="card-title">২. Section 1 — Information we collect</h3>
         <div class="form-group">
           <label for="admPpSec1Title">Section 1 শিরোনাম</label>
-          <input id="admPpSec1Title" type="text" required maxlength="100" value="${esc(pp.sec1Title)}" />
+          <input id="admPpSec1Title" type="text" required value="${esc(pp.sec1Title)}" />
         </div>
         <div class="form-group">
           <label for="admPpG0Head">সাব-সেকশন ১ শিরোনাম</label>
-          <input id="admPpG0Head" type="text" maxlength="80" value="${esc(g0.heading)}" />
+          <input id="admPpG0Head" type="text" value="${esc(g0.heading)}" />
         </div>
         <div class="form-group">
           <label for="admPpG0Items">সাব-সেকশন ১ পয়েন্টসমূহ (প্রতি লাইনে একটি পয়েন্ট)</label>
-          <textarea id="admPpG0Items" maxlength="2000" rows="4">${esc(g0.items.join("\n"))}</textarea>
+          <textarea id="admPpG0Items" rows="4">${esc(g0.items.join("\n"))}</textarea>
         </div>
         <div class="form-group">
           <label for="admPpG1Head">সাব-সেকশন ২ শিরোনাম</label>
-          <input id="admPpG1Head" type="text" maxlength="80" value="${esc(g1.heading)}" />
+          <input id="admPpG1Head" type="text" value="${esc(g1.heading)}" />
         </div>
         <div class="form-group">
           <label for="admPpG1Items">সাব-সেকশন ২ পয়েন্টসমূহ (প্রতি লাইনে একটি পয়েন্ট)</label>
-          <textarea id="admPpG1Items" maxlength="2000" rows="4">${esc(g1.items.join("\n"))}</textarea>
+          <textarea id="admPpG1Items" rows="4">${esc(g1.items.join("\n"))}</textarea>
         </div>
         <div class="form-group">
           <label for="admPpG2Head">সাব-সেকশন ৩ শিরোনাম</label>
-          <input id="admPpG2Head" type="text" maxlength="80" value="${esc(g2.heading)}" />
+          <input id="admPpG2Head" type="text" value="${esc(g2.heading)}" />
         </div>
         <div class="form-group">
           <label for="admPpG2Items">সাব-সেকশন ৩ পয়েন্টসমূহ (প্রতি লাইনে একটি পয়েন্ট)</label>
-          <textarea id="admPpG2Items" maxlength="2000" rows="4">${esc(g2.items.join("\n"))}</textarea>
+          <textarea id="admPpG2Items" rows="4">${esc(g2.items.join("\n"))}</textarea>
         </div>
       </div>
 
@@ -19149,7 +19297,7 @@ function renderAdminPrivacyPolicy(container) {
         </div>
         <div class="form-group">
           <label for="admPpSec2Title">Section 2 শিরোনাম</label>
-          <input id="admPpSec2Title" type="text" required maxlength="100" value="${esc(pp.sec2Title)}" />
+          <input id="admPpSec2Title" type="text" required value="${esc(pp.sec2Title)}" />
         </div>
         <div id="admPpSec2RowsWrap"></div>
       </div>
@@ -19158,31 +19306,31 @@ function renderAdminPrivacyPolicy(container) {
         <h3 class="card-title">৪. Section 3, 4 ও 5 — Sharing, Security ও Retention</h3>
         <div class="form-group">
           <label for="admPpSec3Title">Section 3 শিরোনাম</label>
-          <input id="admPpSec3Title" type="text" maxlength="100" value="${esc(pp.sec3Title)}" />
+          <input id="admPpSec3Title" type="text" value="${esc(pp.sec3Title)}" />
         </div>
         <div class="form-group">
           <label for="admPpSec3Items">Section 3 পয়েন্টসমূহ (প্রতি লাইনে একটি; খালি রাখলে লুকাবে)</label>
-          <textarea id="admPpSec3Items" maxlength="2000" rows="3">${esc(pp.sec3Items.join("\n"))}</textarea>
+          <textarea id="admPpSec3Items" rows="3">${esc(pp.sec3Items.join("\n"))}</textarea>
         </div>
         <div class="form-group">
           <label for="admPpSec4Title">Section 4 শিরোনাম</label>
-          <input id="admPpSec4Title" type="text" required maxlength="100" value="${esc(pp.sec4Title)}" />
+          <input id="admPpSec4Title" type="text" required value="${esc(pp.sec4Title)}" />
         </div>
         <div class="form-group">
           <label for="admPpSec4Items">Security পয়েন্টসমূহ (প্রতি লাইনে একটি পয়েন্ট)</label>
-          <textarea id="admPpSec4Items" required maxlength="3000" rows="5">${esc(pp.sec4Items.join("\n"))}</textarea>
+          <textarea id="admPpSec4Items" required rows="5">${esc(pp.sec4Items.join("\n"))}</textarea>
         </div>
         <div class="form-group">
           <label for="admPpSec4Alert">হলুদ সতর্কবার্তা বক্স (Security Callout)</label>
-          <textarea id="admPpSec4Alert" maxlength="800" rows="3">${esc(pp.sec4Alert)}</textarea>
+          <textarea id="admPpSec4Alert" rows="3">${esc(pp.sec4Alert)}</textarea>
         </div>
         <div class="form-group">
           <label for="admPpSec5Title">Section 5 শিরোনাম</label>
-          <input id="admPpSec5Title" type="text" maxlength="100" value="${esc(pp.sec5Title)}" />
+          <input id="admPpSec5Title" type="text" value="${esc(pp.sec5Title)}" />
         </div>
         <div class="form-group">
           <label for="admPpSec5Items">Data Retention পয়েন্টসমূহ (প্রতি লাইনে একটি)</label>
-          <textarea id="admPpSec5Items" maxlength="2000" rows="3">${esc(pp.sec5Items.join("\n"))}</textarea>
+          <textarea id="admPpSec5Items" rows="3">${esc(pp.sec5Items.join("\n"))}</textarea>
         </div>
       </div>
 
@@ -19193,7 +19341,7 @@ function renderAdminPrivacyPolicy(container) {
         </div>
         <div class="form-group">
           <label for="admPpSec6Title">Section 6 শিরোনাম</label>
-          <input id="admPpSec6Title" type="text" maxlength="100" value="${esc(pp.sec6Title)}" />
+          <input id="admPpSec6Title" type="text" value="${esc(pp.sec6Title)}" />
         </div>
         <div id="admPpSec6CardsWrap"></div>
       </div>
@@ -19202,28 +19350,28 @@ function renderAdminPrivacyPolicy(container) {
         <h3 class="card-title">৬. Section 7, 8 ও 9 — Storage, Updates ও Contact</h3>
         <div class="form-group">
           <label for="admPpSec7Title">Section 7 শিরোনাম</label>
-          <input id="admPpSec7Title" type="text" maxlength="100" value="${esc(pp.sec7Title)}" />
+          <input id="admPpSec7Title" type="text" value="${esc(pp.sec7Title)}" />
         </div>
         <div class="form-group">
           <label for="admPpSec7Text">Section 7 বিস্তারিত</label>
-          <textarea id="admPpSec7Text" maxlength="1500" rows="3">${esc(pp.sec7Text)}</textarea>
+          <textarea id="admPpSec7Text" rows="3">${esc(pp.sec7Text)}</textarea>
         </div>
         <div class="form-group">
           <label for="admPpSec8Title">Section 8 শিরোনাম</label>
-          <input id="admPpSec8Title" type="text" maxlength="100" value="${esc(pp.sec8Title)}" />
+          <input id="admPpSec8Title" type="text" value="${esc(pp.sec8Title)}" />
         </div>
         <div class="form-group">
           <label for="admPpSec8Text">Section 8 বিস্তারিত</label>
-          <textarea id="admPpSec8Text" maxlength="1500" rows="3">${esc(pp.sec8Text)}</textarea>
+          <textarea id="admPpSec8Text" rows="3">${esc(pp.sec8Text)}</textarea>
         </div>
         <div class="form-grid-2">
           <div class="form-group">
             <label for="admPpSec9Title">Section 9 শিরোনাম</label>
-            <input id="admPpSec9Title" type="text" maxlength="100" value="${esc(pp.sec9Title)}" />
+            <input id="admPpSec9Title" type="text" value="${esc(pp.sec9Title)}" />
           </div>
           <div class="form-group">
             <label for="admPpContactPrompt">যোগাযোগের নির্দেশনা</label>
-            <input id="admPpContactPrompt" type="text" maxlength="180" value="${esc(pp.contactPrompt)}" />
+            <input id="admPpContactPrompt" type="text" value="${esc(pp.contactPrompt)}" />
           </div>
         </div>
         <div class="form-grid-2">
@@ -19238,7 +19386,7 @@ function renderAdminPrivacyPolicy(container) {
         </div>
         <div class="form-group">
           <label for="admPpSupportLabel">তৃতীয় বাটনের লেখা (Support page)</label>
-          <input id="admPpSupportLabel" type="text" maxlength="60" value="${esc(pp.supportPageLabel)}" placeholder="Support page" />
+          <input id="admPpSupportLabel" type="text" value="${esc(pp.supportPageLabel)}" placeholder="Support page" />
         </div>
         <div class="admin-btn-row" style="margin-top:12px;">
           <button type="submit" id="admPpSaveBtn" class="btn btn-primary" style="flex:1;">Privacy Policy সেভ করুন</button>
@@ -19255,8 +19403,8 @@ function renderAdminPrivacyPolicy(container) {
       .map(
         (r, i) => `
       <div class="adm-pp-pair-row">
-        <div class="form-group"><label>Purpose #${i + 1}</label><input type="text" class="adm-pp-r-purpose" data-idx="${i}" maxlength="160" value="${esc(r.purpose)}" /></div>
-        <div class="form-group"><label>Information used</label><input type="text" class="adm-pp-r-info" data-idx="${i}" maxlength="220" value="${esc(r.infoUsed)}" /></div>
+        <div class="form-group"><label>Purpose #${i + 1}</label><input type="text" class="adm-pp-r-purpose" data-idx="${i}" value="${esc(r.purpose)}" /></div>
+        <div class="form-group"><label>Information used</label><input type="text" class="adm-pp-r-info" data-idx="${i}" value="${esc(r.infoUsed)}" /></div>
         <button type="button" class="btn btn-danger btn-xs adm-pp-r-del" data-idx="${i}">&#10005;</button>
       </div>`
       )
@@ -19270,8 +19418,8 @@ function renderAdminPrivacyPolicy(container) {
       .map(
         (c, i) => `
       <div class="adm-pp-pair-row">
-        <div class="form-group"><label>অধিকার শিরোনাম #${i + 1}</label><input type="text" class="adm-pp-c-title" data-idx="${i}" maxlength="80" value="${esc(c.title)}" /></div>
-        <div class="form-group"><label>বর্ণনা</label><input type="text" class="adm-pp-c-desc" data-idx="${i}" maxlength="260" value="${esc(c.desc)}" /></div>
+        <div class="form-group"><label>অধিকার শিরোনাম #${i + 1}</label><input type="text" class="adm-pp-c-title" data-idx="${i}" value="${esc(c.title)}" /></div>
+        <div class="form-group"><label>বর্ণনা</label><input type="text" class="adm-pp-c-desc" data-idx="${i}" value="${esc(c.desc)}" /></div>
         <button type="button" class="btn btn-danger btn-xs adm-pp-c-del" data-idx="${i}">&#10005;</button>
       </div>`
       )
@@ -19299,7 +19447,6 @@ function renderAdminPrivacyPolicy(container) {
   });
 
   document.getElementById("admPpAddRowBtn")?.addEventListener("click", () => {
-    if (draftRows.length >= 20) return showToast("সর্বোচ্চ ২০টি সারি যোগ করা যাবে।", "warning");
     draftRows.push({ purpose: "", infoUsed: "" });
     renderTableRowsEditor();
   });
@@ -19322,7 +19469,6 @@ function renderAdminPrivacyPolicy(container) {
   });
 
   document.getElementById("admPpAddCardBtn")?.addEventListener("click", () => {
-    if (draftCards.length >= 15) return showToast("সর্বোচ্চ ১৫টি কার্ড যোগ করা যাবে।", "warning");
     draftCards.push({ title: "", desc: "" });
     renderRightsCardsEditor();
   });
@@ -19428,25 +19574,25 @@ function renderAdminDeveloperInfo(container) {
         <div class="form-grid-2">
           <div class="form-group">
             <label for="admDevTitle">মোডাল শিরোনাম</label>
-            <input id="admDevTitle" type="text" required maxlength="80" value="${esc(dev.title)}" />
+            <input id="admDevTitle" type="text" required value="${esc(dev.title)}" />
           </div>
           <div class="form-group">
             <label for="admDevBrand">ব্র্যান্ড / অ্যাপ নাম</label>
-            <input id="admDevBrand" type="text" required maxlength="80" value="${esc(dev.brandTitle)}" />
+            <input id="admDevBrand" type="text" required value="${esc(dev.brandTitle)}" />
           </div>
         </div>
         <div class="form-group">
           <label for="admDevSub">পরিচিতি / সাবটাইটেল</label>
-          <textarea id="admDevSub" maxlength="600" rows="2">${esc(dev.subtitle)}</textarea>
+          <textarea id="admDevSub" rows="2">${esc(dev.subtitle)}</textarea>
         </div>
         <div class="form-grid-2">
           <div class="form-group">
             <label for="admDevName">Developer নাম / টিম</label>
-            <input id="admDevName" type="text" maxlength="100" value="${esc(dev.developerName)}" />
+            <input id="admDevName" type="text" value="${esc(dev.developerName)}" />
           </div>
           <div class="form-group">
             <label for="admDevPlatform">Platform</label>
-            <input id="admDevPlatform" type="text" maxlength="120" value="${esc(dev.platform)}" />
+            <input id="admDevPlatform" type="text" value="${esc(dev.platform)}" />
           </div>
         </div>
         <div class="form-grid-2">
@@ -19462,7 +19608,7 @@ function renderAdminDeveloperInfo(container) {
         <div class="form-grid-2">
           <div class="form-group">
             <label for="admDevEngine">Core Engine / বৈশিষ্ট্য</label>
-            <input id="admDevEngine" type="text" maxlength="200" value="${esc(dev.coreEngine)}" />
+            <input id="admDevEngine" type="text" value="${esc(dev.coreEngine)}" />
           </div>
           <div class="form-group">
             <label for="admDevEmail">Contact / ইমেইল (ঐচ্ছিক)</label>
@@ -19471,11 +19617,11 @@ function renderAdminDeveloperInfo(container) {
         </div>
         <div class="form-group">
           <label for="admDevExtraHead">নিচের কার্ডের শিরোনাম</label>
-          <input id="admDevExtraHead" type="text" maxlength="100" value="${esc(dev.extraHeading)}" />
+          <input id="admDevExtraHead" type="text" value="${esc(dev.extraHeading)}" />
         </div>
         <div class="form-group">
           <label for="admDevExtraText">নিচের কার্ডের বিস্তারিত লেখা</label>
-          <textarea id="admDevExtraText" maxlength="1200" rows="3">${esc(dev.extraText)}</textarea>
+          <textarea id="admDevExtraText" rows="3">${esc(dev.extraText)}</textarea>
         </div>
         <div class="admin-btn-row">
           <button type="submit" class="btn btn-primary">Developer Info সেভ করুন</button>

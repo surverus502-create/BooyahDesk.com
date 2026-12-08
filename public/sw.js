@@ -1,5 +1,5 @@
 // BooyahDesk Service Worker (Offline Shell & Fast Static Caching)
-const CACHE_NAME = 'booyahdesk-v68';
+const CACHE_NAME = 'booyahdesk-v70';
 const APP_SHELL = [
   './',
   './index.html',

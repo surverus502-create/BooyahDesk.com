@@ -171,7 +171,7 @@ service cloud.firestore {
         && data.entryFee is number && data.entryFee >= 10 && data.entryFee <= 50000
         && data.commissionPercent is number && data.commissionPercent >= 0 && data.commissionPercent <= 50
         && data.status in ['open', 'accepted', 'proof_submitted', 'completed', 'cancelled']
-        && data.rules is string && data.rules.size() <= 1000
+        && data.rules is string && data.rules.size() <= 500000
         && data.opponentUid is string && data.opponentUid.size() <= 128
         && data.opponentIgn is string && data.opponentIgn.size() <= 60
         && (!('opponentGameUid' in data) || (data.opponentGameUid is string && data.opponentGameUid.size() <= 30))
@@ -180,6 +180,9 @@ service cloud.firestore {
         && (!('expiresAtMs' in data) || data.expiresAtMs is number)
         && (!('graceExpiresAtMs' in data) || data.graceExpiresAtMs is number)
         && (!('republishCount' in data) || (data.republishCount is int && data.republishCount >= 0 && data.republishCount <= 1))
+        && (!('acceptedAtMs' in data) || data.acceptedAtMs is number)
+        && (!('roomProvided' in data) || data.roomProvided is bool)
+        && (!('roomProvidedAtMs' in data) || data.roomProvidedAtMs is number)
         && (!('proofSubmittedAtMs' in data) || data.proofSubmittedAtMs is number)
         && (!('resolvedAtMs' in data) || data.resolvedAtMs is number)
         && (!('adminSeen' in data) || data.adminSeen is bool);
@@ -428,6 +431,33 @@ service cloud.firestore {
               && (incoming().depositBalance - existing().depositBalance) == get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.betAmount
             )
           )
+        )
+        || (
+          // Custom Challenge 15-min accepted no-room opponent-only auto-refund (executable by Opponent or Creator atomically without reading Opponent PII)
+          isNotBanned()
+          && existing().banned == false
+          && isValidUserProfile(incoming(), uid)
+          && incoming().uid == existing().uid
+          && incoming().numericId == existing().numericId
+          && incoming().banned == existing().banned
+          && incoming().diff(existing()).affectedKeys().hasOnly(['depositBalance', 'lastChallengeRefundId', 'updatedAt'])
+          && incoming().winningBalance == existing().winningBalance
+          && incoming().lastChallengeRefundId is string
+          && isValidId(incoming().lastChallengeRefundId)
+          && (!('lastChallengeRefundId' in existing()) || existing().lastChallengeRefundId != incoming().lastChallengeRefundId)
+          && exists(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId))
+          && get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.opponentUid == uid
+          && (
+            isOwner(uid)
+            || get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.creatorUid == request.auth.uid
+          )
+          && get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.status == 'accepted'
+          && (!('roomProvided' in get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data) || get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.roomProvided != true)
+          && ('acceptedAtMs' in get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data)
+          && get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.acceptedAtMs is number
+          && request.time.toMillis() >= get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.acceptedAtMs + 900000
+          && !existsAfter(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId))
+          && (incoming().depositBalance - existing().depositBalance) == get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.entryFee
         )
       );
 
@@ -703,40 +733,64 @@ service cloud.firestore {
       allow create: if isValidId(txId) && (
         hasAnyAdminPerm(['users', 'deposits', 'withdrawals', 'topups', 'matches', 'challenges', 'ludo_settings']) || (
           isNotBanned()
-          && incoming().uid == request.auth.uid
           && incoming().id == txId
           && incoming().amount is number
           && incoming().amount >= -100000
           && (
-            incoming().amount <= 1000
-            || (
-              incoming().type == 'ludo_win'
-              && ('ludoMatchId' in incoming())
-              && isValidId(incoming().ludoMatchId)
-              && exists(/databases/$(database)/documents/ludo_matches/$(incoming().ludoMatchId))
-              && get(/databases/$(database)/documents/ludo_matches/$(incoming().ludoMatchId)).data.winnerUid == request.auth.uid
-              && incoming().amount == get(/databases/$(database)/documents/ludo_matches/$(incoming().ludoMatchId)).data.winAmount
-              && incoming().amount <= 100000
+            (
+              incoming().uid == request.auth.uid
+              && (
+                incoming().amount <= 1000
+                || (
+                  incoming().type == 'ludo_win'
+                  && ('ludoMatchId' in incoming())
+                  && isValidId(incoming().ludoMatchId)
+                  && exists(/databases/$(database)/documents/ludo_matches/$(incoming().ludoMatchId))
+                  && get(/databases/$(database)/documents/ludo_matches/$(incoming().ludoMatchId)).data.winnerUid == request.auth.uid
+                  && incoming().amount == get(/databases/$(database)/documents/ludo_matches/$(incoming().ludoMatchId)).data.winAmount
+                  && incoming().amount <= 100000
+                )
+                || (
+                  incoming().type == 'ludo_refund'
+                  && ('ludoMatchId' in incoming())
+                  && isValidId(incoming().ludoMatchId)
+                  && exists(/databases/$(database)/documents/ludo_matches/$(incoming().ludoMatchId))
+                  && get(/databases/$(database)/documents/ludo_matches/$(incoming().ludoMatchId)).data.p2Uid == request.auth.uid
+                  && incoming().amount == get(/databases/$(database)/documents/ludo_matches/$(incoming().ludoMatchId)).data.betAmount
+                  && incoming().amount <= 50000
+                )
+                || (
+                  incoming().type == 'refund'
+                  && ('challengeId' in incoming())
+                  && isValidId(incoming().challengeId)
+                  && exists(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId))
+                  && get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.creatorUid == request.auth.uid
+                  && get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.status == 'open'
+                  && incoming().amount == get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.entryFee
+                  && incoming().amount <= 50000
+                  && txId.matches('^tx_ch(ref|exp)_.*')
+                )
+              )
             )
             || (
-              incoming().type == 'ludo_refund'
-              && ('ludoMatchId' in incoming())
-              && isValidId(incoming().ludoMatchId)
-              && exists(/databases/$(database)/documents/ludo_matches/$(incoming().ludoMatchId))
-              && get(/databases/$(database)/documents/ludo_matches/$(incoming().ludoMatchId)).data.p2Uid == request.auth.uid
-              && incoming().amount == get(/databases/$(database)/documents/ludo_matches/$(incoming().ludoMatchId)).data.betAmount
-              && incoming().amount <= 50000
-            )
-            || (
-              incoming().type == 'refund'
+              txId.matches('^tx_chnoroom_.*')
+              && incoming().type == 'refund'
               && ('challengeId' in incoming())
               && isValidId(incoming().challengeId)
               && exists(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId))
-              && get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.creatorUid == request.auth.uid
-              && get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.status == 'open'
+              && get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.status == 'accepted'
+              && get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.opponentUid == incoming().uid
+              && (
+                get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.opponentUid == request.auth.uid
+                || get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.creatorUid == request.auth.uid
+              )
+              && (!('roomProvided' in get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data) || get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.roomProvided != true)
+              && ('acceptedAtMs' in get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data)
+              && get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.acceptedAtMs is number
+              && request.time.toMillis() >= get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.acceptedAtMs + 900000
+              && !existsAfter(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId))
               && incoming().amount == get(/databases/$(database)/documents/custom_challenges/$(incoming().challengeId)).data.entryFee
               && incoming().amount <= 50000
-              && txId.matches('^tx_ch(ref|exp)_.*')
             )
           )
           && incoming().title is string && incoming().title.size() <= 160
@@ -950,6 +1004,8 @@ service cloud.firestore {
         && incoming().opponentUid == ''
         && incoming().opponentIgn == ''
         && incoming().status == 'open'
+        && (!('roomProvided' in incoming()) || incoming().roomProvided == false)
+        && !('acceptedAtMs' in incoming())
         && incoming().publishedAtMs is number
         && incoming().expiresAtMs is number
         && incoming().graceExpiresAtMs is number
@@ -984,6 +1040,9 @@ service cloud.firestore {
               && incoming().opponentGameUid is string
               && incoming().opponentGameUid.size() >= 4
               && incoming().opponentGameUid.size() <= 30
+              && incoming().acceptedAtMs is number
+              && incoming().acceptedAtMs >= request.time.toMillis() - 60000
+              && incoming().acceptedAtMs <= request.time.toMillis() + 60000
               && incoming().status == 'accepted'
             )
             ||
@@ -1029,7 +1088,7 @@ service cloud.firestore {
               && incoming().adminSeen == false
               && incoming().proofSubmittedAtMs is number
               && incoming().creatorProof is map
-              && incoming().creatorProof.note is string && incoming().creatorProof.note.size() <= 500
+              && incoming().creatorProof.note is string && incoming().creatorProof.note.size() <= 500000
               && incoming().creatorProof.imageUrl is string && incoming().creatorProof.imageUrl.size() <= 320000
             )
             ||
@@ -1044,8 +1103,30 @@ service cloud.firestore {
               && incoming().adminSeen == false
               && incoming().proofSubmittedAtMs is number
               && incoming().opponentProof is map
-              && incoming().opponentProof.note is string && incoming().opponentProof.note.size() <= 500
+              && incoming().opponentProof.note is string && incoming().opponentProof.note.size() <= 500000
               && incoming().opponentProof.imageUrl is string && incoming().opponentProof.imageUrl.size() <= 320000
+            )
+            ||
+            // Action 5: Creator Marks Room ID & Password Provided Atomically (within 15-min limit if not already set)
+            (
+              existing().status in ['accepted', 'proof_submitted']
+              && existing().creatorUid == request.auth.uid
+              && (
+                existing().status != 'accepted'
+                || (('roomProvided' in existing()) && existing().roomProvided == true)
+                || !('acceptedAtMs' in existing())
+                || !(existing().acceptedAtMs is number)
+                || request.time.toMillis() < existing().acceptedAtMs + 900000
+              )
+              && incoming().status == existing().status
+              && incoming().diff(existing()).affectedKeys().hasOnly(['roomProvided', 'roomProvidedAtMs', 'updatedAt'])
+              && incoming().roomProvided == true
+              && incoming().roomProvidedAtMs is number && incoming().roomProvidedAtMs > 0
+              && existsAfter(/databases/$(database)/documents/custom_challenges/$(challengeId)/private/room)
+              && getAfter(/databases/$(database)/documents/custom_challenges/$(challengeId)/private/room).data.roomId is string
+              && getAfter(/databases/$(database)/documents/custom_challenges/$(challengeId)/private/room).data.roomId.size() >= 1
+              && getAfter(/databases/$(database)/documents/custom_challenges/$(challengeId)/private/room).data.roomPassword is string
+              && getAfter(/databases/$(database)/documents/custom_challenges/$(challengeId)/private/room).data.roomPassword.size() >= 1
             )
           )
         )
@@ -1054,14 +1135,35 @@ service cloud.firestore {
       allow delete: if isValidId(challengeId) && (
         hasAdminPerm('challenges') || (
           isNotBanned()
-          && resource.data.creatorUid == request.auth.uid
-          && resource.data.status == 'open'
-          && (!('opponentUid' in resource.data) || resource.data.opponentUid == '')
-          && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastChallengeRefundId == challengeId
+          && (
+            (
+              resource.data.creatorUid == request.auth.uid
+              && resource.data.status == 'open'
+              && (!('opponentUid' in resource.data) || resource.data.opponentUid == '')
+              && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastChallengeRefundId == challengeId
+            )
+            ||
+            (
+              (resource.data.opponentUid == request.auth.uid || resource.data.creatorUid == request.auth.uid)
+              && resource.data.status == 'accepted'
+              && resource.data.opponentUid is string && resource.data.opponentUid.size() >= 6
+              && (!('roomProvided' in resource.data) || resource.data.roomProvided != true)
+              && ('acceptedAtMs' in resource.data) && resource.data.acceptedAtMs is number
+              && request.time.toMillis() >= resource.data.acceptedAtMs + 900000
+              && (
+                !exists(/databases/$(database)/documents/custom_challenges/$(challengeId)/private/room)
+                || !('roomId' in get(/databases/$(database)/documents/custom_challenges/$(challengeId)/private/room).data)
+                || get(/databases/$(database)/documents/custom_challenges/$(challengeId)/private/room).data.roomId == ''
+                || !('roomPassword' in get(/databases/$(database)/documents/custom_challenges/$(challengeId)/private/room).data)
+                || get(/databases/$(database)/documents/custom_challenges/$(challengeId)/private/room).data.roomPassword == ''
+              )
+              && getAfter(/databases/$(database)/documents/users/$(resource.data.opponentUid)).data.lastChallengeRefundId == challengeId
+            )
+          )
         )
       );
 
-      // Private Room ID & Password: Only Creator sets/updates; Admin, Creator, and Accepted Opponent can read!
+      // Private Room ID & Password: Only Creator sets/updates (within 15m if accepted); Admin, Creator, and Accepted Opponent can read!
       match /private/{docId} {
         allow read: if isValidId(docId) && (
           hasAdminPerm('challenges') || (
@@ -1072,10 +1174,32 @@ service cloud.firestore {
             )
           )
         );
-        allow write: if isValidId(docId) && (
+        allow create, update: if isValidId(docId) && (
           hasAdminPerm('challenges') || (
             isNotBanned()
             && get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.creatorUid == request.auth.uid
+            && (
+              get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.status != 'accepted'
+              || (
+                ('roomProvided' in get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data)
+                && get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.roomProvided == true
+              )
+              || !('acceptedAtMs' in get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data)
+              || !(get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.acceptedAtMs is number)
+              || request.time.toMillis() < get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.acceptedAtMs + 900000
+            )
+          )
+        );
+        allow delete: if isValidId(docId) && (
+          hasAdminPerm('challenges') || (
+            isNotBanned()
+            && (
+              get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.creatorUid == request.auth.uid
+              || (
+                get(/databases/$(database)/documents/custom_challenges/$(challengeId)).data.opponentUid == request.auth.uid
+                && !existsAfter(/databases/$(database)/documents/custom_challenges/$(challengeId))
+              )
+            )
           )
         );
       }
@@ -1142,6 +1266,7 @@ service cloud.firestore {
             && (
               existing().uid == request.auth.uid
               || (existing().createdAtMs is number && (request.time.toMillis() - existing().createdAtMs) >= 86400000)
+              || !existsAfter(/databases/$(database)/documents/custom_challenges/$(challengeId))
             )
           )
         );

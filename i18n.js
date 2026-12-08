@@ -866,7 +866,10 @@ const BN_TO_EN = {
   "🔒 নিজের অ্যাক্সেস (ডিলিট/বন্ধ সুরক্ষিত)": "🔒 Own Access (Delete/Pause Protected)",
   "নিরাপত্তার কারণে নিজের অ্যাডমিন অ্যাক্সেস বন্ধ বা অ্যাডমিন কন্ট্রোল সরানো যাবে না।": "For security reasons, you cannot pause your own access or remove your own Admin Control.",
   "নিরাপত্তার কারণে নিজের অ্যাডমিন অ্যাক্সেস নিজে বন্ধ করা যাবে না।": "For security reasons, you cannot pause your own Admin access.",
-  "নিরাপত্তার কারণে নিজের অ্যাডমিন অ্যাক্সেস নিজে ডিলিট করা যাবে না।": "For security reasons, you cannot delete your own Admin access."
+  "নিরাপত্তার কারণে নিজের অ্যাডমিন অ্যাক্সেস নিজে ডিলিট করা যাবে না।": "For security reasons, you cannot delete your own Admin access.",
+  "ম্যাচ বাতিল হওয়ায় এন্ট্রি ফি রিফান্ড": "Entry fee refund due to match cancellation",
+  "সঠিক Room ID ও Password দিন।": "Please enter valid Room ID & Password.",
+  "ম্যাচটি ইতিমধ্যে বাতিল হয়ে গেছে।": "This match has already been cancelled."
 };
 
 const EN_TO_BN = {

@@ -149,7 +149,7 @@
         "status": { "type": "string", "enum": ["upcoming", "live", "completed", "cancelled"] },
         "randomPlayer": { "type": "boolean" },
         "ruleId": { "type": "string", "maxLength": 64 },
-        "rules": { "type": "string", "maxLength": 3000 }
+        "rules": { "type": "string", "maxLength": 500000 }
       },
       "required": ["id", "categoryId", "title", "gameMode", "entryFee", "totalPrize", "maxSlots", "filledSlots", "startTime", "status"]
     },
@@ -303,7 +303,7 @@
         "suspectedIgn": { "type": "string", "maxLength": 60 },
         "violationType": { "type": "string", "maxLength": 40 },
         "proofUrl": { "type": "string", "maxLength": 500 },
-        "details": { "type": "string", "maxLength": 600 },
+        "details": { "type": "string", "maxLength": 500000 },
         "status": { "type": "string", "enum": ["open", "resolved", "dismissed"] }
       },
       "required": ["id", "matchId", "uid", "suspectedIgn", "violationType", "status"]
@@ -365,11 +365,14 @@
         "entryFee": { "type": "number" },
         "commissionPercent": { "type": "number" },
         "status": { "type": "string", "enum": ["open", "accepted", "proof_submitted", "completed", "cancelled"] },
-        "rules": { "type": "string", "maxLength": 1000 },
+        "rules": { "type": "string", "maxLength": 500000 },
         "publishedAtMs": { "type": "number" },
         "expiresAtMs": { "type": "number" },
         "graceExpiresAtMs": { "type": "number" },
-        "republishCount": { "type": "number" }
+        "republishCount": { "type": "number" },
+        "acceptedAtMs": { "type": "number" },
+        "roomProvided": { "type": "boolean" },
+        "roomProvidedAtMs": { "type": "number" }
       },
       "required": ["id", "creatorUid", "creatorName", "creatorIgn", "title", "mode", "map", "entryFee", "commissionPercent", "status", "rules"]
     },
