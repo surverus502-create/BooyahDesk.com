@@ -8948,7 +8948,7 @@ const DEFAULT_PRIME_TIERS = [
   { level: 6, name: "Sapphire", shortName: "P6", min_spend: 6000, max_spend: 9999, color: "#60a5fa", glow: "rgba(96,165,250,0.52)", perks: ["Prime 6 স্যাফায়ার রয়্যাল জেম", "প্রিমিয়াম ব্লু ক্রেস্ট শাইন", "এমারেল্ডের সব সুবিধা অন্তর্ভুক্ত"] },
   { level: 7, name: "Ruby", shortName: "P7", min_spend: 10000, max_spend: 16999, color: "#f43f5e", glow: "rgba(244,63,94,0.52)", perks: ["প্রোফাইলের কোণায় Prime কর্নার ব্যাজ আনলক (লেভেল ৭+ · ট্যাপ করে Equip/Unequip)", "Prime 7 রুবি ব্লেজ ক্রেস্ট", "রয়্যাল রেড-রোজ ভিআইপি অরা", "স্যাফায়ারের সব সুবিধা অন্তর্ভুক্ত"] },
   { level: 8, name: "Amethyst", shortName: "P8", min_spend: 17000, max_spend: 27999, color: "#a78bfa", glow: "rgba(167,139,250,0.54)", perks: ["ম্যাচ স্লটের ভেতরে প্লেয়ার কার্ডে হালকা সোনালী বর্ডার", "Prime 8 অ্যামেথিস্ট হ্যালো ক্রেস্ট", "মিথিক ভায়োলেট ব্যাজ ও গ্লো", "রুবির সব সুবিধা অন্তর্ভুক্ত"] },
-  { level: 9, name: "Master", shortName: "P9", min_spend: 28000, max_spend: 44999, color: "#fb923c", glow: "rgba(251,146,60,0.58)", perks: ["Prime 9 মাস্টার ফ্লেম ক্রাউন", "এলিট গ্র্যান্ডমাস্টার ভিআইপি স্ট্যাটাস", "অ্যামেথিস্টের সব সুবিধা অন্তর্ভুক্ত"] },
+  { level: 9, name: "Master", shortName: "P9", min_spend: 28000, max_spend: 44999, color: "#fb923c", glow: "rgba(251,146,60,0.58)", perks: ["প্রোফাইল পেজ প্রিমিয়াম গোল্ডেন থিম (Prime 9+ গোল্ডেন প্রোফাইল)", "Prime 9 মাস্টার ফ্লেম ক্রাউন", "এলিট গ্র্যান্ডমাস্টার ভিআইপি স্ট্যাটাস", "অ্যামেথিস্টের সব সুবিধা অন্তর্ভুক্ত"] },
   { level: 10, name: "Legend", shortName: "P10", min_spend: 45000, max_spend: null, color: "#fde047", glow: "rgba(253,224,71,0.65)", perks: ["প্রোফাইলের চারপাশে অ্যানিমেটেড গোল্ডেন ক্রিস্টাল ফ্রেম বর্ডার (সব জায়গায় ও লুডু ম্যাচে সবাই দেখতে পাবে)", "Prime 10 লেজেন্ড সোভেরেইন ক্রাউন", "সর্বোচ্চ অ্যানিমেটেড গোল্ড-প্রিজম ক্রেস্ট", "সব প্রিমিয়াম ভিআইপি সুবিধা আনলকড"] }
 ];
 
@@ -9055,6 +9055,9 @@ function getConfiguredPrimeTiers() {
       }
       if (lvlNum === 7 && !list.some((p) => p.includes("Equip/Unequip"))) {
         list.unshift("প্রোফাইলের কোণায় Prime কর্নার ব্যাজ আনলক (লেভেল ৭+ · ট্যাপ করে Equip/Unequip)");
+      }
+      if (lvlNum === 9 && !list.some((p) => p.includes("গোল্ডেন থিম"))) {
+        list.unshift("প্রোফাইল পেজ প্রিমিয়াম গোল্ডেন থিম (Prime 9+ গোল্ডেন প্রোফাইল)");
       }
       if (lvlNum === 10) {
         const idx10 = list.findIndex((p) => p.includes("ক্রিস্টাল ফ্রেম"));
@@ -9379,6 +9382,213 @@ function renderPrime10FrameHtml(source, extraClass = "is-global") {
   return `<span class="prime10-avatar-frame ${extraClass}" aria-hidden="true">${getPrime10FrameSvg()}</span>`;
 }
 
+function getServerVerifiedPrimeLevel(source) {
+  if (!source || typeof source !== "object") return 0;
+  if (!Number.isFinite(Number(source.prime_level))) return 0;
+  return Math.max(0, Math.min(10, Math.floor(Number(source.prime_level))));
+}
+
+let _p9FrameSeq = 0;
+function getPrime9CornerBracketSvg(gid) {
+  return `<svg viewBox="0 0 56 56" fill="none" class="p9-corner-svg" aria-hidden="true">
+    <defs>
+      <linearGradient id="${gid}_cg_hi" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#fffbe0"/>
+        <stop offset="28%" stop-color="#fde047"/>
+        <stop offset="68%" stop-color="#d97706"/>
+        <stop offset="100%" stop-color="#7c4308"/>
+      </linearGradient>
+      <linearGradient id="${gid}_cg_mid" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#fef08a"/>
+        <stop offset="45%" stop-color="#eab308"/>
+        <stop offset="100%" stop-color="#78350f"/>
+      </linearGradient>
+      <linearGradient id="${gid}_cg_dark" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#92400e"/>
+        <stop offset="55%" stop-color="#451a03"/>
+        <stop offset="100%" stop-color="#1c0d03"/>
+      </linearGradient>
+    </defs>
+    <!-- Outer armor stepped backing -->
+    <polygon points="0,54 0,20 20,0 54,0 54,9 24,9 9,24 9,54" fill="#120b03" stroke="#5c2d06" stroke-width="1"/>
+    <!-- Primary beveled gold stepped L-flange -->
+    <polygon points="2,52 2,21 21,2 52,2 48,7 23,7 7,23 7,48" fill="url(#${gid}_cg_hi)" stroke="#3d1a02" stroke-width="0.9"/>
+    <!-- Dark recessed channel notch -->
+    <polygon points="8,46 8,24 24,8 46,8 43,11.5 25.5,11.5 11.5,25.5 11.5,43" fill="#0d0905" stroke="#2c1704" stroke-width="0.6"/>
+    <!-- Inner stepped gold trim bracket -->
+    <polygon points="12.5,36 12.5,26 26,12.5 36,12.5 33.5,15 27,15 15,27 15,33.5" fill="url(#${gid}_cg_mid)" stroke="#451a03" stroke-width="0.7"/>
+    <!-- Faceted corner bevel plate -->
+    <polygon points="2,21 21,2 25,6 6,25" fill="#fef9c3" opacity="0.9"/>
+    <polygon points="21,2 25,6 23,7 19,4" fill="url(#${gid}_cg_dark)" opacity="0.85"/>
+    <!-- Shoulder notch tabs -->
+    <polygon points="39,2 45,2 42,6.5" fill="#0d0905"/>
+    <polygon points="2,39 2,45 6.5,42" fill="#0d0905"/>
+    <!-- Inner corner diamond rivet -->
+    <polygon points="19.5,15.5 23.5,19.5 19.5,23.5 15.5,19.5" fill="url(#${gid}_cg_hi)" stroke="#3b1802" stroke-width="0.8"/>
+    <polygon points="19.5,17.2 21.8,19.5 19.5,21.8 17.2,19.5" fill="#fffbeb"/>
+    <!-- Outer leading specular highlight -->
+    <polyline points="3.5,46 3.5,21.5 21.5,3.5 46,3.5" stroke="#fffef0" stroke-width="0.85" opacity="0.88" fill="none"/>
+  </svg>`;
+}
+
+function getPrime9TopCrestSvg(gid) {
+  return `<svg viewBox="0 0 184 28" fill="none" class="p9-top-crest-svg" aria-hidden="true">
+    <defs>
+      <linearGradient id="${gid}_tc_gold" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#fffce0"/>
+        <stop offset="32%" stop-color="#facc15"/>
+        <stop offset="72%" stop-color="#b45309"/>
+        <stop offset="100%" stop-color="#5a2c04"/>
+      </linearGradient>
+      <linearGradient id="${gid}_tc_wing" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0%" stop-color="#78350f"/>
+        <stop offset="28%" stop-color="#fde047"/>
+        <stop offset="50%" stop-color="#fffbeb"/>
+        <stop offset="72%" stop-color="#eab308"/>
+        <stop offset="100%" stop-color="#78350f"/>
+      </linearGradient>
+    </defs>
+    <!-- Dark stepped armor base -->
+    <polygon points="2,14 14,5 62,5 74,0 110,0 122,5 170,5 182,14 170,21 124,21 114,27 70,27 60,21 14,21" fill="#110a03" stroke="#5a2c04" stroke-width="1"/>
+    <!-- Outer beveled stepped rail wings -->
+    <polygon points="8,14 16,7.5 64,7.5 76,2.5 108,2.5 120,7.5 168,7.5 176,14 166,18 122,18 112,24 72,24 62,18 18,18" fill="url(#${gid}_tc_gold)" stroke="#3b1802" stroke-width="0.9"/>
+    <!-- Dark engraved recessed trough -->
+    <polygon points="20,14 25,10 66,10 78,6 106,6 118,10 159,10 164,14 157,15.5 119,15.5 110,20.5 74,20.5 65,15.5 27,15.5" fill="#120b04" stroke="#3f1c02" stroke-width="0.6"/>
+    <!-- Inner filigree bars -->
+    <polygon points="28,12.5 67,12.5 71,14.5 26,14.5" fill="url(#${gid}_tc_wing)"/>
+    <polygon points="156,12.5 117,12.5 113,14.5 158,14.5" fill="url(#${gid}_tc_wing)"/>
+    <!-- Sharp center notched diamond crown -->
+    <polygon points="92,1 104,13 92,25 80,13" fill="url(#${gid}_tc_gold)" stroke="#2e1301" stroke-width="1"/>
+    <polygon points="92,4.5 99.5,13 92,21.5 84.5,13" fill="#140c04"/>
+    <polygon points="92,7.5 96.5,13 92,18.5 87.5,13" fill="#fffbeb"/>
+    <!-- Twin flanking notch bevels -->
+    <polygon points="69,9 75,13 69,17 65,13" fill="#fde047" stroke="#3b1802" stroke-width="0.7"/>
+    <polygon points="115,9 119,13 115,17 109,13" fill="#fde047" stroke="#3b1802" stroke-width="0.7"/>
+    <!-- Top specular rim -->
+    <polyline points="17,8.5 64,8.5 76,3.5 108,3.5 120,8.5 167,8.5" stroke="#fffef2" stroke-width="0.85" opacity="0.9" fill="none"/>
+  </svg>`;
+}
+
+function getPrime9SideRailSvg(gid) {
+  return `<svg viewBox="0 0 22 148" fill="none" class="p9-side-rail-svg" aria-hidden="true">
+    <defs>
+      <linearGradient id="${gid}_sr_gold" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0%" stop-color="#fff9c4"/>
+        <stop offset="35%" stop-color="#facc15"/>
+        <stop offset="72%" stop-color="#b45309"/>
+        <stop offset="100%" stop-color="#5a2c04"/>
+      </linearGradient>
+    </defs>
+    <!-- Sculpted stepped armor plate -->
+    <polygon points="11,1 21,14 21,134 11,147 2,132 2,96 0,90 0,58 2,52 2,16" fill="#110a03" stroke="#5a2c04" stroke-width="1"/>
+    <!-- Outer beveled gold rail -->
+    <polygon points="11,5 18.5,16 18.5,132 11,143 4.5,131 4.5,95 2.5,89 2.5,59 4.5,53 4.5,17" fill="url(#${gid}_sr_gold)" stroke="#381602" stroke-width="0.8"/>
+    <!-- Dark engraved recessed vertical channel -->
+    <polygon points="11,16 15,23 15,125 11,132 7.5,125 7.5,23" fill="#0d0803" stroke="#3b1802" stroke-width="0.6"/>
+    <!-- Ornate interlocking diamond notches -->
+    <polygon points="11,26 14,34 11,42 8,34" fill="#fde047" stroke="#3b1802" stroke-width="0.6"/>
+    <polygon points="11,60 15.5,74 11,88 6.5,74" fill="url(#${gid}_sr_gold)" stroke="#2e1201" stroke-width="0.8"/>
+    <polygon points="11,66 13.5,74 11,82 8.5,74" fill="#140c04"/>
+    <polygon points="11,69.5 12.6,74 11,78.5 9.4,74" fill="#fffbeb"/>
+    <polygon points="11,106 14,114 11,122 8,114" fill="#fde047" stroke="#3b1802" stroke-width="0.6"/>
+    <!-- Crisp notch cuts -->
+    <line x1="2" y1="50" x2="7.5" y2="50" stroke="#0d0803" stroke-width="2"/>
+    <line x1="2" y1="98" x2="7.5" y2="98" stroke="#0d0803" stroke-width="2"/>
+    <!-- Highlight edge -->
+    <polyline points="5.5,18 5.5,52 3.5,59 3.5,89 5.5,96 5.5,130" stroke="#fffef0" stroke-width="0.75" opacity="0.82" fill="none"/>
+  </svg>`;
+}
+
+function getPrime9BottomCrestSvg(gid) {
+  return `<svg viewBox="0 0 148 20" fill="none" class="p9-bottom-crest-svg" aria-hidden="true">
+    <defs>
+      <linearGradient id="${gid}_bc_gold" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#fde047"/>
+        <stop offset="48%" stop-color="#d97706"/>
+        <stop offset="100%" stop-color="#5a2c04"/>
+      </linearGradient>
+    </defs>
+    <polygon points="2,6 14,1 134,1 146,6 132,14 96,14 86,19 62,19 52,14 16,14" fill="#110a03" stroke="#5a2c04" stroke-width="1"/>
+    <polygon points="9,6.5 16,3.5 132,3.5 139,6.5 128,11.5 94,11.5 84,16.5 64,16.5 54,11.5 20,11.5" fill="url(#${gid}_bc_gold)" stroke="#381602" stroke-width="0.8"/>
+    <polygon points="24,7 56,7 64,12 84,12 92,7 124,7 120,9.5 93,9.5 85,14 63,14 55,9.5 28,9.5" fill="#120b04"/>
+    <polygon points="74,4 80,10 74,16 68,10" fill="#fef08a" stroke="#3b1802" stroke-width="0.7"/>
+    <polygon points="74,6.5 77.2,10 74,13.5 70.8,10" fill="#fffbeb"/>
+  </svg>`;
+}
+
+function getPrime9CardBackingHtml() {
+  return `
+    <div class="p9-outer-bevel"></div>
+    <div class="p9-groove-layer"></div>
+    <div class="p9-inner-plate"></div>
+  `;
+}
+
+function getPrime9CardChromeHtml() {
+  const gid = `p9c_${++_p9FrameSeq}`;
+  return `
+    <div class="p9-edge-rail is-top"></div>
+    <div class="p9-edge-rail is-bottom"></div>
+    <div class="p9-edge-rail is-left"></div>
+    <div class="p9-edge-rail is-right"></div>
+    <span class="p9-corner is-tl">${getPrime9CornerBracketSvg(`${gid}_tl`)}</span>
+    <span class="p9-corner is-tr">${getPrime9CornerBracketSvg(`${gid}_tr`)}</span>
+    <span class="p9-corner is-bl">${getPrime9CornerBracketSvg(`${gid}_bl`)}</span>
+    <span class="p9-corner is-br">${getPrime9CornerBracketSvg(`${gid}_br`)}</span>
+    <span class="p9-crest-top">${getPrime9TopCrestSvg(`${gid}_tc`)}</span>
+    <span class="p9-crest-bottom">${getPrime9BottomCrestSvg(`${gid}_bc`)}</span>
+    <span class="p9-rail-side is-left">${getPrime9SideRailSvg(`${gid}_sl`)}</span>
+    <span class="p9-rail-side is-right">${getPrime9SideRailSvg(`${gid}_sr`)}</span>
+  `;
+}
+
+function getPrime9AvatarFrameSvg() {
+  const gid = `p9a_${++_p9FrameSeq}`;
+  return `<svg viewBox="0 0 120 120" fill="none" class="prime9-frame-svg" aria-hidden="true">
+    <defs>
+      <linearGradient id="${gid}_gold" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#fffbe0"/>
+        <stop offset="24%" stop-color="#fde047"/>
+        <stop offset="52%" stop-color="#d97706"/>
+        <stop offset="78%" stop-color="#78350f"/>
+        <stop offset="100%" stop-color="#fef08a"/>
+      </linearGradient>
+      <linearGradient id="${gid}_top" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#fffef0"/>
+        <stop offset="50%" stop-color="#eab308"/>
+        <stop offset="100%" stop-color="#78350f"/>
+      </linearGradient>
+    </defs>
+    <!-- Dark stepped armor silhouette -->
+    <polygon points="24,8 96,8 112,24 112,96 96,112 24,112 8,96 8,24" fill="none" stroke="#100902" stroke-width="10"/>
+    <!-- Outer beveled metallic gold octagonal frame -->
+    <polygon points="24,8 96,8 112,24 112,96 96,112 24,112 8,96 8,24" fill="none" stroke="url(#${gid}_gold)" stroke-width="6.5"/>
+    <!-- Recessed dark inner groove -->
+    <polygon points="26,12.5 94,12.5 107.5,26 107.5,94 94,107.5 26,107.5 12.5,94 12.5,26" fill="none" stroke="#0d0803" stroke-width="2.6"/>
+    <!-- Fine bright inner gold bevel hairline -->
+    <polygon points="27.5,14.5 92.5,14.5 105.5,27.5 105.5,92.5 92.5,105.5 27.5,105.5 14.5,92.5 14.5,27.5" fill="none" stroke="#fef08a" stroke-width="1.15" opacity="0.92"/>
+    <!-- Top & bottom stepped geometric bevel tabs -->
+    <polygon points="44,5 76,5 72,11 48,11" fill="url(#${gid}_top)" stroke="#3b1802" stroke-width="0.9"/>
+    <polygon points="60,1.5 66,8 60,14.5 54,8" fill="url(#${gid}_gold)" stroke="#2e1301" stroke-width="0.9"/>
+    <polygon points="60,4.5 63.2,8 60,11.5 56.8,8" fill="#fffbeb"/>
+    <polygon points="46,109 74,109 70,115 50,115" fill="url(#${gid}_top)" stroke="#3b1802" stroke-width="0.9"/>
+    <polygon points="60,108 64,112 60,116 56,112" fill="#fef08a" stroke="#3b1802" stroke-width="0.6"/>
+    <!-- Left & right side notched geometric fins -->
+    <polygon points="3,46 9,42 9,78 3,74" fill="url(#${gid}_gold)" stroke="#3b1802" stroke-width="0.9"/>
+    <polygon points="5,55 8,60 5,65" fill="#fffbeb"/>
+    <polygon points="117,46 111,42 111,78 117,74" fill="url(#${gid}_gold)" stroke="#3b1802" stroke-width="0.9"/>
+    <polygon points="115,55 112,60 115,65" fill="#fffbeb"/>
+    <!-- 4 sharp stepped corner brackets -->
+    <polygon points="5,26 26,5 32,9 24,9 9,24 9,32" fill="#fef08a" stroke="#3d1902" stroke-width="0.8"/>
+    <polygon points="115,26 94,5 88,9 96,9 111,24 111,32" fill="#fef08a" stroke="#3d1902" stroke-width="0.8"/>
+    <polygon points="5,94 26,115 32,111 24,111 9,96 9,88" fill="#eab308" stroke="#3d1902" stroke-width="0.8"/>
+    <polygon points="115,94 94,115 88,111 96,111 111,96 111,88" fill="#eab308" stroke="#3d1902" stroke-width="0.8"/>
+    <!-- Specular corner highlights -->
+    <line x1="25" y1="6.2" x2="43" y2="6.2" stroke="#fffef2" stroke-width="0.9" opacity="0.9"/>
+    <line x1="77" y1="6.2" x2="95" y2="6.2" stroke="#fffef2" stroke-width="0.9" opacity="0.9"/>
+  </svg>`;
+}
+
 let _primeBadgeToggleBusy = false;
 async function togglePrimeBadgeEquip() {
   if (!state.user || !state.profile || _primeBadgeToggleBusy) return;
@@ -9396,7 +9606,10 @@ async function togglePrimeBadgeEquip() {
     });
     state.profile.primeBadgeEquipped = nextEq;
     _lastLbSyncSig = "";
-    syncPublicLeaderboardProfile(state.user, state.profile);
+    syncUserToLeaderboard(state.user, state.profile);
+    if (state.publicProfileCache?.[state.user.uid]) {
+      state.publicProfileCache[state.user.uid].primeBadgeEquipped = nextEq;
+    }
     renderProfileView();
     renderLeaderboardView();
     renderLudoView();
@@ -10065,11 +10278,45 @@ function renderProfileView() {
   }
 
   const primeLvl = resolveUserPrimeLevel(p);
+  const serverPrimeLvl = getServerVerifiedPrimeLevel(p);
+  const hasPrime9Frame = serverPrimeLvl >= 9;
   const primeMeta = getPrimeTierMeta(primeLvl);
   const isBadgeEquipped = p.primeBadgeEquipped !== false;
+  const profileShell = document.getElementById("profileAuthedContent");
+  if (profileShell) profileShell.classList.toggle("is-prime9-gold", hasPrime9Frame);
+  const p9CardFrameEl = document.getElementById("profilePrime9CardFrame");
+  const p9CardChromeEl = document.getElementById("profilePrime9CardChrome");
+  if (p9CardFrameEl) {
+    if (hasPrime9Frame) {
+      if (!p9CardFrameEl.innerHTML.trim()) p9CardFrameEl.innerHTML = getPrime9CardBackingHtml();
+      p9CardFrameEl.classList.remove("hidden");
+    } else {
+      p9CardFrameEl.classList.add("hidden");
+    }
+  }
+  if (p9CardChromeEl) {
+    if (hasPrime9Frame) {
+      if (!p9CardChromeEl.innerHTML.trim()) p9CardChromeEl.innerHTML = getPrime9CardChromeHtml();
+      p9CardChromeEl.classList.remove("hidden");
+    } else {
+      p9CardChromeEl.classList.add("hidden");
+    }
+  }
   const ringWrap = document.getElementById("profileAvatarRingWrap");
+  const p9AvatarFrameEl = document.getElementById("profilePrime9AvatarFrame");
   const frameEl = document.getElementById("profilePrime10Frame");
-  if (ringWrap) ringWrap.classList.toggle("has-prime10-frame", primeLvl >= 10);
+  if (ringWrap) {
+    ringWrap.classList.toggle("has-prime9-frame", hasPrime9Frame && primeLvl < 10);
+    ringWrap.classList.toggle("has-prime10-frame", primeLvl >= 10);
+  }
+  if (p9AvatarFrameEl) {
+    if (hasPrime9Frame && primeLvl < 10) {
+      if (!p9AvatarFrameEl.innerHTML.trim()) p9AvatarFrameEl.innerHTML = getPrime9AvatarFrameSvg();
+      p9AvatarFrameEl.classList.remove("hidden");
+    } else {
+      p9AvatarFrameEl.classList.add("hidden");
+    }
+  }
   if (frameEl) {
     if (primeLvl >= 10) {
       if (!frameEl.innerHTML.trim()) frameEl.innerHTML = getPrime10FrameSvg();

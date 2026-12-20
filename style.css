@@ -14488,6 +14488,444 @@ body[data-view="prime"] .app-main {
   }
 }
 
+/* ==================== PRIME 9 • MASTER LAYERED GEOMETRIC GOLDEN FRAME ==================== */
+.p9-card-frame-layer.hidden,
+.p9-card-chrome-layer.hidden,
+.prime9-avatar-frame.hidden {
+  display: none;
+}
+
+.profile-fz-shell.is-prime9-gold .profile-fz-header {
+  position: relative;
+  overflow: visible;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  margin-top: 8px;
+  margin-bottom: 6px;
+  padding: 6px;
+  isolation: isolate;
+}
+
+/* Layered geometric backing stack (behind banner & content) */
+.profile-fz-shell.is-prime9-gold .p9-card-frame-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  filter: drop-shadow(0 16px 32px rgba(0, 0, 0, 0.72)) drop-shadow(0 0 22px rgba(245, 158, 11, 0.24));
+}
+
+/* Ornate corner brackets, crests & side rails (above banner seam, behind interactive body) */
+.profile-fz-shell.is-prime9-gold .p9-card-chrome-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.p9-outer-bevel {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    145deg,
+    #fff7be 0%,
+    #facc15 16%,
+    #b45309 36%,
+    #542804 52%,
+    #eab308 72%,
+    #fef08a 88%,
+    #92400e 100%
+  );
+  clip-path: polygon(
+    22px 0, calc(100% - 22px) 0,
+    100% 22px, 100% calc(100% - 22px),
+    calc(100% - 22px) 100%, 22px 100%,
+    0 calc(100% - 22px), 0 22px
+  );
+}
+
+.p9-groove-layer {
+  position: absolute;
+  inset: 3px;
+  background: linear-gradient(160deg, #100902 0%, #1d1305 48%, #090603 100%);
+  clip-path: polygon(
+    20px 0, calc(100% - 20px) 0,
+    100% 20px, 100% calc(100% - 20px),
+    calc(100% - 20px) 100%, 20px 100%,
+    0 calc(100% - 20px), 0 20px
+  );
+}
+
+.p9-inner-plate {
+  position: absolute;
+  inset: 6px;
+  background:
+    radial-gradient(ellipse 85% 55% at 50% 0%, rgba(250, 204, 21, 0.14), transparent 64%),
+    linear-gradient(165deg, #21170a 0%, #120d07 48%, #1a1207 100%);
+  box-shadow:
+    inset 0 0 0 1px rgba(250, 204, 21, 0.32),
+    inset 0 1px 0 rgba(255, 250, 205, 0.24),
+    inset 0 -12px 28px rgba(0, 0, 0, 0.52);
+  clip-path: polygon(
+    18px 0, calc(100% - 18px) 0,
+    100% 18px, 100% calc(100% - 18px),
+    calc(100% - 18px) 100%, 18px 100%,
+    0 calc(100% - 18px), 0 18px
+  );
+  overflow: hidden;
+}
+
+.p9-inner-plate::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    118deg,
+    transparent 24%,
+    rgba(254, 240, 138, 0.06) 46%,
+    rgba(255, 251, 235, 0.12) 50%,
+    rgba(254, 240, 138, 0.05) 54%,
+    transparent 76%
+  );
+  background-size: 260% 100%;
+  animation: prime9GoldSheen 7s ease-in-out infinite;
+}
+
+/* Connecting crisp beveled edge rails between corner brackets & ornate crests */
+.p9-edge-rail {
+  position: absolute;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.p9-edge-rail.is-top {
+  top: 2px;
+  left: 44px;
+  right: 44px;
+  height: 4px;
+  background: linear-gradient(180deg, #fffce0 0%, #eab308 45%, #5a2c04 100%);
+  box-shadow: 0 2px 0 #0d0803, 0 3px 0 rgba(250, 204, 21, 0.34);
+}
+
+.p9-edge-rail.is-bottom {
+  bottom: 2px;
+  left: 44px;
+  right: 44px;
+  height: 4px;
+  background: linear-gradient(180deg, #5a2c04 0%, #eab308 55%, #fef08a 100%);
+  box-shadow: 0 -2px 0 #0d0803, 0 -3px 0 rgba(250, 204, 21, 0.28);
+}
+
+.p9-edge-rail.is-left {
+  left: 2px;
+  top: 44px;
+  bottom: 44px;
+  width: 4px;
+  background: linear-gradient(90deg, #fffce0 0%, #eab308 48%, #5a2c04 100%);
+  box-shadow: 2px 0 0 #0d0803, 3px 0 0 rgba(250, 204, 21, 0.28);
+}
+
+.p9-edge-rail.is-right {
+  right: 2px;
+  top: 44px;
+  bottom: 44px;
+  width: 4px;
+  background: linear-gradient(90deg, #5a2c04 0%, #eab308 52%, #fef08a 100%);
+  box-shadow: -2px 0 0 #0d0803, -3px 0 0 rgba(250, 204, 21, 0.28);
+}
+
+/* Fixed-aspect geometric SVG corner brackets */
+.p9-corner {
+  position: absolute;
+  width: 46px;
+  height: 46px;
+  z-index: 4;
+  pointer-events: none;
+}
+
+.p9-corner svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.p9-corner.is-tl { top: -2px; left: -2px; }
+.p9-corner.is-tr { top: -2px; right: -2px; transform: scaleX(-1); }
+.p9-corner.is-bl { bottom: -2px; left: -2px; transform: scaleY(-1); }
+.p9-corner.is-br { bottom: -2px; right: -2px; transform: scale(-1, -1); }
+
+/* Ornate top & bottom center crests */
+.p9-crest-top {
+  position: absolute;
+  top: -8px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 152px;
+  height: 24px;
+  z-index: 5;
+  pointer-events: none;
+  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.72));
+}
+
+.p9-crest-bottom {
+  position: absolute;
+  bottom: -7px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 126px;
+  height: 18px;
+  z-index: 5;
+  pointer-events: none;
+  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.72));
+}
+
+.p9-crest-top svg,
+.p9-crest-bottom svg,
+.p9-rail-side svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* Ornate left & right side stepped geometric filigree rails */
+.p9-rail-side {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 124px;
+  z-index: 4;
+  pointer-events: none;
+  filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.68));
+}
+
+.p9-rail-side.is-left { left: -6px; }
+.p9-rail-side.is-right { right: -6px; transform: translateY(-50%) scaleX(-1); }
+
+/* Banner clipped to inner stepped chamfer */
+.profile-fz-shell.is-prime9-gold .profile-banner-wrap {
+  position: relative;
+  z-index: 1;
+  clip-path: polygon(
+    18px 0, calc(100% - 18px) 0,
+    100% 18px, 100% 100%,
+    0 100%, 0 18px
+  );
+}
+
+.profile-fz-shell.is-prime9-gold .profile-banner-scrim {
+  background: linear-gradient(180deg, rgba(16, 10, 2, 0.14) 0%, rgba(28, 18, 4, 0.56) 66%, rgba(21, 14, 7, 0.99) 100%);
+}
+
+.profile-fz-shell.is-prime9-gold .profile-banner-wrap::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: linear-gradient(90deg, #5a2c04, #fde047 22%, #fffbeb 50%, #eab308 78%, #5a2c04);
+  box-shadow: 0 1px 0 rgba(13, 8, 3, 0.95), 0 0 12px rgba(250, 204, 21, 0.42);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.profile-fz-shell.is-prime9-gold .profile-cover-change-btn {
+  top: 18px;
+  right: 18px;
+  z-index: 4;
+  border-color: rgba(253, 224, 71, 0.48);
+  background: rgba(18, 12, 4, 0.84);
+  color: #fef3c7;
+  border-radius: 4px;
+  clip-path: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
+}
+
+/* Body content safely inset inside beveled gold rails */
+.profile-fz-shell.is-prime9-gold .profile-header-body {
+  position: relative;
+  z-index: 4;
+  padding: 0 20px 22px;
+}
+
+.profile-fz-shell.is-prime9-gold .profile-avatar-ring-wrap {
+  z-index: 5;
+}
+
+/* Matching layered geometric avatar frame for Prime 9 • Master */
+.profile-avatar-ring-wrap.has-prime9-frame .profile-avatar-circle {
+  border: 0;
+  border-radius: 0;
+  background: #140d04;
+  clip-path: polygon(
+    18px 0, calc(100% - 18px) 0,
+    100% 18px, 100% calc(100% - 18px),
+    calc(100% - 18px) 100%, 18px 100%,
+    0 calc(100% - 18px), 0 18px
+  );
+  box-shadow: none;
+}
+
+.prime9-avatar-frame {
+  position: absolute;
+  top: -13px;
+  left: -13px;
+  width: 112px;
+  height: 112px;
+  pointer-events: none;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  filter: drop-shadow(0 0 8px rgba(250, 204, 21, 0.48)) drop-shadow(0 6px 12px rgba(0, 0, 0, 0.78));
+}
+
+.prime9-frame-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.profile-fz-shell.is-prime9-gold .profile-avatar-edit-btn {
+  z-index: 6;
+  border-color: #1c1204;
+  background: linear-gradient(145deg, #facc15, #b45309);
+  color: #1a0f02;
+  box-shadow: 0 0 0 1px rgba(254, 240, 138, 0.52), 0 4px 10px rgba(0, 0, 0, 0.55);
+}
+
+.profile-fz-shell.is-prime9-gold .profile-avatar-edit-btn:hover {
+  background: linear-gradient(145deg, #fef08a, #d97706);
+}
+
+.profile-fz-shell.is-prime9-gold .profile-prime-emblem {
+  border-radius: 6px;
+  border-color: rgba(253, 224, 71, 0.68);
+  background: linear-gradient(145deg, rgba(46, 30, 8, 0.94), rgba(18, 12, 4, 0.96));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 250, 205, 0.3),
+    inset 0 0 0 1px rgba(120, 53, 15, 0.65),
+    0 6px 16px rgba(0, 0, 0, 0.48);
+  clip-path: polygon(9px 0, calc(100% - 9px) 0, 100% 9px, 100% calc(100% - 9px), calc(100% - 9px) 100%, 9px 100%, 0 calc(100% - 9px), 0 9px);
+}
+
+.profile-fz-shell.is-prime9-gold .profile-name-line h2 {
+  background: linear-gradient(180deg, #fffdf0 0%, #fde047 50%, #d97706 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 2px 6px rgba(217, 119, 6, 0.42));
+}
+
+.profile-fz-shell.is-prime9-gold .profile-username-line {
+  color: #fde68a;
+}
+
+.profile-fz-shell.is-prime9-gold .profile-email-meta {
+  color: rgba(254, 243, 199, 0.72);
+}
+
+.profile-fz-shell.is-prime9-gold .btn-fz-pass {
+  border-color: rgba(250, 204, 21, 0.44);
+  background: linear-gradient(160deg, rgba(40, 27, 8, 0.88), rgba(18, 12, 5, 0.92));
+  color: #fef3c7;
+  box-shadow: inset 0 1px 0 rgba(254, 240, 138, 0.22);
+}
+
+/* Matching stepped-corner beveled geometric stat boxes */
+.profile-fz-shell.is-prime9-gold .profile-stat-box {
+  position: relative;
+  border: 0;
+  border-radius: 0;
+  background: linear-gradient(
+    145deg,
+    #fef08a 0%,
+    #d97706 38%,
+    #5a2c04 62%,
+    #eab308 100%
+  );
+  padding: 15px 10px 14px;
+  clip-path: polygon(
+    10px 0, calc(100% - 10px) 0,
+    100% 10px, 100% calc(100% - 10px),
+    calc(100% - 10px) 100%, 10px 100%,
+    0 calc(100% - 10px), 0 10px
+  );
+  box-shadow: none;
+  isolation: isolate;
+}
+
+.profile-fz-shell.is-prime9-gold .profile-stat-box::before {
+  content: "";
+  position: absolute;
+  inset: 2px;
+  z-index: -1;
+  background: linear-gradient(165deg, #24190a 0%, #110c06 60%, #1c1307 100%);
+  box-shadow: inset 0 1px 0 rgba(254, 240, 138, 0.22), inset 0 0 0 1px rgba(120, 53, 15, 0.5);
+  clip-path: polygon(
+    8px 0, calc(100% - 8px) 0,
+    100% 8px, 100% calc(100% - 8px),
+    calc(100% - 8px) 100%, 8px 100%,
+    0 calc(100% - 8px), 0 8px
+  );
+}
+
+.profile-fz-shell.is-prime9-gold .profile-stat-box::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 28px;
+  height: 3px;
+  background: linear-gradient(90deg, transparent, #fffbeb, transparent);
+  opacity: 0.9;
+}
+
+.profile-fz-shell.is-prime9-gold .profile-stat-box strong {
+  color: #fef08a;
+  text-shadow: 0 0 10px rgba(250, 204, 21, 0.3);
+}
+
+.profile-fz-shell.is-prime9-gold .profile-stat-box > span {
+  color: rgba(253, 230, 138, 0.8);
+}
+
+.profile-fz-shell.is-prime9-gold .profile-stat-box.is-balance {
+  background: linear-gradient(
+    145deg,
+    #fffce0 0%,
+    #facc15 32%,
+    #92400e 60%,
+    #fef08a 100%
+  );
+}
+
+.profile-fz-shell.is-prime9-gold .profile-stats-3 {
+  filter: drop-shadow(0 10px 20px rgba(0, 0, 0, 0.54));
+}
+
+.profile-fz-shell.is-prime9-gold .profile-status-strip.is-active {
+  border-color: rgba(52, 211, 153, 0.34);
+  background: linear-gradient(155deg, rgba(6, 46, 36, 0.54), rgba(14, 16, 12, 0.88));
+}
+
+@keyframes prime9GoldSheen {
+  0%, 100% { background-position: 180% 0; }
+  50% { background-position: -80% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .p9-inner-plate::after {
+    animation: none;
+  }
+}
+
+
 
 
 
