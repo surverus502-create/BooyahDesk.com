@@ -627,10 +627,23 @@
           </div>
 
           <div class="profile-header-body">
-            <div class="profile-avatar-ring-wrap">
-              <div class="profile-avatar-circle" id="profileAvatarBox">B</div>
-              <button type="button" id="changeAvatarBtn" class="profile-avatar-edit-btn" aria-label="Change Avatar" title="Change Avatar">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M3 9a2 2 0 012-2h2.4a1 1 0 00.8-.4l1.1-1.4a1 1 0 01.8-.4h3.8a1 1 0 01.8.4l1.1 1.4a1 1 0 00.8.4H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/><circle cx="12" cy="13" r="3.2"/></svg>
+            <div class="profile-hero-top-row">
+              <div class="profile-avatar-ring-wrap" id="profileAvatarRingWrap">
+                <div class="profile-avatar-circle" id="profileAvatarBox">B</div>
+                <span id="profilePrime10Frame" class="prime10-avatar-frame hidden" aria-hidden="true"></span>
+                <button type="button" id="profileAvatarPrimeBadge" class="prime-corner-badge is-profile hidden" aria-label="Equip or Unequip Prime Badge" title="ট্যাপ করে ব্যাজ Equip / Unequip করুন"></button>
+                <button type="button" id="changeAvatarBtn" class="profile-avatar-edit-btn" aria-label="Change Avatar" title="Change Avatar">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M3 9a2 2 0 012-2h2.4a1 1 0 00.8-.4l1.1-1.4a1 1 0 01.8-.4h3.8a1 1 0 01.8.4l1.1 1.4a1 1 0 00.8.4H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/><circle cx="12" cy="13" r="3.2"/></svg>
+                </button>
+              </div>
+
+              <button type="button" id="profilePrimeEmblem" class="profile-prime-emblem tier-0" aria-label="Prime Level ও বিস্তারিত দেখুন" title="Prime Level ও বিস্তারিত দেখুন">
+                <span class="prime-emblem-crest" id="profilePrimeEmblemCrest" aria-hidden="true"></span>
+                <span class="prime-emblem-copy">
+                  <strong id="profilePrimeEmblemTitle">Prime 0</strong>
+                  <span id="profilePrimeEmblemSub">Standard</span>
+                </span>
+                <span class="prime-emblem-chevron" aria-hidden="true">&#10095;</span>
               </button>
             </div>
 
@@ -656,6 +669,17 @@
                   <span>Change Password</span>
                 </button>
               </div>
+            </div>
+
+            <div id="profileAccountStatus" class="profile-status-strip is-active" role="status" aria-live="polite">
+              <div class="profile-status-main">
+                <span class="profile-status-icon" id="profileStatusIcon" aria-hidden="true"></span>
+                <div class="profile-status-copy">
+                  <strong id="profileStatusLabel">Account Active</strong>
+                  <span id="profileStatusDesc">সব টুর্নামেন্ট, ম্যাচ ও ওয়ালেট ফিচার ব্যবহারের জন্য প্রস্তুত।</span>
+                </div>
+              </div>
+              <button type="button" id="profileStatusActionBtn" class="profile-status-action hidden">Fix Now</button>
             </div>
           </div>
         </div>
@@ -911,7 +935,11 @@
       <!-- Dedicated Ludo Top Bar: ONLY Profile + Balance (৳) -->
       <header class="ludo-topbar">
         <div id="ludoTopProfile" class="ludo-top-profile">
-          <div id="ludoTopAvatar" class="ludo-top-avatar">B</div>
+          <div class="avatar-prime-wrap is-ludo-top">
+            <div id="ludoTopAvatar" class="ludo-top-avatar">B</div>
+            <span id="ludoTopPrime10Frame" class="prime10-avatar-frame is-global is-ludo hidden" aria-hidden="true"></span>
+            <span id="ludoTopPrimeBadge" class="prime-corner-badge is-xs hidden" aria-hidden="true"></span>
+          </div>
           <div class="ludo-top-user-meta">
             <strong id="ludoTopName" class="ludo-top-name">Player</strong>
           </div>
@@ -1177,6 +1205,20 @@
     <!-- ==================== VIEW: PRIVACY POLICY (FULL SCREEN) ==================== -->
     <section id="view-privacy" class="view-section pp-fullpage-view" data-i18n-skip="true">
       <div id="privacyPageHost" class="pp-fullpage-shell"></div>
+    </section>
+
+    <!-- ==================== VIEW: PRIME LEVEL & VIP TIERS (FULL SCREEN) ==================== -->
+    <section id="view-prime" class="view-section prime-fullpage-view" data-i18n-skip="true">
+      <div class="prime-fullpage-shell">
+        <div class="prime-fullpage-topbar">
+          <button type="button" id="primeBackBtn" class="icon-btn back-btn" aria-label="ফিরে যান">&#10094;</button>
+          <div class="prime-fullpage-title-wrap">
+            <h2 class="prime-fullpage-title">Prime Level &amp; VIP Tiers</h2>
+            <p class="prime-fullpage-sub">VIP স্ট্যাটাস, প্রিভিলেজ ও মাইলস্টোন গিফট</p>
+          </div>
+        </div>
+        <div id="primePageHost" class="prime-fullpage-host"></div>
+      </div>
     </section>
 
     <!-- ==================== VIEW: ADMIN PANEL ==================== -->

@@ -67,8 +67,8 @@ import {
   initLudoModule
 } from "./ludo.js";
 
-// Initialize Firebase with classic XHR long-polling (useFetchStreams: false) + memoryLocalCache
-// Prevents 10s WebChannel/fetch-stream timeouts behind mobile ISPs/proxies and eliminates IndexedDB target-ID collisions
+// Initialize Firebase with auto-detected long-polling + memoryLocalCache
+// Uses fast native HTTP/2 streaming when supported and falls back to long-polling only on restrictive networks/proxies
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const fsDbId = firebaseConfig.firestoreDatabaseId || undefined;
@@ -77,8 +77,7 @@ try {
   db = initializeFirestore(
     app,
     {
-      experimentalForceLongPolling: true,
-      useFetchStreams: false,
+      experimentalAutoDetectLongPolling: true,
       localCache: memoryLocalCache()
     },
     fsDbId
@@ -112,6 +111,7 @@ async function getDocWithFallback(docRef, retries = 3) {
       } catch {
         // Ignore cache miss
       }
+      if (typeof navigator !== "undefined" && navigator.onLine === false) break;
       if (i < retries - 1) {
         await sleepMs(750 * (i + 1));
       }
@@ -120,24 +120,21 @@ async function getDocWithFallback(docRef, retries = 3) {
   throw lastErr;
 }
 
-// Validate Firestore connection on startup with single clean retry if initial stream stalls
-async function testFirestoreConnection(attempt = 0) {
+// Validate Firestore connection only if initial live listeners have not connected within 4.5s
+let fsStartupConnected = false;
+async function testFirestoreConnection() {
+  if (fsStartupConnected) return;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
   try {
     await getDocFromServer(doc(db, "app_config", "public"));
+    fsStartupConnected = true;
   } catch (err) {
-    if (isOfflineFirestoreErr(err)) {
-      if (attempt < 1 && (typeof navigator === "undefined" || navigator.onLine !== false)) {
-        await sleepMs(1500);
-        return testFirestoreConnection(attempt + 1);
-      }
-      if (typeof navigator === "undefined" || navigator.onLine !== false) {
-        console.warn("Firestore connection delayed on startup; operating with cache until connected.");
-      }
+    if (isOfflineFirestoreErr(err) && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+      console.warn("Firestore connection delayed on startup; operating with cache until connected.");
     }
   }
 }
-testFirestoreConnection();
+setTimeout(testFirestoreConnection, 4500);
 
 let targetCollisionRecoveryTimer = null;
 
@@ -533,6 +530,8 @@ const state = {
   rulesReturnView: "profile",
   privacyReturnView: "home",
   chatReturnView: "home",
+  primeReturnView: "profile",
+  primeTab: "overview",
   selectedMatchId: "",
   matchDetailsReturnView: "matches",
   activeCategory: null,
@@ -567,6 +566,10 @@ const state = {
   liveFeed: [],
   myRegistrations: {},
   questClaims: {},
+  airdropClaims: {},
+  selectedAirdropId: "",
+  airdropOpeningId: "",
+  airdropLastWon: null,
   referralEvents: [],
   roomCache: {},
   deposits: [],
@@ -744,12 +747,12 @@ const FRIENDLY_ERROR_MAP = {
     en: "This link is invalid or has already been used."
   },
   "permission-denied": {
-    bn: "এই কাজটি করার অনুমতি নেই অথবা আপনার লগইন সেশন যাচাই হয়নি।",
-    en: "Permission denied. Please ensure you are logged into the right account."
+    bn: "এই মুহূর্তে অ্যাকাউন্টটি দিয়ে কাজটি সম্পন্ন করা যায়নি। অনুগ্রহ করে প্রোফাইল স্ট্যাটাস যাচাই করুন, আবার লগইন করুন অথবা সাপোর্টে যোগাযোগ করুন।",
+    en: "This action could not be completed with your current account status or session. Please verify your profile, log in again, or contact support."
   },
   "firestore/permission-denied": {
-    bn: "এই কাজটি করার অনুমতি নেই অথবা আপনার লগইন সেশন যাচাই হয়নি।",
-    en: "Permission denied. Please ensure you are logged into the right account."
+    bn: "এই মুহূর্তে অ্যাকাউন্টটি দিয়ে কাজটি সম্পন্ন করা যায়নি। অনুগ্রহ করে প্রোফাইল স্ট্যাটাস যাচাই করুন, আবার লগইন করুন অথবা সাপোর্টে যোগাযোগ করুন।",
+    en: "This action could not be completed with your current account status or session. Please verify your profile, log in again, or contact support."
   },
   "unavailable": {
     bn: "সার্ভারের সাথে সংযোগ পাওয়া যাচ্ছে না। ইন্টারনেট চেক করে একটু পর আবার চেষ্টা করুন।",
@@ -1273,6 +1276,7 @@ const ADMIN_PERMISSION_GROUPS = [
       { key: "settings", icon: "⚙️", label: "সেটিংস ও প্রোমো", desc: "অ্যাপ লোগো, রেফার, ডেইলি বোনাস, স্পিন ও প্রোমো" },
       { key: "community_chat", icon: "💬", label: "কমিউনিটি চ্যাট", desc: "চ্যাট পোল তৈরি, লোগো ও মেসেজ নিয়ন্ত্রণ" },
       { key: "quests", icon: "🎯", label: "মিশন ও টাস্ক", desc: "ডেইলি ও সাপ্তাহিক মিশন নিয়ন্ত্রণ" },
+      { key: "prime_level", icon: "👑", label: "প্রাইম লেভেল", desc: "এয়ারড্রপ, বোনাস রেঞ্জ ও লেভেল কন্ট্রোল" },
       { key: "faqs", icon: "❓", label: "প্রশ্ন ও উত্তর (FAQ)", desc: "হোম FAQ প্রশ্নোত্তর যোগ ও এডিট" },
       { key: "guides", icon: "📘", label: "FULL GUIDE", desc: "টিউটোরিয়াল ও গাইড ম্যানেজমেন্ট" },
       { key: "support", icon: "🎧", label: "Support ও সোশ্যাল", desc: "অফিসিয়াল সাপোর্ট চ্যানেল ও লিংক" },
@@ -1345,6 +1349,7 @@ const ADMIN_PAGE_PERMISSION_MAP = {
   community_chat: "community_chat",
   quests: "quests",
   quest_add: "quests",
+  prime_level: "prime_level",
   faqs: "faqs",
   faq_add: "faqs",
   guides: "guides",
@@ -1905,6 +1910,10 @@ const VIEW_SEO_META = {
   ludo: {
     title: "Ludo Game – 1v1 Cash Match | BooyahDesk",
     desc: "রিয়েল-টাইম 1v1 লুডু ম্যাচ খেলুন এবং সরাসরি Winning Balance-এ টাকা জিতুন।"
+  },
+  prime: {
+    title: "Prime Level & VIP Tiers | BooyahDesk",
+    desc: "BooyahDesk Prime লেভেল, VIP প্রিভিলেজ, গিফট মাইলস্টোন এবং সব টিয়ার রোডম্যাপ দেখুন।"
   },
   admin: {
     title: "অ্যাডমিন কন্ট্রোল প্যানেল | BooyahDesk",
@@ -2479,6 +2488,7 @@ function attachPublicListeners() {
   const uConfig = onSnapshot(
     doc(db, "app_config", "public"),
     (snap) => {
+      fsStartupConnected = true;
       if (snap.exists()) {
         const raw = snap.data();
         state.appConfig = {
@@ -2542,6 +2552,7 @@ function attachPublicListeners() {
       renderRulesView();
       renderPrivacyPolicyView();
       renderLudoView();
+      if (state.activeView === "prime") renderPrimeView();
       renderAdminView(false);
       maybeShowAnnouncementPopup();
     },
@@ -2870,6 +2881,9 @@ async function ensureUserProfile(user, extraMeta = null, pendingRefCode = "") {
         totalWins: 0,
         matchesPlayed: 0,
         totalEarned: 0,
+        lifetime_spent: 0,
+        prime_level: 0,
+        prime_updated_at: Date.now(),
         referralCode,
         referredBy: "",
         referralCount: 0,
@@ -2899,7 +2913,8 @@ async function ensureUserProfile(user, extraMeta = null, pendingRefCode = "") {
         monthlyKey: getCurrentMonthKey(),
         monthlyEarned: 0,
         monthlyWins: 0,
-        monthlyMatches: 0
+        monthlyMatches: 0,
+        prime_level: 0
       });
 
       state.user = auth.currentUser || user;
@@ -2963,6 +2978,10 @@ function detachUserListeners() {
   state.profile = null;
   state.myRegistrations = {};
   state.questClaims = {};
+  state.airdropClaims = {};
+  state.selectedAirdropId = "";
+  state.airdropOpeningId = "";
+  state.airdropLastWon = null;
   state.referralEvents = [];
   state.roomCache = {};
   state.deposits = [];
@@ -3089,6 +3108,22 @@ function attachUserListeners(user) {
       renderHomeQuests();
     },
     (err) => handleFirestoreError(err, "list", "quest_claims")
+  );
+
+  // User Prime Airdrop claims (1-time claim per drop)
+  const uAirdrops = onSnapshot(
+    query(collection(db, "airdrop_claims"), where("uid", "==", user.uid)),
+    (snap) => {
+      const aMap = {};
+      snap.docs.forEach((d) => {
+        const data = d.data();
+        if (data?.dropId) aMap[data.dropId] = { id: d.id, ...data };
+      });
+      state.airdropClaims = aMap;
+      if (state.activeView === "prime") renderPrimeView();
+      renderHomeQuests();
+    },
+    (err) => handleFirestoreError(err, "list", "airdrop_claims")
   );
 
   // User deposits
@@ -3232,7 +3267,7 @@ function attachUserListeners(user) {
     (err) => handleFirestoreError(err, "list", "topup_orders")
   );
 
-  state.userUnsubs.push(uProf, uReg, uQuests, uDep, uWd, uTx, uNotifPersonal, uNotifAll, uTopups);
+  state.userUnsubs.push(uProf, uReg, uQuests, uAirdrops, uDep, uWd, uTx, uNotifPersonal, uNotifAll, uTopups);
 
   // Real-time Admin Role & Root Revocation Listeners (for all verified email accounts)
   const userEmailKey = normalizeAdminEmailKey(user.email || "");
@@ -5383,12 +5418,16 @@ function renderHomeQuests() {
   if (!grid) return;
 
   const filtered = quests.filter((q) => state.questFilter === "all" || q.cycle === state.questFilter);
-  if (!filtered.length) {
+  const missionDrops = getPublishedPrimeAirdrops().filter(
+    (d) => d.active !== false && d.mode === "mission" && (state.questFilter === "all" || d.missionCycle === state.questFilter)
+  );
+
+  if (!filtered.length && !missionDrops.length) {
     grid.innerHTML = `<div class="empty-state">এই ফিল্টারে কোনো মিশন নেই।</div>`;
     return;
   }
 
-  grid.innerHTML = filtered
+  const questCardsHtml = filtered
     .map((q) => {
       const prog = state.user ? computeQuestProgress(q) : { current: 0, target: Math.max(1, Number(q.target || 1)), pct: 0, claimed: false, ready: false };
       const cycleLabel = q.cycle === "weekly" ? "সাপ্তাহিক" : "ডেইলি";
@@ -5425,6 +5464,61 @@ function renderHomeQuests() {
       </article>`;
     })
     .join("");
+
+  const dropMissionCardsHtml = missionDrops
+    .map((d) => {
+      const mProg = state.user
+        ? computeQuestProgress({ id: d.id, type: d.missionType || "matches_played", target: d.missionTarget || 1, cycle: d.missionCycle || "daily" })
+        : { current: 0, target: Math.max(1, Number(d.missionTarget || 1)), pct: 0, ready: false };
+      const claimed = Boolean(state.airdropClaims?.[d.id]);
+      const unlocked = Boolean(state.user && (claimed || mProg.current >= mProg.target));
+      const cycleLabel = d.missionCycle === "weekly" ? "সাপ্তাহিক" : "ডেইলি";
+      const isDeposit = d.missionType === "deposit_amount";
+      const curLabel = isDeposit ? `৳${Math.min(mProg.current, mProg.target)}` : `${Math.min(mProg.current, mProg.target)}`;
+      const tgtLabel = isDeposit ? `৳${mProg.target}` : `${mProg.target}`;
+      const badgeTxt = String(d.levelLabel || "AIRDROP").trim();
+      let actionHtml = "";
+      if (!state.user) {
+        actionHtml = `<button type="button" class="btn btn-outline btn-xs" data-open-auth="login">লগইন করুন</button>`;
+      } else if (claimed) {
+        actionHtml = `<span class="status-label status-approved">ড্রপ নেওয়া হয়েছে ✓</span>`;
+      } else if (unlocked) {
+        actionHtml = `<button type="button" class="btn btn-primary btn-xs" data-open-airdrop-gift="${esc(d.id)}">Gifts-এ ড্রপ দেখুন →</button>`;
+      } else {
+        actionHtml = `<span class="row-sub tabular">${curLabel}/${tgtLabel} · Gifts-এ আনলক হবে</span>`;
+      }
+
+      return `
+      <article class="quest-card quest-airdrop-card ${unlocked && !claimed ? "ready" : ""}">
+        <div class="quest-card-top">
+          <div>
+            <span class="quest-cycle-tag airdrop-tag">${cycleLabel} · AIRDROP</span>
+            <h3 class="row-title">${esc(d.missionTitle || d.title)}</h3>
+            <p class="row-sub">পুরস্কার: <strong>${esc(d.title)}</strong> (${esc(badgeTxt)}) · ৳${d.minBonus}–৳${d.maxBonus}</p>
+          </div>
+          <div class="quest-airdrop-prize" title="${esc(d.title)}">
+            <img src="./assets/aistudio/airdrop_crate_transparent.png" alt="Airdrop" />
+            <span>${esc(badgeTxt)}</span>
+          </div>
+        </div>
+        <div class="quest-progress-row">
+          <div class="quest-progress-bar">
+            <div class="quest-progress-fill airdrop-fill" style="width:${claimed ? 100 : mProg.pct}%"></div>
+          </div>
+          ${actionHtml}
+        </div>
+      </article>`;
+    })
+    .join("");
+
+  grid.innerHTML = questCardsHtml + dropMissionCardsHtml;
+
+  grid.querySelectorAll("[data-open-airdrop-gift]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedAirdropId = String(btn.dataset.openAirdropGift || "");
+      openPrimePage("gifts");
+    });
+  });
 }
 
 async function claimQuestReward(questId) {
@@ -6009,6 +6103,8 @@ function buildSlotPlayerEntries(match, slotNum, { isMySlot = false, myReg = null
   );
   const finalIgns = resolvedIgns.length ? resolvedIgns : [resolvedName];
 
+  const ownerPrimeLevel = resolveUserPrimeLevel(src.prime_level !== undefined ? src : rawProf);
+  const ownerBadgeEquipped = (src.primeBadgeEquipped !== undefined ? src.primeBadgeEquipped : rawProf?.primeBadgeEquipped) !== false;
   const entries = finalIgns.map((ign, idx) => ({
     uid: resolvedUid,
     name: resolvedName,
@@ -6016,6 +6112,8 @@ function buildSlotPlayerEntries(match, slotNum, { isMySlot = false, myReg = null
     numericId,
     photoURL: ownerPhoto,
     avatarId: ownerAvatarId,
+    primeLevel: ownerPrimeLevel,
+    primeBadgeEquipped: ownerBadgeEquipped,
     ign,
     roleLabel: modeCount === 1 ? "Free Fire ID Name" : `Player ${idx + 1}`,
     isWaiting: false,
@@ -6057,9 +6155,16 @@ function renderSlotPlayerRowHtml(entry) {
     avatarId: entry.avatarId || "initial"
   };
   const idText = entry.numericId ? `ID: #${entry.numericId}` : "";
+  const pLvl = resolveUserPrimeLevel(entry.uid ? (state.publicProfileCache?.[entry.uid] || entry) : (entry.primeLevel ?? entry));
+  const isPrimeGold = pLvl >= 8;
+  const p10FrameHtml = renderPrime10FrameHtml(entry.uid ? { ...entry, prime_level: pLvl } : pLvl, "is-global");
   return `
-    <div class="md-slot-player-row${entry.isSelf ? " self" : ""}">
-      <div class="md-subplayer-avatar">${buildAvatarInnerHtml(avatarObj)}</div>
+    <div class="md-slot-player-row${entry.isSelf ? " self" : ""}${isPrimeGold ? " is-prime-gold" : ""}">
+      <div class="avatar-prime-wrap${p10FrameHtml ? " has-prime10-frame" : ""}">
+        <div class="md-subplayer-avatar">${buildAvatarInnerHtml(avatarObj)}</div>
+        ${p10FrameHtml}
+        ${renderPrimeCornerBadgeHtml(entry, "xs")}
+      </div>
       <div class="md-subplayer-meta">
         <span class="md-subplayer-role">${esc(entry.roleLabel || "Player")}</span>
         <span class="md-subplayer-ign">${esc(entry.ign)}</span>
@@ -6574,6 +6679,7 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
   );
 
   let slotSelectionSectionHtml = "";
+  const takenSlotCount = max - openEmptySlots.length;
   if (lockedSlot) {
     slotSelectionSectionHtml = `
       <div class="md-slot-locked-banner">
@@ -6584,11 +6690,19 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
     let slotTiles = "";
     for (let i = 1; i <= max; i++) {
       const taken = isSlotTaken(i);
-      slotTiles += `<button type="button" class="slot-tile ${taken ? "taken" : ""}" ${taken ? "disabled" : ""} data-pick-slot="${i}">#${i}</button>`;
+      slotTiles += `<button type="button" class="slot-tile ${taken ? "taken" : ""}" ${taken ? "disabled" : ""} aria-pressed="false" aria-label="Slot #${i} ${taken ? "occupied" : "available"}" data-pick-slot="${i}"><span>#${i}</span><span class="slot-tile-sub">${taken ? "বুকড" : "ফাঁকা"}</span></button>`;
     }
     slotSelectionSectionHtml = `
-      <p class="form-group"><label>খালি স্লট সিলেক্ট করুন:</label></p>
-      <div class="slot-grid" id="joinSlotGrid">${slotTiles}</div>`;
+      <div class="join-slot-header">
+        <label>খালি স্লট সিলেক্ট করুন:</label>
+        <div class="join-slot-legend" aria-hidden="true">
+          <span class="join-legend-item"><span class="join-legend-swatch is-open"></span>ফাঁকা (${openEmptySlots.length})</span>
+          <span class="join-legend-item"><span class="join-legend-swatch is-taken"></span>বুকড (${takenSlotCount})</span>
+          <span class="join-legend-item"><span class="join-legend-swatch is-selected"></span>নির্বাচিত</span>
+        </div>
+      </div>
+      <div class="slot-grid" id="joinSlotGrid">${slotTiles}</div>
+      <p id="joinSlotFeedback" class="join-slot-feedback" aria-live="polite">যেকোনো একটি ফাঁকা স্লটে ট্যাপ করুন।</p>`;
   }
 
   const randomModeSwitchHtml = isRandomTeam
@@ -6628,8 +6742,9 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
           : "";
       html += `
         <div class="form-group">
-          <label>প্লেয়ার ${p} Free Fire আইডির নাম (IGN)</label>
-          <input class="join-ign-input" type="text" required value="${esc(val)}" placeholder="প্লেয়ার ${p}-এর Free Fire ID নাম লিখুন" />
+          <label for="joinIgnInput_${p}">প্লেয়ার ${p} Free Fire আইডির নাম (IGN)</label>
+          <input id="joinIgnInput_${p}" class="join-ign-input" data-player-index="${p}" type="text" maxlength="40" autocomplete="off" value="${esc(val)}" placeholder="প্লেয়ার ${p}-এর Free Fire ID নাম লিখুন" />
+          <p class="join-field-error hidden" id="joinIgnErr_${p}" aria-live="polite"></p>
         </div>`;
     }
     return html;
@@ -6639,13 +6754,25 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
 
   document.getElementById("joinModalTitle").textContent = `জয়েন: ${match.title}`;
   document.getElementById("joinModalBody").innerHTML = `
+    <div id="joinActionAlert" class="join-action-alert hidden" role="alert" aria-live="assertive"></div>
     <p class="card-desc">এন্ট্রি ফি: <strong id="joinEntryFeeDisplay">${isFreeInitial ? '<span style="color:#10b981;">FREE</span>' : `৳${initialActiveFee}`}</strong> · আপনার মোট ব্যালেন্স: <strong>৳${totalBal}</strong> (${esc(match.gameMode || "Solo")})</p>
-    <p id="joinInsufficientHint" class="hint-text${isInsufficientInitial ? "" : " hidden"}" style="color:#f87171;">পর্যাপ্ত ব্যালেন্স নেই! দয়া করে আগে ওয়ালেটে ডিপোজিট করুন।</p>
+    <div id="joinInsufficientHint" class="join-action-alert is-warning${isInsufficientInitial ? "" : " hidden"}">
+      <div class="join-action-alert-head">
+        <span class="join-action-alert-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/></svg></span>
+        <div class="join-action-alert-copy">
+          <strong>পর্যাপ্ত ব্যালেন্স নেই</strong>
+          <p id="joinInsufficientDesc">এই ম্যাচে জয়েন করতে আরও ৳${Math.max(0, initialActiveFee - totalBal)} প্রয়োজন।</p>
+        </div>
+      </div>
+      <div class="join-action-alert-btns">
+        <button type="button" id="joinDepositNowBtn" class="btn btn-primary btn-xs">Fix Now · ডিপোজিট করুন</button>
+      </div>
+    </div>
     ${randomModeSwitchHtml}
     <div id="joinSlotSection" class="${isRandomTeam && currentSubMode === "solo" ? "hidden" : ""}">
       ${slotSelectionSectionHtml}
     </div>
-    <form id="confirmJoinForm" class="stack-form">
+    <form id="confirmJoinForm" class="stack-form" novalidate>
       <input type="hidden" id="selectedSlotVal" value="${lockedSlot ? String(lockedSlot) : ""}" />
       <div id="joinSquadToolbar" class="${initialPlayerCount > 1 ? "" : "hidden"}" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
         <label id="joinSquadToolbarLabel" style="font-size:12.5px;font-weight:600;color:var(--text-secondary);">প্লেয়ার তালিকা (${initialPlayerCount} জন)</label>
@@ -6659,6 +6786,96 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
   `;
 
   openModal("joinMatchModal");
+
+  const renderJoinAlert = ({ tone = "error", title = "", message = "", actions = [] }) => {
+    const alertEl = document.getElementById("joinActionAlert");
+    if (!alertEl) return;
+    if (!title && !message) {
+      alertEl.classList.add("hidden");
+      alertEl.innerHTML = "";
+      return;
+    }
+    const iconSvg =
+      tone === "warning"
+        ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/></svg>`
+        : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`;
+    alertEl.className = `join-action-alert${tone === "warning" ? " is-warning" : ""}`;
+    alertEl.innerHTML = `
+      <div class="join-action-alert-head">
+        <span class="join-action-alert-icon" aria-hidden="true">${iconSvg}</span>
+        <div class="join-action-alert-copy">
+          <strong>${esc(title)}</strong>
+          <p>${esc(message)}</p>
+        </div>
+      </div>
+      ${
+        actions.length
+          ? `<div class="join-action-alert-btns">${actions
+              .map(
+                (a, idx) =>
+                  `<button type="button" class="btn ${a.cls || "btn-outline"} btn-xs" data-join-alert-action="${idx}">${esc(a.label)}</button>`
+              )
+              .join("")}</div>`
+          : ""
+      }`;
+    alertEl.querySelectorAll("[data-join-alert-action]").forEach((btn) => {
+      const idx = Number(btn.dataset.joinAlertAction);
+      btn.addEventListener("click", () => actions[idx]?.onClick?.());
+    });
+    alertEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  };
+
+  document.getElementById("joinDepositNowBtn")?.addEventListener("click", () => {
+    closeModal("joinMatchModal");
+    navigateTo("wallet");
+  });
+
+  const validateIgnInput = (inputEl, showIfEmpty = true) => {
+    if (!inputEl) return true;
+    const pIdx = Number(inputEl.dataset.playerIndex || 1);
+    const errEl = document.getElementById(`joinIgnErr_${pIdx}`);
+    const val = inputEl.value.trim();
+    let msg = "";
+    if (!val && showIfEmpty) {
+      msg = `প্লেয়ার ${pIdx}-এর Free Fire নাম (IGN) দেওয়া বাধ্যতামূলক।`;
+    } else if (val && val.length < 2) {
+      msg = `প্লেয়ার ${pIdx}-এর নাম কমপক্ষে ২ অক্ষরের হতে হবে।`;
+    }
+    if (msg) {
+      inputEl.classList.add("is-invalid");
+      inputEl.classList.remove("is-valid");
+      inputEl.setAttribute("aria-invalid", "true");
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.classList.remove("hidden");
+      }
+      return false;
+    }
+    inputEl.classList.remove("is-invalid");
+    inputEl.removeAttribute("aria-invalid");
+    if (val.length >= 2) {
+      inputEl.classList.add("is-valid");
+    } else {
+      inputEl.classList.remove("is-valid");
+    }
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+    return true;
+  };
+
+  const bindJoinInputValidation = () => {
+    document.querySelectorAll("#joinPlayerInputsWrap .join-ign-input").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        validateIgnInput(inp, true);
+        renderJoinAlert({});
+      });
+      inp.addEventListener("blur", () => validateIgnInput(inp, true));
+      if (inp.value.trim().length >= 2) validateIgnInput(inp, false);
+    });
+  };
+  bindJoinInputValidation();
 
   const syncJoinTeamModeUI = () => {
     if (!isRandomTeam) return;
@@ -6691,6 +6908,10 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
     }
 
     document.getElementById("joinInsufficientHint")?.classList.toggle("hidden", !insufficient);
+    const insDesc = document.getElementById("joinInsufficientDesc");
+    if (insDesc) {
+      insDesc.textContent = `এই ম্যাচে জয়েন করতে আরও ৳${Math.max(0, activeFee - totalBal)} প্রয়োজন।`;
+    }
 
     const confirmBtn = document.getElementById("joinConfirmBtn");
     if (confirmBtn) {
@@ -6712,7 +6933,9 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
     const inputsWrap = document.getElementById("joinPlayerInputsWrap");
     if (inputsWrap) {
       inputsWrap.innerHTML = buildPlayerInputsHtml(targetCount, prevValues);
+      bindJoinInputValidation();
     }
+    renderJoinAlert({});
   };
 
   if (isRandomTeam && currentSubMode === "solo") {
@@ -6749,40 +6972,81 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
         if (m && m.ign) ignEls[idx].value = m.ign;
       }
     }
+    document.querySelectorAll("#joinPlayerInputsWrap .join-ign-input").forEach((inp) => validateIgnInput(inp, false));
     showToast("স্থায়ী স্কোয়াড তথ্য Auto-Fill হয়েছে!", "success");
   });
 
   document.getElementById("joinSlotGrid")?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-pick-slot]");
     if (!btn || btn.disabled) return;
-    document.querySelectorAll("#joinSlotGrid .slot-tile").forEach((t) => t.classList.remove("selected"));
+    document.querySelectorAll("#joinSlotGrid .slot-tile").forEach((tile) => {
+      tile.classList.remove("selected");
+      tile.setAttribute("aria-pressed", "false");
+      const sub = tile.querySelector(".slot-tile-sub");
+      if (sub && !tile.classList.contains("taken")) sub.textContent = "ফাঁকা";
+    });
     btn.classList.add("selected");
+    btn.setAttribute("aria-pressed", "true");
+    const selSub = btn.querySelector(".slot-tile-sub");
+    if (selSub) selSub.textContent = "নির্বাচিত";
     document.getElementById("selectedSlotVal").value = btn.dataset.pickSlot;
+    document.getElementById("joinSlotGrid")?.classList.remove("has-error");
+    const slotFb = document.getElementById("joinSlotFeedback");
+    if (slotFb) {
+      slotFb.textContent = `✓ স্লট #${btn.dataset.pickSlot} নির্বাচিত হয়েছে।`;
+      slotFb.className = "join-slot-feedback is-ok";
+    }
+    renderJoinAlert({});
   });
 
   document.getElementById("confirmJoinForm").addEventListener("submit", async (e) => {
     e.preventDefault();
+    renderJoinAlert({});
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const isRandomSoloSubmit = isRandomTeam && currentSubMode === "solo";
     const requiredPlayers = isRandomTeam ? (isRandomSoloSubmit ? 1 : modeCount) : modeCount;
 
     const chosenSlot = isRandomSoloSubmit ? null : lockedSlot || Number(document.getElementById("selectedSlotVal").value);
+    let hasValidationError = false;
     if (!isRandomSoloSubmit && !chosenSlot) {
-      return showToast("একটি খালি স্লট সিলেক্ট করুন।", "warning");
+      hasValidationError = true;
+      const gridEl = document.getElementById("joinSlotGrid");
+      gridEl?.classList.add("has-error");
+      const slotFb = document.getElementById("joinSlotFeedback");
+      if (slotFb) {
+        slotFb.textContent = "দয়া করে প্রথমে একটি ফাঁকা স্লট সিলেক্ট করুন।";
+        slotFb.className = "join-slot-feedback is-error";
+      }
+      gridEl?.scrollIntoView({ behavior: "smooth", block: "center" });
     }
 
-    const ignInputs = [...document.querySelectorAll(".join-ign-input")]
-      .slice(0, requiredPlayers)
-      .map((i) => i.value.trim().slice(0, 40));
-    if (ignInputs.length < requiredPlayers || ignInputs.some((ign) => !ign)) {
-      return showToast("সব প্লেয়ারের Free Fire ID-এর নাম (IGN) দিন।", "warning");
+    const ignEls = [...document.querySelectorAll(".join-ign-input")].slice(0, requiredPlayers);
+    ignEls.forEach((inp) => {
+      if (!validateIgnInput(inp, true)) hasValidationError = true;
+    });
+    if (hasValidationError || ignEls.length < requiredPlayers) {
+      const firstInvalid = ignEls.find((inp) => inp.classList.contains("is-invalid"));
+      if (firstInvalid && (isRandomSoloSubmit || chosenSlot)) {
+        firstInvalid.focus();
+      }
+      renderJoinAlert({
+        tone: "warning",
+        title: "তথ্য সম্পূর্ণ করুন",
+        message: !isRandomSoloSubmit && !chosenSlot
+          ? "স্লট সিলেক্ট করা হয়নি বা প্লেয়ারের নাম অসম্পূর্ণ আছে। লাল চিহ্নিত অংশগুলো ঠিক করে আবার চেষ্টা করুন।"
+          : "সব প্লেয়ারের সঠিক Free Fire নাম (IGN) দিন (কমপক্ষে ২ অক্ষর)।"
+      });
+      return;
     }
+
+    const ignInputs = ignEls.map((i) => i.value.trim().slice(0, 40));
     const players = ignInputs.map((ign) => ({ ign, gameUid: "" }));
     const teamName = ignInputs[0].slice(0, 50);
 
     if (submitBtn) submitBtn.disabled = true;
     try {
-      const assignedSlotNum = await runTransaction(db, async (tx) => {
+      const runJoinTx = async () =>
+        runTransaction(db, async (tx) => {
         const uRef = doc(db, "users", state.user.uid);
         const mRef = doc(db, "matches", match.id);
         const regRef = doc(db, "registrations", `${state.user.uid}_${match.id}`);
@@ -6831,6 +7095,7 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
         const memberName = String(uData.name || uData.ign || teamName || "Player").slice(0, 60);
         const memberHandle = String(uData.username || `player_${uData.numericId || ""}`).replace(/^@+/, "").slice(0, 40);
         const memberNumericId = Number(uData.numericId || 0);
+        const primeUpdate = buildPrimeSpendPatch(uData, feeVal);
         const myMemberObj = {
           uid: state.user.uid,
           numericId: memberNumericId,
@@ -6838,6 +7103,7 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
           username: memberHandle,
           avatarId: String(uData.avatarId || "initial").slice(0, 24),
           photoURL: safePhotoUrl,
+          prime_level: primeUpdate.nextLevel,
           ign: String(ignInputs[0] || "").slice(0, 40)
         };
 
@@ -6932,12 +7198,14 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
         const lData = lSnap.exists() ? lSnap.data() : {};
         const nextMonthlyMatches = (lData.monthlyKey === curMonth ? Number(lData.monthlyMatches || 0) : 0) + 1;
 
-        tx.update(uRef, {
+        const uJoinPatch = {
           depositBalance: depBal,
           winningBalance: winBal,
           matchesPlayed: nextMatchesPlayed,
+          ...primeUpdate.patch,
           updatedAt: serverTimestamp()
-        });
+        };
+        tx.update(uRef, uJoinPatch);
 
         tx.set(
           lRef,
@@ -6950,6 +7218,7 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
             avatarId: uData.avatarId || "initial",
             photoURL: rawPhoto.slice(0, 145000),
             matchesPlayed: nextMatchesPlayed,
+            prime_level: primeUpdate.nextLevel,
             monthlyKey: curMonth,
             monthlyMatches: nextMonthlyMatches
           },
@@ -7002,17 +7271,96 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
           createdAtMs: Date.now(),
           createdAt: serverTimestamp()
         });
-
         return finalSlotNum;
       });
+
+      const prevPrimeLvlForJoin = resolveUserPrimeLevel(state.profile);
+      let assignedSlotNum;
+      try {
+        assignedSlotNum = await runJoinTx();
+      } catch (firstErr) {
+        const errCode = String(firstErr?.code || "").toLowerCase();
+        const errMsg = String(firstErr?.message || "").toLowerCase();
+        const isPermErr = errCode.includes("permission-denied") || errMsg.includes("insufficient permissions") || errMsg.includes("permission denied");
+        if (isPermErr && auth.currentUser) {
+          await auth.currentUser.getIdToken(true).catch(() => {});
+          assignedSlotNum = await runJoinTx();
+        } else {
+          throw firstErr;
+        }
+      }
 
       closeModal("joinMatchModal");
       playUiSound("join");
       showJoinCelebrationOverlay(assignedSlotNum, match.title);
       showToast(`সফলভাবে স্লট #${assignedSlotNum}-এ জয়েন হয়েছে!`, "success");
+      checkAndCelebratePrimeUpgrade(prevPrimeLvlForJoin, state.profile);
       requestNotificationPermissionPrompt(false);
     } catch (err) {
-      showToast(err.message || "জয়েন করতে সমস্যা হয়েছে।", "error");
+      const rawCode = String(err?.code || "").toLowerCase();
+      const rawMsg = String(err?.message || "");
+      const lowerMsg = rawMsg.toLowerCase();
+      const isPerm = rawCode.includes("permission-denied") || lowerMsg.includes("insufficient permissions") || lowerMsg.includes("permission denied");
+      const isOffline = isOfflineFirestoreErr(err);
+      const isBanned = Boolean(state.profile?.banned);
+      const isPhoneIssue = !state.profile?.phoneVerified || !normalizeBdPhoneInput(state.profile?.phone || "").valid;
+      const isBalanceIssue = lowerMsg.includes("ব্যালেন্স নেই") || lowerMsg.includes("balance");
+      const isSlotIssue = lowerMsg.includes("স্লট");
+      const isAlreadyJoined = lowerMsg.includes("ইতিমধ্যে এই ম্যাচে");
+
+      if (isBanned) {
+        renderJoinAlert({
+          tone: "error",
+          title: "অ্যাকাউন্ট স্থগিত (Suspended)",
+          message: "আপনার অ্যাকাউন্টটি বর্তমানে স্থগিত বা ব্যান অবস্থায় রয়েছে, তাই ম্যাচে জয়েন করা যাচ্ছে না। বিস্তারিত জানতে সাপোর্টে যোগাযোগ করুন।",
+          actions: [
+            { label: "Contact Support", cls: "btn-danger", onClick: () => { closeModal("joinMatchModal"); openDirectSupportModal(); } }
+          ]
+        });
+      } else if (isBalanceIssue) {
+        renderJoinAlert({
+          tone: "warning",
+          title: "পর্যাপ্ত ব্যালেন্স নেই",
+          message: "এই ম্যাচে জয়েন করতে আপনার ওয়ালেটে আরও ব্যালেন্স প্রয়োজন। এখনই ডিপোজিট করে আবার চেষ্টা করুন।",
+          actions: [
+            { label: "Fix Now · ডিপোজিট করুন", cls: "btn-primary", onClick: () => { closeModal("joinMatchModal"); navigateTo("wallet"); } }
+          ]
+        });
+      } else if (isPerm) {
+        const detail = isPhoneIssue
+          ? "আপনার অ্যাকাউন্টের মোবাইল নম্বর বা প্রোফাইল তথ্য সঠিকভাবে যাচাই করা নেই। প্রোফাইল ঠিক করে অথবা সাপোর্টে যোগাযোগ করে দ্রুত সমাধান করুন।"
+          : "আপনার অ্যাকাউন্টের সেশন বা ম্যাচ ডেটা সিঙ্কে সাময়িক সমস্যা হয়েছে। একবার আবার লগইন করুন অথবা আমাদের সাপোর্ট টিমকে জানান।";
+        renderJoinAlert({
+          tone: "error",
+          title: "অ্যাকাউন্ট যাচাই প্রয়োজন",
+          message: detail,
+          actions: [
+            { label: "Fix Now · প্রোফাইল দেখুন", cls: "btn-sky", onClick: () => { closeModal("joinMatchModal"); navigateTo("profile"); if (isPhoneIssue) openEditInfoModal("info"); } },
+            { label: "Contact Support", cls: "btn-outline", onClick: () => { closeModal("joinMatchModal"); openDirectSupportModal(); } }
+          ]
+        });
+      } else if (isOffline) {
+        renderJoinAlert({
+          tone: "warning",
+          title: "ইন্টারনেট সংযোগ দুর্বল",
+          message: "সার্ভারের সাথে সংযোগ পাওয়া যায়নি। নেটওয়ার্ক চেক করে কিছুক্ষণ পর আবার চেষ্টা করুন।"
+        });
+      } else if (isSlotIssue || isAlreadyJoined) {
+        renderJoinAlert({
+          tone: "warning",
+          title: isAlreadyJoined ? "ইতিমধ্যেই জয়েন করা আছে" : "স্লটটি আর ফাঁকা নেই",
+          message: rawMsg || "অন্য একটি ফাঁকা স্লট বেছে নিয়ে আবার চেষ্টা করুন।"
+        });
+      } else {
+        renderJoinAlert({
+          tone: "error",
+          title: "জয়েন করা সম্ভব হয়নি",
+          message: formatFriendlyError(err, "ম্যাচে জয়েন করতে সাময়িক সমস্যা হয়েছে। আবার চেষ্টা করুন।", getAppLang()),
+          actions: [
+            { label: "Contact Support", cls: "btn-outline", onClick: () => { closeModal("joinMatchModal"); openDirectSupportModal(); } }
+          ]
+        });
+      }
     } finally {
       if (submitBtn) submitBtn.disabled = false;
     }
@@ -7304,7 +7652,11 @@ function syncUserToLeaderboard(user, profile) {
   const referralCode = String(profile.referralCode || (profile.numericId ? `BD${profile.numericId}` : "")).slice(0, 24);
   const referralCount = Math.max(0, Number(profile.referralCount || 0));
   const referralEarned = Math.max(0, Number(profile.referralEarned || 0));
-  const sig = `${uid}|${name}|${ign}|${username}|${photoURL.length}|${avatarId}|${matchesPlayed}|${referralCode}|${referralCount}|${referralEarned}`;
+  const prime_level = Number.isFinite(Number(profile.prime_level))
+    ? Math.max(0, Math.min(10, Math.floor(Number(profile.prime_level))))
+    : 0;
+  const primeBadgeEquipped = profile.primeBadgeEquipped !== false;
+  const sig = `${uid}|${name}|${ign}|${username}|${photoURL.length}|${avatarId}|${matchesPlayed}|${referralCode}|${referralCount}|${referralEarned}|${prime_level}|${primeBadgeEquipped}`;
   if (sig === _lastLbSyncSig) return;
   _lastLbSyncSig = sig;
   setDoc(
@@ -7320,7 +7672,9 @@ function syncUserToLeaderboard(user, profile) {
       matchesPlayed,
       referralCode,
       referralCount,
-      referralEarned
+      referralEarned,
+      prime_level,
+      primeBadgeEquipped
     },
     { merge: true }
   ).catch(() => {});
@@ -7928,9 +8282,11 @@ function setupWalletForms() {
           winBal -= rem;
         }
 
+        const primeUpdate = buildPrimeSpendPatch(uData, Number(pkg.price || 0));
         tx.update(uRef, {
           depositBalance: depBal,
           winningBalance: winBal,
+          ...primeUpdate.patch,
           updatedAt: serverTimestamp()
         });
 
@@ -8027,9 +8383,11 @@ function setupWalletForms() {
           winBal -= rem;
         }
 
+        const primeUpdate = buildPrimeSpendPatch(uData, Number(prod.price || 0));
         tx.update(uRef, {
           depositBalance: depBal,
           winningBalance: winBal,
+          ...primeUpdate.patch,
           updatedAt: serverTimestamp()
         });
 
@@ -8310,6 +8668,8 @@ function renderLeaderboardView() {
         username: u.username || "",
         photoURL: u.photoURL || "",
         avatarId: u.avatarId || "initial",
+        prime_level: resolveUserPrimeLevel(u),
+        primeBadgeEquipped: u.primeBadgeEquipped !== false,
         earned: Number(u.totalEarned || 0),
         wins: Number(u.totalWins || 0),
         matches: Number(u.matchesPlayed || 0),
@@ -8331,6 +8691,8 @@ function renderLeaderboardView() {
           username: seed.username || base.username || "",
           photoURL: seed.photoURL || base.photoURL || "",
           avatarId: seed.avatarId || base.avatarId || "initial",
+          prime_level: resolveUserPrimeLevel(seed.prime_level !== undefined ? seed : base),
+          primeBadgeEquipped: (seed.primeBadgeEquipped !== undefined ? seed.primeBadgeEquipped : base.primeBadgeEquipped) !== false,
           earned: 0,
           wins: 0,
           matches: Number(seed.matches ?? base.matchesPlayed ?? 0),
@@ -8419,7 +8781,11 @@ function renderLeaderboardView() {
             const displayName = item.ign || item.name || "Player";
             return `
               <div class="lb-podium-col rank-${rank}">
-                <div class="lb-podium-avatar">${buildAvatarInnerHtml(item)}</div>
+                <div class="avatar-prime-wrap is-podium${resolveUserPrimeLevel(item) >= 10 ? " has-prime10-frame" : ""}">
+                  <div class="lb-podium-avatar">${buildAvatarInnerHtml(item)}</div>
+                  ${renderPrime10FrameHtml(item, "is-global")}
+                  ${renderPrimeCornerBadgeHtml(item, "sm")}
+                </div>
                 <p class="lb-podium-name" title="${esc(displayName)}">${esc(displayName)}</p>
                 <p class="lb-podium-amount tabular">${formatLbK(item.earned)}</p>
                 <div class="lb-podium-pedestal">${rank}</div>
@@ -8454,7 +8820,11 @@ function renderLeaderboardView() {
 
     yourRankEl.innerHTML = `
       <div class="lb-your-left">
-        <div class="lb-your-avatar">${buildAvatarInnerHtml(p)}</div>
+        <div class="avatar-prime-wrap${resolveUserPrimeLevel(p) >= 10 ? " has-prime10-frame" : ""}">
+          <div class="lb-your-avatar">${buildAvatarInnerHtml(p)}</div>
+          ${renderPrime10FrameHtml(p, "is-global")}
+          ${renderPrimeCornerBadgeHtml(p, "xs")}
+        </div>
         <div class="lb-your-meta">
           <span class="lb-your-label">Your rank${mode === "monthly" ? " · Monthly" : " · Lifetime"}</span>
           <strong class="lb-your-status tabular">${myIdx >= 0 ? `#${myIdx + 1}` : "Not ranked yet"}</strong>
@@ -8512,7 +8882,11 @@ function renderLeaderboardView() {
           <div class="lb-rank-item ${isMe ? "is-me" : ""}">
             <div class="lb-rank-left">
               <div class="lb-rank-num-box tabular">${rankNum}</div>
-              <div class="lb-rank-avatar">${buildAvatarInnerHtml(u)}</div>
+              <div class="avatar-prime-wrap${resolveUserPrimeLevel(u) >= 10 ? " has-prime10-frame" : ""}">
+                <div class="lb-rank-avatar">${buildAvatarInnerHtml(u)}</div>
+                ${renderPrime10FrameHtml(u, "is-global")}
+                ${renderPrimeCornerBadgeHtml(u, "xs")}
+              </div>
               <div class="lb-rank-info">
                 <p class="lb-rank-name">${esc(displayName)}</p>
                 <p class="lb-rank-handle">${esc(handleTxt)}</p>
@@ -8564,6 +8938,1047 @@ const COVER_PRESET_URLS = [
   "./popup-rules.jpg"
 ];
 
+const DEFAULT_PRIME_TIERS = [
+  { level: 0, name: "Standard", shortName: "STD", min_spend: 0, max_spend: 199, color: "#94a3b8", glow: "rgba(148,163,184,0.28)", perks: ["সব সাধারণ টুর্নামেন্টে জয়েনের সুবিধা", "ডেইলি লাকি স্পিন ও কোয়েস্ট অ্যাক্সেস", "কমিউনিটি চ্যাট ও কাস্টম চ্যালেঞ্জ"] },
+  { level: 1, name: "Bronze", shortName: "P1", min_spend: 200, max_spend: 499, color: "#cd7f32", glow: "rgba(205,127,50,0.42)", perks: ["প্রোফাইলে Prime 1 ব্রোঞ্জ কর্নার ব্যাজ", "লিডারবোর্ড ও চ্যাটে VIP আইডেন্টিটি", "অগ্রাধিকারমূলক সাপোর্ট কিউ"] },
+  { level: 2, name: "Silver", shortName: "P2", min_spend: 500, max_spend: 999, color: "#cbd5e1", glow: "rgba(203,213,225,0.44)", perks: ["Prime 2 সিলভার ক্রেস্ট ও গ্লো বর্ডার", "ম্যাচ লবিতে সিলভার প্লেয়ার হাইলাইট", "ব্রোঞ্জের সব সুবিধা অন্তর্ভুক্ত"] },
+  { level: 3, name: "Gold", shortName: "P3", min_spend: 1000, max_spend: 1999, color: "#f59e0b", glow: "rgba(245,158,11,0.48)", perks: ["Prime 3 গোল্ড ক্রাউনড শিল্ড", "বিশেষ গোল্ডেন অ্যাক্সেন্ট প্রোফাইল ব্যাজ", "সিলভারের সব সুবিধা অন্তর্ভুক্ত"] },
+  { level: 4, name: "Platinum", shortName: "P4", min_spend: 2000, max_spend: 3499, color: "#38bdf8", glow: "rgba(56,189,248,0.5)", perks: ["Prime 4 প্লাটিনাম উইংড ডায়মন্ড", "লবি ও চ্যাটে সায়ান ভিআইপি ফ্রেম", "গোল্ডের সব সুবিধা অন্তর্ভুক্ত"] },
+  { level: 5, name: "Emerald", shortName: "P5", min_spend: 3500, max_spend: 5999, color: "#10b981", glow: "rgba(16,185,129,0.5)", perks: ["Prime 5 এমারেল্ড স্টার ক্রেস্ট", "হাই-র‍্যাংক কমিউনিটি ভিআইপি ট্যাগ", "প্লাটিনামের সব সুবিধা অন্তর্ভুক্ত"] },
+  { level: 6, name: "Sapphire", shortName: "P6", min_spend: 6000, max_spend: 9999, color: "#60a5fa", glow: "rgba(96,165,250,0.52)", perks: ["Prime 6 স্যাফায়ার রয়্যাল জেম", "প্রিমিয়াম ব্লু ক্রেস্ট শাইন", "এমারেল্ডের সব সুবিধা অন্তর্ভুক্ত"] },
+  { level: 7, name: "Ruby", shortName: "P7", min_spend: 10000, max_spend: 16999, color: "#f43f5e", glow: "rgba(244,63,94,0.52)", perks: ["প্রোফাইলের কোণায় Prime কর্নার ব্যাজ আনলক (লেভেল ৭+ · ট্যাপ করে Equip/Unequip)", "Prime 7 রুবি ব্লেজ ক্রেস্ট", "রয়্যাল রেড-রোজ ভিআইপি অরা", "স্যাফায়ারের সব সুবিধা অন্তর্ভুক্ত"] },
+  { level: 8, name: "Amethyst", shortName: "P8", min_spend: 17000, max_spend: 27999, color: "#a78bfa", glow: "rgba(167,139,250,0.54)", perks: ["ম্যাচ স্লটের ভেতরে প্লেয়ার কার্ডে হালকা সোনালী বর্ডার", "Prime 8 অ্যামেথিস্ট হ্যালো ক্রেস্ট", "মিথিক ভায়োলেট ব্যাজ ও গ্লো", "রুবির সব সুবিধা অন্তর্ভুক্ত"] },
+  { level: 9, name: "Master", shortName: "P9", min_spend: 28000, max_spend: 44999, color: "#fb923c", glow: "rgba(251,146,60,0.58)", perks: ["Prime 9 মাস্টার ফ্লেম ক্রাউন", "এলিট গ্র্যান্ডমাস্টার ভিআইপি স্ট্যাটাস", "অ্যামেথিস্টের সব সুবিধা অন্তর্ভুক্ত"] },
+  { level: 10, name: "Legend", shortName: "P10", min_spend: 45000, max_spend: null, color: "#fde047", glow: "rgba(253,224,71,0.65)", perks: ["প্রোফাইলের চারপাশে অ্যানিমেটেড গোল্ডেন ক্রিস্টাল ফ্রেম বর্ডার (সব জায়গায় ও লুডু ম্যাচে সবাই দেখতে পাবে)", "Prime 10 লেজেন্ড সোভেরেইন ক্রাউন", "সর্বোচ্চ অ্যানিমেটেড গোল্ড-প্রিজম ক্রেস্ট", "সব প্রিমিয়াম ভিআইপি সুবিধা আনলকড"] }
+];
+
+const DEFAULT_PRIME_LEVEL_DROPS = {
+  1: { spendRequired: 100, minBonus: 10, maxBonus: 20 },
+  2: { spendRequired: 200, minBonus: 20, maxBonus: 35 },
+  3: { spendRequired: 350, minBonus: 35, maxBonus: 55 },
+  4: { spendRequired: 500, minBonus: 50, maxBonus: 80 },
+  5: { spendRequired: 750, minBonus: 75, maxBonus: 110 },
+  6: { spendRequired: 1000, minBonus: 100, maxBonus: 150 },
+  7: { spendRequired: 1500, minBonus: 150, maxBonus: 220 },
+  8: { spendRequired: 2000, minBonus: 200, maxBonus: 300 },
+  9: { spendRequired: 3000, minBonus: 300, maxBonus: 450 },
+  10: { spendRequired: 4000, minBonus: 450, maxBonus: 650 }
+};
+
+function getPrimeSettings() {
+  const saved = state.appConfig?.primeSettings || {};
+  const levelDrops = {};
+  const levelThresholds = {};
+  let prevMin = 0;
+  for (let lvl = 1; lvl <= 10; lvl++) {
+    const defDrop = DEFAULT_PRIME_LEVEL_DROPS[lvl];
+    const customDrop = saved.levelDrops?.[String(lvl)] || saved.levelDrops?.[lvl] || {};
+    const spendRequired = Math.max(1, Math.round(Number(customDrop.spendRequired ?? defDrop.spendRequired)));
+    const minBonus = Math.max(1, Math.round(Number(customDrop.minBonus ?? defDrop.minBonus)));
+    const maxBonus = Math.max(minBonus, Math.round(Number(customDrop.maxBonus ?? defDrop.maxBonus)));
+    levelDrops[lvl] = { spendRequired, minBonus, maxBonus };
+
+    const defThresh = DEFAULT_PRIME_TIERS[lvl]?.min_spend ?? lvl * 200;
+    const rawThresh = saved.levelThresholds?.[String(lvl)] ?? saved.levelThresholds?.[lvl];
+    const parsedThresh = Number.isFinite(Number(rawThresh)) && Number(rawThresh) > 0 ? Math.round(Number(rawThresh)) : defThresh;
+    const safeThresh = Math.max(prevMin + 1, parsedThresh);
+    levelThresholds[lvl] = safeThresh;
+    prevMin = safeThresh;
+  }
+  return { levelDrops, levelThresholds };
+}
+
+function getPublishedPrimeAirdrops() {
+  const raw = Array.isArray(state.appConfig?.primeAirdrops) ? state.appConfig.primeAirdrops : [];
+  return raw
+    .filter((d) => d && d.id)
+    .map((d) => {
+      const minB = Math.max(1, Math.round(Number(d.minBonus ?? 50)));
+      const maxB = Math.max(minB, Math.round(Number(d.maxBonus ?? minB)));
+      return {
+        id: String(d.id).replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 64),
+        title: String(d.title || "Special Airdrop").slice(0, 60),
+        levelLabel: String(d.levelLabel || (d.mode === "mission" ? "MISSION DROP" : "SPECIAL DROP")).slice(0, 24),
+        spendRequired: Math.max(1, Math.round(Number(d.spendRequired ?? 500))),
+        minBonus: minB,
+        maxBonus: maxB,
+        mode: d.mode === "mission" ? "mission" : "free",
+        missionTitle: String(d.missionTitle || "").slice(0, 80),
+        missionType: ["matches_played", "squad_wins", "kills", "referrals", "deposit_amount"].includes(d.missionType)
+          ? d.missionType
+          : "matches_played",
+        missionTarget: Math.max(1, Math.round(Number(d.missionTarget ?? 1))),
+        missionCycle: d.missionCycle === "weekly" ? "weekly" : "daily",
+        active: d.active !== false,
+        createdAtMs: Number(d.createdAtMs || 0)
+      };
+    })
+    .sort((a, b) => a.createdAtMs - b.createdAtMs);
+}
+
+function buildPrimeAirdropsMap(list) {
+  const map = {};
+  (Array.isArray(list) ? list : []).forEach((d) => {
+    if (!d || !d.id) return;
+    const minB = Math.max(1, Math.round(Number(d.minBonus ?? 1)));
+    const maxB = Math.max(minB, Math.round(Number(d.maxBonus ?? minB)));
+    map[d.id] = {
+      id: d.id,
+      minBonus: minB,
+      maxBonus: maxB,
+      spendRequired: Math.max(1, Math.round(Number(d.spendRequired ?? 1))),
+      active: d.active !== false
+    };
+  });
+  return map;
+}
+
+function getConfiguredPrimeTiers() {
+  const custom = state.appConfig?.primeTiers;
+  const { levelThresholds } = getPrimeSettings();
+  const baseList = Array.isArray(custom) && custom.length >= 2 ? custom : DEFAULT_PRIME_TIERS;
+  return baseList
+    .map((t, i) => {
+      const lvlNum = Number(t.level ?? i);
+      const minSpend = lvlNum <= 0 ? 0 : (levelThresholds[lvlNum] ?? Math.max(0, Number(t.min_spend ?? 0)));
+      const nextMin = lvlNum >= 10 ? null : (levelThresholds[lvlNum + 1] ?? null);
+      const list = Array.isArray(t.perks) && t.perks.length ? t.perks.map(String) : [...(DEFAULT_PRIME_TIERS[i]?.perks || [])];
+      if (lvlNum >= 1 && !list.some((p) => p.includes("এয়ারড্রপ"))) {
+        list.unshift("লেভেল আপ হলে একটি স্পেশাল গোল্ডেন এয়ারড্রপ দেওয়া হবে");
+      }
+      if (lvlNum === 3) {
+        const idx3 = list.findIndex((p) => p.includes("সোনালী বর্ডার"));
+        if (idx3 !== -1) list.splice(idx3, 1);
+      }
+      if (lvlNum === 8 && !list.some((p) => p.includes("সোনালী বর্ডার"))) {
+        list.splice(Math.min(1, list.length), 0, "ম্যাচ স্লটের ভেতরে প্লেয়ার কার্ডে হালকা সোনালী বর্ডার");
+      }
+      if (lvlNum === 7 && !list.some((p) => p.includes("Equip/Unequip"))) {
+        list.unshift("প্রোফাইলের কোণায় Prime কর্নার ব্যাজ আনলক (লেভেল ৭+ · ট্যাপ করে Equip/Unequip)");
+      }
+      if (lvlNum === 10) {
+        const idx10 = list.findIndex((p) => p.includes("ক্রিস্টাল ফ্রেম"));
+        const p10Txt = "প্রোফাইলের চারপাশে অ্যানিমেটেড গোল্ডেন ক্রিস্টাল ফ্রেম বর্ডার (সব জায়গায় ও লুডু ম্যাচে সবাই দেখতে পাবে)";
+        if (idx10 !== -1) list[idx10] = p10Txt;
+        else list.unshift(p10Txt);
+      }
+      return {
+        level: lvlNum,
+        name: String(t.name || DEFAULT_PRIME_TIERS[i]?.name || `Tier ${i}`),
+        shortName: String(t.shortName || (i === 0 ? "STD" : `P${i}`)),
+        min_spend: minSpend,
+        max_spend: nextMin === null ? null : Math.max(minSpend, nextMin - 1),
+        color: String(t.color || DEFAULT_PRIME_TIERS[i]?.color || "#94a3b8"),
+        glow: String(t.glow || DEFAULT_PRIME_TIERS[i]?.glow || "rgba(148,163,184,0.35)"),
+        perks: list
+      };
+    })
+    .sort((a, b) => a.level - b.level);
+}
+
+function calcPrimeLevel(spentRaw) {
+  const spent = Math.max(0, Number(spentRaw || 0));
+  const tiers = getConfiguredPrimeTiers();
+  let matched = 0;
+  for (const t of tiers) {
+    if (spent >= t.min_spend) matched = t.level;
+  }
+  return Math.max(0, Math.min(10, matched));
+}
+
+function getPrimeTierMeta(levelRaw) {
+  const lvl = Math.max(0, Math.min(10, Math.floor(Number(levelRaw || 0))));
+  const tiers = getConfiguredPrimeTiers();
+  return tiers.find((t) => t.level === lvl) || DEFAULT_PRIME_TIERS[lvl] || DEFAULT_PRIME_TIERS[0];
+}
+
+function resolveUserPrimeLevel(source) {
+  if (typeof source === "number") return Math.max(0, Math.min(10, Math.floor(source)));
+  if (!source || typeof source !== "object") return 0;
+  if (Number.isFinite(Number(source.prime_level))) {
+    const storedLvl = Math.max(0, Math.min(10, Math.floor(Number(source.prime_level))));
+    if (Number.isFinite(Number(source.lifetime_spent))) {
+      return Math.max(storedLvl, calcPrimeLevel(Number(source.lifetime_spent)));
+    }
+    return storedLvl;
+  }
+  if (Number.isFinite(Number(source.primeLevel))) {
+    return Math.max(0, Math.min(10, Math.floor(Number(source.primeLevel))));
+  }
+  if (Number.isFinite(Number(source.lifetime_spent))) {
+    return calcPrimeLevel(Number(source.lifetime_spent));
+  }
+  return 0;
+}
+
+function getPrimeProgress(profileObj) {
+  const spent = Math.max(0, Number(profileObj?.lifetime_spent || 0));
+  const tiers = getConfiguredPrimeTiers();
+  const level = Math.max(resolveUserPrimeLevel(profileObj), calcPrimeLevel(spent));
+  const current = getPrimeTierMeta(level);
+  const next = tiers.find((t) => t.level === level + 1) || null;
+  if (!next) {
+    return { spent, level, current, next: null, remaining: 0, pct: 100, isMax: true };
+  }
+  const span = Math.max(1, next.min_spend - current.min_spend);
+  const done = Math.max(0, spent - current.min_spend);
+  const pct = Math.max(0, Math.min(100, Math.round((done / span) * 100)));
+  const remaining = Math.max(0, next.min_spend - spent);
+  return { spent, level, current, next, remaining, pct, isMax: false };
+}
+
+function buildPrimeSpendPatch(uData, spentDeltaRaw) {
+  const delta = Math.max(0, Number(spentDeltaRaw || 0));
+  const prevSpent = Math.max(0, Number(uData?.lifetime_spent || 0));
+  const nextSpent = Math.round((prevSpent + delta) * 100) / 100;
+  const nextLevel = calcPrimeLevel(nextSpent);
+  if (delta <= 0) {
+    return { patch: {}, nextSpent: prevSpent, nextLevel: Math.max(resolveUserPrimeLevel(uData), nextLevel), upgraded: false };
+  }
+  return {
+    patch: {
+      lifetime_spent: nextSpent,
+      prime_level: nextLevel,
+      prime_updated_at: Date.now()
+    },
+    nextSpent,
+    nextLevel,
+    upgraded: nextLevel > resolveUserPrimeLevel(uData)
+  };
+}
+
+function checkAndCelebratePrimeUpgrade(prevLvl, profileAfter) {
+  const nextLvl = resolveUserPrimeLevel(profileAfter);
+  if (nextLvl > Number(prevLvl || 0)) {
+    const meta = getPrimeTierMeta(nextLvl);
+    showToast(`অভিনন্দন! আপনি Prime ${nextLvl} (${meta.name}) লেভেলে আপগ্রেড হয়েছেন!`, "success");
+    playUiSound("join");
+  }
+}
+
+function getPrimeCrestSvg(levelRaw) {
+  const lvl = Math.max(0, Math.min(10, Math.floor(Number(levelRaw || 0))));
+  const gid = `pf_${lvl}`;
+  const isZero = lvl === 0;
+  const hasTopGem = lvl >= 4;
+  const hasAmberCrystal = lvl >= 4;
+  const hasDoubleSpike = lvl >= 7;
+  const hasPrismWings = lvl >= 8;
+  const hasLegendAura = lvl >= 9;
+  const numText = String(lvl);
+  const numSize = lvl >= 10 ? 27 : 34;
+
+  // Palette closely matched to reference crown emblems (1-3 brushed gold, 4-6 molten amber crystal, 7 double-spike prism, 8 radiant white crystal burst, 9-10 mythic evolution)
+  const rimLight = isZero ? "#cbd5e1" : lvl >= 10 ? "#fef9c3" : "#fde68a";
+  const rimMid = isZero ? "#64748b" : lvl === 9 ? "#fb923c" : lvl >= 4 ? "#d97706" : "#d49b52";
+  const rimDark = isZero ? "#1e293b" : "#3a2210";
+  const wingFillA = isZero ? "#334155" : hasAmberCrystal ? "#1a1420" : "#e6b873";
+  const wingFillB = isZero ? "#0f172a" : hasAmberCrystal ? "#0b0910" : "#a87033";
+  const triFillA = isZero ? "#1e293b" : "#242b47";
+  const triFillB = isZero ? "#0f172a" : "#0e1222";
+  const numFillA = isZero ? "#f1f5f9" : "#ffffff";
+  const numFillB = isZero ? "#cbd5e1" : "#fef08a";
+  const numFillC = isZero ? "#94a3b8" : lvl === 9 ? "#fb923c" : "#eab308";
+  const numStroke = isZero ? "#334155" : "#6b3710";
+  const crystalA = lvl === 9 ? "#fdba74" : "#fef08a";
+  const crystalB = lvl === 9 ? "#ea580c" : "#f59e0b";
+  const crystalC = lvl === 9 ? "#7c2d12" : "#92400e";
+
+  const prismBurst = hasPrismWings
+    ? `<g opacity="0.95">
+         <polygon points="10,20 26,37 22,43" fill="url(#${gid}_prism)" stroke="#ffffff" stroke-width="0.7" stroke-linejoin="round"/>
+         <polygon points="70,20 54,37 58,43" fill="url(#${gid}_prism)" stroke="#ffffff" stroke-width="0.7" stroke-linejoin="round"/>
+         <polygon points="18,24 29,39 24,41" fill="rgba(186,230,253,0.9)" stroke="#e0f2fe" stroke-width="0.5"/>
+         <polygon points="62,24 51,39 56,41" fill="rgba(186,230,253,0.9)" stroke="#e0f2fe" stroke-width="0.5"/>
+       </g>`
+    : "";
+
+  const doubleSpikes = hasDoubleSpike
+    ? `<g>
+         <polygon points="18,24 31,42 21,47" fill="url(#${gid}_crystal)" stroke="${rimLight}" stroke-width="0.9" stroke-linejoin="round"/>
+         <polygon points="62,24 49,42 59,47" fill="url(#${gid}_crystal)" stroke="${rimLight}" stroke-width="0.9" stroke-linejoin="round"/>
+         <polygon points="27,32 34,20 35,42" fill="none" stroke="url(#${gid}_prism)" stroke-width="1.6"/>
+         <polygon points="53,32 46,20 45,42" fill="none" stroke="url(#${gid}_prism)" stroke-width="1.6"/>
+       </g>`
+    : "";
+
+  const legendBurst = hasLegendAura
+    ? `<g>
+         <polygon points="4,15 24,33 17,39" fill="${lvl >= 10 ? "url(#" + gid + "_prism)" : "url(#" + gid + "_crystal)"}" stroke="#fef9c3" stroke-width="0.7" stroke-linejoin="round" opacity="0.92"/>
+         <polygon points="76,15 56,33 63,39" fill="${lvl >= 10 ? "url(#" + gid + "_prism)" : "url(#" + gid + "_crystal)"}" stroke="#fef9c3" stroke-width="0.7" stroke-linejoin="round" opacity="0.92"/>
+         <circle cx="40" cy="8.5" r="4.5" fill="${lvl >= 10 ? "#fef08a" : "#fb923c"}" opacity="0.28"/>
+       </g>`
+    : "";
+
+  const amberShards = hasAmberCrystal
+    ? `<g>
+         <polygon points="10,28 28,45 24,52 16,49" fill="url(#${gid}_crystal)" opacity="0.92"/>
+         <polygon points="70,28 52,45 56,52 64,49" fill="url(#${gid}_crystal)" opacity="0.92"/>
+         <polygon points="16,41 29,48 25,54 18,52" fill="#fef08a" opacity="0.88"/>
+         <polygon points="64,41 51,48 55,54 62,52" fill="#fef08a" opacity="0.88"/>
+         <polygon points="28,49 40,56 32,58" fill="#fbbf24" opacity="0.85"/>
+         <polygon points="52,49 40,56 48,58" fill="#fbbf24" opacity="0.85"/>
+       </g>`
+    : `<g>
+         <polygon points="9,27 27,43 24,49 16,47" fill="rgba(255,235,175,0.34)"/>
+         <polygon points="71,27 53,43 56,49 64,47" fill="rgba(255,235,175,0.34)"/>
+       </g>`;
+
+  const topGem = hasTopGem
+    ? `<g>
+         <polygon points="40,1.5 46,9 40,16.5 34,9" fill="url(#${gid}_rim)" stroke="${rimDark}" stroke-width="0.8" stroke-linejoin="round"/>
+         <polygon points="40,3.8 43.8,9 40,14.2 36.2,9" fill="url(#${gid}_gem)"/>
+         <polygon points="40,3.8 42.2,9 40,9" fill="#fef9c3" opacity="0.9"/>
+       </g>`
+    : "";
+
+  const sparks = hasDoubleSpike
+    ? `<g>
+         <circle cx="29" cy="11" r="1.2" fill="#fde047"/>
+         <circle cx="51" cy="13" r="1.1" fill="#fde047"/>
+         <circle cx="13" cy="18" r="0.95" fill="#fb923c"/>
+         <circle cx="67" cy="17" r="1.05" fill="#fef08a"/>
+       </g>`
+    : "";
+
+  return `<svg viewBox="0 0 80 66" fill="none" class="prime-crest-svg prime-crest-lvl-${lvl}" role="img" aria-label="Prime ${lvl}">
+    <defs>
+      <linearGradient id="${gid}_rim" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="${rimLight}"/>
+        <stop offset="48%" stop-color="${rimMid}"/>
+        <stop offset="100%" stop-color="${rimDark}"/>
+      </linearGradient>
+      <linearGradient id="${gid}_wing" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="${wingFillA}"/>
+        <stop offset="100%" stop-color="${wingFillB}"/>
+      </linearGradient>
+      <linearGradient id="${gid}_tri" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="${triFillA}"/>
+        <stop offset="100%" stop-color="${triFillB}"/>
+      </linearGradient>
+      <linearGradient id="${gid}_num" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="${numFillA}"/>
+        <stop offset="52%" stop-color="${numFillB}"/>
+        <stop offset="100%" stop-color="${numFillC}"/>
+      </linearGradient>
+      <linearGradient id="${gid}_crystal" x1="0" y1="1" x2="0" y2="0">
+        <stop offset="0%" stop-color="${crystalA}"/>
+        <stop offset="48%" stop-color="${crystalB}"/>
+        <stop offset="100%" stop-color="${crystalC}"/>
+      </linearGradient>
+      <linearGradient id="${gid}_gem" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#fef08a"/>
+        <stop offset="55%" stop-color="#f97316"/>
+        <stop offset="100%" stop-color="#9a3412"/>
+      </linearGradient>
+      <linearGradient id="${gid}_prism" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#e0f2fe"/>
+        <stop offset="45%" stop-color="#c4b5fd"/>
+        <stop offset="80%" stop-color="#fbcfe8"/>
+        <stop offset="100%" stop-color="#fef08a"/>
+      </linearGradient>
+    </defs>
+    ${legendBurst}
+    ${prismBurst}
+    ${doubleSpikes}
+    <!-- Central dark metallic triangle peak -->
+    <polygon points="40,7 63,49 40,59 17,49" fill="url(#${gid}_rim)" stroke="${rimDark}" stroke-width="1.2" stroke-linejoin="round"/>
+    <polygon points="40,15 56,47 40,54.5 24,47" fill="url(#${gid}_tri)" stroke="${rimLight}" stroke-width="0.9" stroke-linejoin="round"/>
+    <!-- Left & right sharp crown wings -->
+    <polygon points="4,22 30,42 25,53 14,50" fill="url(#${gid}_wing)" stroke="url(#${gid}_rim)" stroke-width="2.1" stroke-linejoin="round"/>
+    <polygon points="76,22 50,42 55,53 66,50" fill="url(#${gid}_wing)" stroke="url(#${gid}_rim)" stroke-width="2.1" stroke-linejoin="round"/>
+    ${amberShards}
+    <!-- Lower beveled obsidian base plates -->
+    <polygon points="15,50 28,50 32.5,58.5 19.5,58.5" fill="#0b0c12" stroke="url(#${gid}_rim)" stroke-width="1.6" stroke-linejoin="round"/>
+    <polygon points="65,50 52,50 47.5,58.5 60.5,58.5" fill="#0b0c12" stroke="url(#${gid}_rim)" stroke-width="1.6" stroke-linejoin="round"/>
+    <polygon points="31.5,52.5 40,59.5 48.5,52.5 40,55.2" fill="url(#${gid}_rim)"/>
+    ${topGem}
+    ${sparks}
+    <!-- Bold beveled Prime numeral -->
+    <text x="40" y="48.5" text-anchor="middle" font-family="Rajdhani, 'Barlow Condensed', 'Oswald', 'Arial Black', sans-serif" font-weight="900" font-size="${numSize}" letter-spacing="${lvl >= 10 ? "-1.5" : "0"}" fill="url(#${gid}_num)" stroke="${numStroke}" stroke-width="3.2" stroke-linejoin="round" paint-order="stroke fill">${numText}</text>
+    <text x="40" y="48.5" text-anchor="middle" font-family="Rajdhani, 'Barlow Condensed', 'Oswald', 'Arial Black', sans-serif" font-weight="900" font-size="${numSize}" letter-spacing="${lvl >= 10 ? "-1.5" : "0"}" fill="url(#${gid}_num)" stroke="${rimLight}" stroke-width="0.65" stroke-linejoin="round" paint-order="stroke fill">${numText}</text>
+  </svg>`;
+}
+
+function isPrimeCornerBadgeVisible(source) {
+  const lvl = resolveUserPrimeLevel(source);
+  if (lvl < 7) return false;
+  if (source && typeof source === "object") {
+    if (source.primeBadgeEquipped === false) return false;
+  }
+  return true;
+}
+
+function renderPrimeCornerBadgeHtml(source, size = "xs") {
+  if (!isPrimeCornerBadgeVisible(source)) return "";
+  const lvl = resolveUserPrimeLevel(source);
+  const meta = getPrimeTierMeta(lvl);
+  return `<span class="prime-corner-badge is-${size} tier-${lvl}" style="--prime-color:${meta.color};--prime-glow:${meta.glow};" title="Prime ${lvl} · ${esc(meta.name)}" aria-label="Prime ${lvl}">${getPrimeCrestSvg(lvl)}</span>`;
+}
+
+let _p10FrameSeq = 0;
+function getPrime10FrameSvg() {
+  const gid = `p10f_${++_p10FrameSeq}`;
+  return `<svg viewBox="0 0 120 120" fill="none" class="prime10-frame-svg" aria-hidden="true">
+    <defs>
+      <linearGradient id="${gid}_gold" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#fff8b8"/>
+        <stop offset="30%" stop-color="#facc15"/>
+        <stop offset="68%" stop-color="#d97706"/>
+        <stop offset="100%" stop-color="#fef08a"/>
+      </linearGradient>
+      <linearGradient id="${gid}_gold_edge" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#ffffff"/>
+        <stop offset="48%" stop-color="#fbbf24"/>
+        <stop offset="100%" stop-color="#92400e"/>
+      </linearGradient>
+      <linearGradient id="${gid}_ice" x1="0" y1="1" x2="1" y2="0">
+        <stop offset="0%" stop-color="#93c5fd"/>
+        <stop offset="42%" stop-color="#e0f2fe"/>
+        <stop offset="80%" stop-color="#ffffff"/>
+        <stop offset="100%" stop-color="#c4b5fd"/>
+      </linearGradient>
+    </defs>
+    <!-- Ornate chamfered golden border -->
+    <rect x="13" y="16" width="94" height="90" rx="18" stroke="url(#${gid}_gold)" stroke-width="5.2" fill="none"/>
+    <rect x="15.5" y="18.5" width="89" height="85" rx="16" stroke="#fff9c4" stroke-width="1" opacity="0.85" fill="none"/>
+    <rect x="10.2" y="13.2" width="99.6" height="95.6" rx="20" stroke="#78350f" stroke-width="1.2" opacity="0.85" fill="none"/>
+    <!-- Top winged crown crest -->
+    <polygon points="22,19 42,10 49,17 28,22" fill="url(#${gid}_gold_edge)" stroke="#451a03" stroke-width="0.9"/>
+    <polygon points="98,19 78,10 71,17 92,22" fill="url(#${gid}_gold_edge)" stroke="#451a03" stroke-width="0.9"/>
+    <polygon points="60,2 68,15 60,23 52,15" fill="url(#${gid}_gold)" stroke="#451a03" stroke-width="1.1"/>
+    <polygon points="60,5 64.5,14 60,19 55.5,14" fill="#fef08a"/>
+    <polygon points="48,17 55,6 57,18" fill="url(#${gid}_ice)" opacity="0.95"/>
+    <polygon points="72,17 65,6 63,18" fill="url(#${gid}_ice)" opacity="0.95"/>
+    <!-- Corner bottom gold bevel tabs -->
+    <polygon points="14,96 29,107 11,105" fill="url(#${gid}_gold)" stroke="#451a03" stroke-width="0.8"/>
+    <polygon points="106,96 91,107 109,105" fill="url(#${gid}_gold)" stroke="#451a03" stroke-width="0.8"/>
+    <polygon points="56,105 60,111 64,105" fill="url(#${gid}_gold_edge)"/>
+    <!-- Radiant bottom-left iridescent crystal spikes -->
+    <g class="prime10-crystal-left">
+      <polygon points="18,101 2,75 24,95" fill="url(#${gid}_ice)" stroke="#ffffff" stroke-width="0.7"/>
+      <polygon points="16,101 10,83 22,97" fill="rgba(186,230,253,0.92)"/>
+      <polygon points="22,103 4,90 27,99" fill="url(#${gid}_ice)" opacity="0.9"/>
+    </g>
+    <!-- Radiant bottom-right iridescent crystal spikes -->
+    <g class="prime10-crystal-right">
+      <polygon points="102,101 118,75 96,95" fill="url(#${gid}_ice)" stroke="#ffffff" stroke-width="0.7"/>
+      <polygon points="104,101 110,83 98,97" fill="rgba(186,230,253,0.92)"/>
+      <polygon points="98,103 116,90 93,99" fill="url(#${gid}_ice)" opacity="0.9"/>
+    </g>
+  </svg>`;
+}
+
+function renderPrime10FrameHtml(source, extraClass = "is-global") {
+  let lvl = resolveUserPrimeLevel(source);
+  if (lvl < 10 && source && typeof source === "object" && source.uid) {
+    const cached = state.publicProfileCache?.[source.uid];
+    if (cached) lvl = Math.max(lvl, resolveUserPrimeLevel(cached));
+  }
+  if (lvl < 10) return "";
+  return `<span class="prime10-avatar-frame ${extraClass}" aria-hidden="true">${getPrime10FrameSvg()}</span>`;
+}
+
+let _primeBadgeToggleBusy = false;
+async function togglePrimeBadgeEquip() {
+  if (!state.user || !state.profile || _primeBadgeToggleBusy) return;
+  const lvl = resolveUserPrimeLevel(state.profile);
+  if (lvl < 7) {
+    return showToast("Prime 7 এ পৌঁছালে কর্নার ব্যাজ আনলক হবে!", "warning");
+  }
+  _primeBadgeToggleBusy = true;
+  const currentEq = state.profile.primeBadgeEquipped !== false;
+  const nextEq = !currentEq;
+  try {
+    await updateDoc(doc(db, "users", state.user.uid), {
+      primeBadgeEquipped: nextEq,
+      updatedAt: serverTimestamp()
+    });
+    state.profile.primeBadgeEquipped = nextEq;
+    _lastLbSyncSig = "";
+    syncPublicLeaderboardProfile(state.user, state.profile);
+    renderProfileView();
+    renderLeaderboardView();
+    renderLudoView();
+    showToast(nextEq ? "Prime ব্যাজ Equip করা হয়েছে ✓" : "Prime ব্যাজ Unequip করা হয়েছে", "success");
+  } catch (err) {
+    showToast("ব্যাজ আপডেট ব্যর্থ: " + (err.message || ""), "error");
+  } finally {
+    _primeBadgeToggleBusy = false;
+  }
+}
+
+let _airdropEnrollBusy = false;
+function ensureAirdropEnrollment(drops) {
+  if (!state.user || !state.profile || _airdropEnrollBusy) return;
+  const existingMap = state.profile.airdropStartMap && typeof state.profile.airdropStartMap === "object" ? state.profile.airdropStartMap : {};
+  const userSpent = Math.max(0, Number(state.profile.lifetime_spent || 0));
+  const pending = {};
+  let hasNew = false;
+  drops.forEach((d) => {
+    if (d.source === "admin_free" || d.source === "admin_mission") {
+      if (d.missionUnlocked && existingMap[d.id] === undefined && !state.airdropClaims?.[d.id]) {
+        pending[d.id] = userSpent;
+        hasNew = true;
+      }
+    }
+  });
+  if (!hasNew) return;
+  _airdropEnrollBusy = true;
+  const merged = { ...existingMap, ...pending };
+  state.profile.airdropStartMap = merged;
+  updateDoc(doc(db, "users", state.user.uid), {
+    airdropStartMap: merged,
+    updatedAt: serverTimestamp()
+  })
+    .catch(() => {})
+    .finally(() => {
+      _airdropEnrollBusy = false;
+    });
+}
+
+function computeUserAirdropQueue(profile) {
+  if (!profile) return [];
+  const pLvl = resolveUserPrimeLevel(profile);
+  const userSpent = Math.max(0, Number(profile.lifetime_spent || 0));
+  const settings = getPrimeSettings();
+  const startMap = profile.airdropStartMap && typeof profile.airdropStartMap === "object" ? profile.airdropStartMap : {};
+  const claims = state.airdropClaims || {};
+
+  const items = [];
+  // 1. Prime Level-Up Drops (1..pLvl unlocked automatically when passing each Prime level)
+  for (let lvl = 1; lvl <= pLvl; lvl++) {
+    const cfg = settings.levelDrops[lvl] || DEFAULT_PRIME_LEVEL_DROPS[lvl];
+    const id = `prime_lvl_${lvl}`;
+    items.push({
+      id,
+      source: "level",
+      level: lvl,
+      levelLabel: `PRIME ${lvl}`,
+      title: `Prime ${lvl} Level Drop`,
+      spendRequired: cfg.spendRequired,
+      minBonus: cfg.minBonus,
+      maxBonus: cfg.maxBonus,
+      missionUnlocked: true,
+      missionPct: 100,
+      missionLabel: "",
+      claimed: Boolean(claims[id]),
+      wonAmount: Number(claims[id]?.reward || 0),
+      sortOrder: lvl
+    });
+  }
+
+  // 2. Admin Published Drops (Free or Mission-linked; appended non-destructively after started drops!)
+  const pubDrops = getPublishedPrimeAirdrops().filter((d) => d.active !== false);
+  pubDrops.forEach((d, idx) => {
+    let mUnlocked = d.mode === "free";
+    let mPct = 100;
+    let mLabel = "";
+    if (d.mode === "mission") {
+      const mProg = computeQuestProgress({
+        id: d.id,
+        type: d.missionType,
+        target: d.missionTarget,
+        cycle: d.missionCycle
+      });
+      mUnlocked = Boolean(claims[d.id] || mProg.current >= mProg.target);
+      mPct = mProg.pct;
+      const isDep = d.missionType === "deposit_amount";
+      mLabel = `${d.missionTitle || d.title} (${isDep ? "৳" : ""}${Math.min(mProg.current, mProg.target)}/${isDep ? "৳" : ""}${mProg.target})`;
+    }
+    items.push({
+      id: d.id,
+      source: d.mode === "mission" ? "admin_mission" : "admin_free",
+      level: 0,
+      levelLabel: d.levelLabel || (d.mode === "mission" ? "MISSION DROP" : "SPECIAL"),
+      title: d.title,
+      spendRequired: d.spendRequired,
+      minBonus: d.minBonus,
+      maxBonus: d.maxBonus,
+      missionUnlocked: mUnlocked,
+      missionPct: mPct,
+      missionLabel: mLabel,
+      claimed: Boolean(claims[d.id]),
+      wonAmount: Number(claims[d.id]?.reward || 0),
+      startSpent: startMap[d.id] !== undefined ? Number(startMap[d.id]) : undefined,
+      sortOrder: 100 + idx
+    });
+  });
+
+  // Enroll any newly unlocked admin drops at the user's current lifetime_spent (without altering earlier started drops!)
+  ensureAirdropEnrollment(items);
+
+  // Non-destructive sequential fill:
+  // Level drops fill sequentially from lifetime_spent starting at 0;
+  // Admin drops fill sequentially using their own enrolled startSpent so publishing a new drop NEVER resets an existing drop!
+  let levelPool = userSpent;
+  let adminQueueBlocked = false;
+  items.forEach((item) => {
+    if (item.claimed) {
+      item.spentProgress = item.spendRequired;
+      item.pct = 100;
+      item.status = "claimed";
+      if (item.source === "level") {
+        levelPool = Math.max(0, levelPool - item.spendRequired);
+      }
+      return;
+    }
+
+    if (!item.missionUnlocked) {
+      item.spentProgress = 0;
+      item.pct = 0;
+      item.status = "mission_locked";
+      return;
+    }
+
+    if (item.source === "level") {
+      const alloc = Math.min(item.spendRequired, Math.max(0, levelPool));
+      levelPool = Math.max(0, levelPool - alloc);
+      item.spentProgress = Math.round(alloc);
+      item.pct = Math.min(100, Math.round((alloc / item.spendRequired) * 100));
+      item.status = item.pct >= 100 ? "ready" : "active";
+      if (item.pct < 100) adminQueueBlocked = true;
+    } else {
+      const base = item.startSpent !== undefined ? item.startSpent : userSpent;
+      if (adminQueueBlocked) {
+        item.spentProgress = 0;
+        item.pct = 0;
+        item.status = "queued";
+      } else {
+        const delta = Math.max(0, userSpent - base);
+        const alloc = Math.min(item.spendRequired, delta);
+        item.spentProgress = Math.round(alloc);
+        item.pct = Math.min(100, Math.round((alloc / item.spendRequired) * 100));
+        item.status = item.pct >= 100 ? "ready" : "active";
+        if (item.pct < 100) adminQueueBlocked = true;
+      }
+    }
+  });
+
+  // Also check if user has NOT reached Prime 1 yet and has zero drops
+  return items;
+}
+
+async function claimAirdropReward(drop) {
+  if (!state.user || !state.profile || !drop) return;
+  if (state.profile.banned) return showToast("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।", "error");
+  if (drop.claimed) return showToast("এই এয়ারড্রপটি ইতিমধ্যে ওপেন করা হয়েছে!", "warning");
+  if (drop.status === "mission_locked") return showToast("আগে মিশনটি সম্পূর্ণ করুন!", "warning");
+  if (drop.pct < 100) return showToast(`আরও ৳${Math.max(1, drop.spendRequired - drop.spentProgress)} খরচ করলে ড্রপটি ১০০% হবে!`, "warning");
+  if (state.airdropOpeningId) return;
+
+  const minB = Math.max(1, Math.round(Number(drop.minBonus || 1)));
+  const maxB = Math.max(minB, Math.round(Number(drop.maxBonus || minB)));
+  const reward = minB + Math.floor(Math.random() * (maxB - minB + 1));
+  const safeDropId = String(drop.id).replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 64);
+  const claimId = `${state.user.uid}_${safeDropId}`.slice(0, 196);
+
+  state.airdropOpeningId = drop.id;
+  state.airdropLastWon = null;
+  renderPrimeView();
+
+  try {
+    await new Promise((res) => setTimeout(res, 720)); // Dramatic crate lift/burst animation
+    await runTransaction(db, async (tx) => {
+      const uRef = doc(db, "users", state.user.uid);
+      const cRef = doc(db, "airdrop_claims", claimId);
+      const [uSnap, cSnap] = await Promise.all([tx.get(uRef), tx.get(cRef)]);
+      if (cSnap.exists()) throw new Error("এই ড্রপটি আগেই ওপেন করা হয়েছে!");
+      if (!uSnap.exists()) throw new Error("ইউজার প্রোফাইল পাওয়া যায়নি!");
+      const curDep = Number(uSnap.data().depositBalance || 0);
+      tx.set(cRef, {
+        uid: state.user.uid,
+        dropId: safeDropId,
+        title: String(drop.title || "Prime Airdrop").slice(0, 80),
+        level: Number(drop.level || 0),
+        source: drop.source || "level",
+        spendRequired: Number(drop.spendRequired || 0),
+        minBonus: minB,
+        maxBonus: maxB,
+        reward,
+        claimedAtMs: Date.now(),
+        createdAt: serverTimestamp()
+      });
+      tx.update(uRef, {
+        depositBalance: curDep + reward,
+        lastAirdropClaimId: claimId,
+        updatedAt: serverTimestamp()
+      });
+      const txId = `tx_ad_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      tx.set(doc(db, "transactions", txId), {
+        id: txId,
+        uid: state.user.uid,
+        type: "airdrop_bonus",
+        claimId,
+        amount: reward,
+        note: `${drop.title} (${drop.levelLabel}) এয়ারড্রপ বোনাস`,
+        createdAtMs: Date.now(),
+        createdAt: serverTimestamp()
+      });
+    });
+    playUiSound("reward");
+    state.airdropLastWon = { dropId: drop.id, title: drop.title, reward };
+    showToast(`অভিনন্দন! ${drop.title} থেকে ৳${reward} বোনাস পেয়েছেন!`, "success");
+  } catch (err) {
+    showToast("ড্রপ ওপেন করা যায়নি: " + (err.message || ""), "error");
+  } finally {
+    state.airdropOpeningId = "";
+    renderPrimeView();
+  }
+}
+
+function openPrimePage(tab = "overview") {
+  if (!state.user || !state.profile) return openAuthModal("login");
+  if (state.activeView && state.activeView !== "prime") {
+    state.primeReturnView = state.activeView;
+  }
+  state.primeTab = ["overview", "privileges", "gifts"].includes(tab) ? tab : "overview";
+  navigateTo("prime");
+}
+
+function openPrimeLevelModal() {
+  openPrimePage("overview");
+}
+
+function renderPrimeView() {
+  const host = document.getElementById("primePageHost");
+  if (!host) return;
+  if (state.activeView !== "prime") return;
+
+  if (!state.user || !state.profile) {
+    host.innerHTML = `
+      <div class="prime-empty-gate">
+        <div class="prime-empty-crest">${getPrimeCrestSvg(10)}</div>
+        <h3>Prime Level &amp; VIP Tiers</h3>
+        <p>আপনার Prime লেভেল, প্রিভিলেজ এবং গিফট মাইলস্টোন দেখতে লগইন করুন।</p>
+        <button type="button" class="btn btn-primary" data-open-auth="login">লগইন করুন</button>
+      </div>
+    `;
+    return;
+  }
+
+  const prog = getPrimeProgress(state.profile);
+  const tiers = getConfiguredPrimeTiers();
+  const curMeta = prog.current;
+  const activeTab = ["overview", "privileges", "gifts"].includes(state.primeTab) ? state.primeTab : "overview";
+  const rangeTxt = (t) => (t.max_spend === null ? `৳${t.min_spend.toLocaleString("en-US")}+` : `৳${t.min_spend.toLocaleString("en-US")} – ৳${t.max_spend.toLocaleString("en-US")}`);
+
+  let tabPanelHtml = "";
+
+  if (activeTab === "overview") {
+    tabPanelHtml = `
+      <div class="prime-tiers-section">
+        <h4 class="prime-sec-title">সব Prime Tier রোডম্যাপ (0 – 10)</h4>
+        <div class="prime-tiers-list">
+          ${tiers
+            .map((t) => {
+              const isCurrent = t.level === prog.level;
+              const isUnlocked = t.level <= prog.level;
+              const spent = Math.max(0, Math.round(Number(prog.spent || 0)));
+              const nextTier = tiers.find((x) => x.level === t.level + 1);
+              let tierPct = 0;
+              let tierProgLabel = "";
+              if (t.max_spend === null || !nextTier) {
+                if (spent >= t.min_spend) {
+                  tierPct = 100;
+                  tierProgLabel = "সর্বোচ্চ লেভেল আনলকড";
+                } else {
+                  const remMax = Math.max(1, t.min_spend - spent);
+                  tierPct = Math.min(99, Math.round((spent / Math.max(1, t.min_spend)) * 100));
+                  tierProgLabel = `আরও ৳${remMax.toLocaleString("en-US")} হলে Prime ${t.level} আনলক`;
+                }
+              } else {
+                const passTarget = nextTier.min_spend;
+                const span = Math.max(1, passTarget - t.min_spend);
+                if (spent >= passTarget) {
+                  tierPct = 100;
+                  tierProgLabel = "সম্পন্ন";
+                } else if (spent >= t.min_spend) {
+                  const filled = spent - t.min_spend;
+                  const remPass = Math.max(1, passTarget - spent);
+                  tierPct = Math.min(99, Math.round((filled / span) * 100));
+                  tierProgLabel = `আরও ৳${remPass.toLocaleString("en-US")} হলে পার হবে`;
+                } else {
+                  const remPass = Math.max(1, passTarget - spent);
+                  tierPct = 0;
+                  tierProgLabel = `আরও ৳${remPass.toLocaleString("en-US")} হলে পার হবে`;
+                }
+              }
+              return `
+                <div class="prime-tier-row ${isCurrent ? "is-current" : isUnlocked ? "is-unlocked" : "is-locked"}" style="--prime-color:${t.color};--prime-glow:${t.glow};">
+                  <div class="prime-tier-crest">${getPrimeCrestSvg(t.level)}</div>
+                  <div class="prime-tier-copy">
+                    <div class="prime-tier-head">
+                      <strong>Prime ${t.level} · ${esc(t.name)}</strong>
+                      <span class="prime-tier-state">${isCurrent ? "বর্তমান" : isUnlocked ? "আনলকড" : "লকড"}</span>
+                    </div>
+                    <p class="prime-tier-range tabular">${esc(rangeTxt(t))}</p>
+                    <div class="prime-tier-prog-wrap">
+                      <div class="prime-tier-prog-track" role="progressbar" aria-valuenow="${tierPct}" aria-valuemin="0" aria-valuemax="100">
+                        <div class="prime-tier-prog-fill" style="width:${tierPct}%;"></div>
+                      </div>
+                      <div class="prime-tier-prog-meta tabular">
+                        <span>${esc(tierProgLabel)}</span>
+                        <strong>${tierPct}%</strong>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    `;
+  } else if (activeTab === "privileges") {
+    tabPanelHtml = `
+      <div class="prime-tiers-section">
+        <h4 class="prime-sec-title">Prime Privileges (সব লেভেলের সুবিধা)</h4>
+        <div class="prime-priv-list">
+          ${tiers
+            .map((t) => {
+              const isCurrent = t.level === prog.level;
+              const isUnlocked = t.level <= prog.level;
+              return `
+                <div class="prime-priv-card ${isCurrent ? "is-current" : isUnlocked ? "is-unlocked" : "is-locked"}" style="--prime-color:${t.color};--prime-glow:${t.glow};">
+                  <div class="prime-priv-head">
+                    <div class="prime-tier-crest">${getPrimeCrestSvg(t.level)}</div>
+                    <div class="prime-priv-meta">
+                      <strong>Prime ${t.level} · ${esc(t.name)}</strong>
+                      <span>${esc(rangeTxt(t))}</span>
+                    </div>
+                    <span class="prime-tier-state">${isCurrent ? "বর্তমান" : isUnlocked ? "আনলকড" : "লকড"}</span>
+                  </div>
+                  <ul class="prime-priv-items">
+                    ${(t.perks || [])
+                      .map((pk) => `<li><span class="prime-perk-dot" style="background:${t.color};"></span><span>${esc(pk)}</span></li>`)
+                      .join("")}
+                  </ul>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    `;
+  } else {
+    const queue = computeUserAirdropQueue(state.profile);
+    const visibleDrops = queue.filter(
+      (d) =>
+        !d.claimed ||
+        state.airdropOpeningId === d.id ||
+        (state.airdropLastWon && state.airdropLastWon.dropId === d.id)
+    );
+
+    if (!visibleDrops.length) {
+      tabPanelHtml = "";
+    } else {
+      const slidesHtml = visibleDrops
+        .map((d) => {
+          const isOpening = state.airdropOpeningId === d.id;
+          const justWon = state.airdropLastWon && state.airdropLastWon.dropId === d.id ? state.airdropLastWon : null;
+          const remainSpend = Math.max(0, d.spendRequired - d.spentProgress);
+
+          const crateStampHtml =
+            d.source === "level" && d.level >= 1
+              ? `<div class="airdrop-crate-stamp is-badge" aria-label="Prime ${d.level}">${getPrimeCrestSvg(d.level)}</div>`
+              : `<div class="airdrop-crate-stamp is-title"><span>${esc(d.title)}</span></div>`;
+
+          let statusBannerHtml = "";
+          if (d.claimed || justWon) {
+            const wonAmt = justWon ? justWon.reward : d.wonAmount;
+            statusBannerHtml = `<div class="airdrop-status-pill is-claimed">✓ ওপেন সম্পন্ন · জিতেছেন ৳${Number(wonAmt || 0).toLocaleString("en-US")}</div>`;
+          } else if (d.status === "mission_locked") {
+            statusBannerHtml = `
+              <div class="airdrop-status-pill is-mission">মিশন বাকি: ${esc(d.missionLabel)}</div>
+              <div class="prime-progress-track is-gold"><div class="prime-progress-fill is-gold" style="width:${d.missionPct}%;"></div></div>
+              <button type="button" class="btn btn-outline btn-xs airdrop-mission-btn" data-airdrop-go-missions="1">Missions &amp; Quests-এ যান →</button>
+            `;
+          } else if (d.status === "ready") {
+            statusBannerHtml = `<div class="airdrop-status-pill is-ready">১০০% পূরণ! ড্রপের উপর ডাবল ট্যাপ করে ওপেন করুন</div>`;
+          } else if (d.status === "queued") {
+            statusBannerHtml = `<div class="airdrop-status-pill is-queued">Next Drop · আগের ড্রপটি শেষ হলে এটি পূরণ হবে</div>`;
+          } else {
+            statusBannerHtml = `<div class="airdrop-status-pill is-active">আর ৳${remainSpend.toLocaleString("en-US")} খরচ করলে ১০০% হবে</div>`;
+          }
+
+          return `
+            <div class="airdrop-swipe-slide ${isOpening ? "is-opening" : ""} ${d.status === "ready" ? "is-ready" : ""}" data-airdrop-slide="${esc(d.id)}">
+              <div class="prime-airdrop-crate-center" data-airdrop-tap="${esc(d.id)}" role="button" tabindex="0" aria-label="${esc(d.title)}">
+                <div class="prime-airdrop-ambient-glow" aria-hidden="true"></div>
+                <img src="./assets/aistudio/airdrop_crate_transparent.png" alt="Golden Airdrop Crate" class="prime-airdrop-cutout" draggable="false" />
+                ${crateStampHtml}
+                ${d.status === "ready" && !isOpening && !justWon ? `<span class="prime-airdrop-dbl-hint">ডাবল ট্যাপ করুন ✨</span>` : ""}
+                ${isOpening ? `<div class="prime-airdrop-opening-overlay"><span>ওপেন হচ্ছে...</span></div>` : ""}
+                ${justWon ? `<div class="prime-airdrop-won-burst"><strong>+৳${justWon.reward}</strong><span>বোনাস যোগ হয়েছে!</span></div>` : ""}
+              </div>
+
+              <div class="prime-airdrop-clean-meta">
+                ${
+                  d.status !== "mission_locked" && !justWon
+                    ? `
+                      <div class="prime-airdrop-prog-row">
+                        <span class="tabular">৳${d.spentProgress.toLocaleString("en-US")} / ৳${d.spendRequired.toLocaleString("en-US")}</span>
+                        <strong class="tabular">${d.pct}%</strong>
+                      </div>
+                      <div class="prime-progress-track is-gold" role="progressbar" aria-valuenow="${d.pct}" aria-valuemin="0" aria-valuemax="100">
+                        <div class="prime-progress-fill is-gold" style="width:${d.pct}%;"></div>
+                      </div>
+                    `
+                    : ""
+                }
+                ${statusBannerHtml}
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+      tabPanelHtml = `
+        <div class="airdrop-swipe-carousel ${visibleDrops.length > 1 ? "has-multiple" : ""}" id="airdropSwipeCarousel" role="region" aria-label="Airdrop Slider">
+          ${slidesHtml}
+        </div>
+      `;
+    }
+  }
+
+  host.innerHTML = `
+    <div class="prime-page-inner">
+      <div class="prime-hero-card tier-${prog.level}" style="--prime-color:${curMeta.color};--prime-glow:${curMeta.glow};">
+        <div class="prime-hero-top">
+          <div class="prime-hero-crest">${getPrimeCrestSvg(prog.level)}</div>
+          <div class="prime-hero-info">
+            <span class="prime-hero-eyebrow">${prog.level === 0 ? "Standard Member" : "VIP Status Unlocked"}</span>
+            <h3 class="prime-hero-title">Prime ${prog.level} · ${esc(curMeta.name)}</h3>
+            <p class="prime-hero-sub">অ্যাপে মোট খরচ (প্রতি ৳১ খরচ = ১ পয়েন্ট)</p>
+          </div>
+        </div>
+
+        <div class="prime-progress-meta">
+          <div class="prime-progress-stat">
+            <span>মোট পয়েন্ট (খরচ)</span>
+            <strong class="tabular">${Math.round(prog.spent).toLocaleString("en-US")} pts</strong>
+          </div>
+          <div class="prime-progress-stat is-right">
+            <span>${prog.isMax ? "সর্বোচ্চ লেভেল" : `Prime ${prog.next.level} হতে বাকি`}</span>
+            <strong class="tabular">${prog.isMax ? "MAX" : `${Math.ceil(prog.remaining).toLocaleString("en-US")} pts`}</strong>
+          </div>
+        </div>
+
+        <div class="prime-progress-track" role="progressbar" aria-valuenow="${prog.pct}" aria-valuemin="0" aria-valuemax="100">
+          <div class="prime-progress-fill" style="width:${prog.pct}%;"></div>
+        </div>
+        <div class="prime-progress-foot">
+          <span>${esc(rangeTxt(curMeta))}</span>
+          <span class="tabular">${prog.pct}%</span>
+        </div>
+      </div>
+
+      <div class="prime-esports-tabs" role="tablist" aria-label="Prime Level Sections">
+        <button type="button" class="prime-esports-tab ${activeTab === "overview" ? "is-active" : ""}" data-prime-tab="overview" role="tab" aria-selected="${activeTab === "overview"}">
+          <span class="prime-tab-stripe" aria-hidden="true"></span>
+          <span class="prime-tab-label">OVERVIEW</span>
+          <span class="prime-tab-watermark" aria-hidden="true">${getPrimeCrestSvg(prog.level)}</span>
+        </button>
+        <button type="button" class="prime-esports-tab ${activeTab === "privileges" ? "is-active" : ""}" data-prime-tab="privileges" role="tab" aria-selected="${activeTab === "privileges"}">
+          <span class="prime-tab-stripe" aria-hidden="true"></span>
+          <span class="prime-tab-label">PRIVILEGES</span>
+          <span class="prime-tab-watermark" aria-hidden="true">${getPrimeCrestSvg(prog.level)}</span>
+        </button>
+        <button type="button" class="prime-esports-tab ${activeTab === "gifts" ? "is-active" : ""}" data-prime-tab="gifts" role="tab" aria-selected="${activeTab === "gifts"}">
+          <span class="prime-tab-stripe" aria-hidden="true"></span>
+          <span class="prime-tab-label">GIFTS</span>
+          <span class="prime-tab-watermark" aria-hidden="true">${getPrimeCrestSvg(prog.level)}</span>
+        </button>
+      </div>
+
+      <div class="prime-tab-panel">${tabPanelHtml}</div>
+    </div>
+  `;
+
+  host.querySelectorAll("[data-prime-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.primeTab;
+      if (!next || next === state.primeTab) return;
+      state.primeTab = next;
+      if (next !== "gifts") state.airdropLastWon = null;
+      renderPrimeView();
+    });
+  });
+
+  host.querySelectorAll("[data-airdrop-go-missions]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      navigateTo("home");
+      setTimeout(() => {
+        document.getElementById("homeQuestsGrid")?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 180);
+    });
+  });
+
+  const carouselEl = document.getElementById("airdropSwipeCarousel");
+  if (carouselEl && state.selectedAirdropId) {
+    const targetSlide = carouselEl.querySelector(`[data-airdrop-slide="${CSS.escape(state.selectedAirdropId)}"]`);
+    if (targetSlide) {
+      targetSlide.scrollIntoView({ behavior: "instant", inline: "center", block: "nearest" });
+    }
+  }
+
+  host.querySelectorAll("[data-airdrop-tap]").forEach((crateTapZone) => {
+    const dropId = String(crateTapZone.dataset.airdropTap || "");
+    let lastTapMs = 0;
+    let touchStartX = 0;
+    let touchStartY = 0;
+    const triggerOpen = () => {
+      const q = computeUserAirdropQueue(state.profile);
+      const activeDrop = q.find((d) => d.id === dropId);
+      if (!activeDrop) return;
+      if (activeDrop.claimed) {
+        return showToast(`ইতিমধ্যে ওপেন করা হয়েছে (+৳${activeDrop.wonAmount})`, "warning");
+      }
+      if (activeDrop.status === "mission_locked") {
+        return showToast("ড্রপটি পেতে আগে মিশনটি সম্পূর্ণ করুন!", "warning");
+      }
+      if (activeDrop.pct < 100) {
+        return showToast(`আরও ৳${Math.max(1, activeDrop.spendRequired - activeDrop.spentProgress)} খরচ করলে ড্রপটি ১০০% হবে!`, "warning");
+      }
+      state.selectedAirdropId = dropId;
+      claimAirdropReward(activeDrop);
+    };
+    crateTapZone.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      triggerOpen();
+    });
+    crateTapZone.addEventListener(
+      "touchstart",
+      (e) => {
+        const t = e.touches?.[0];
+        if (!t) return;
+        touchStartX = t.clientX;
+        touchStartY = t.clientY;
+      },
+      { passive: true }
+    );
+    crateTapZone.addEventListener("touchend", (e) => {
+      const t = e.changedTouches?.[0];
+      if (t) {
+        const dx = Math.abs(t.clientX - touchStartX);
+        const dy = Math.abs(t.clientY - touchStartY);
+        if (dx > 14 || dy > 14) {
+          lastTapMs = 0;
+          return;
+        }
+      }
+      const now = Date.now();
+      if (now - lastTapMs < 380) {
+        lastTapMs = 0;
+        triggerOpen();
+      } else {
+        lastTapMs = now;
+      }
+    });
+  });
+}
+
 function buildAvatarInnerHtml(profileObj) {
   const p = profileObj || {};
   const photo = String(p.photoURL || "").trim();
@@ -8572,6 +9987,49 @@ function buildAvatarInnerHtml(profileObj) {
     return `<img src="${esc(photo)}" alt="${esc(p.name || "Avatar")}" referrerpolicy="no-referrer" onerror="this.remove();" />`;
   }
   return esc(fallbackTxt);
+}
+
+function getAccountStatusMeta(userObj, authUser = null) {
+  if (!userObj) {
+    return { key: "restricted", label: "Restricted", desc: "প্রোফাইল তথ্য লোড হচ্ছে।", actionLabel: "", icon: "" };
+  }
+  if (userObj.banned === true) {
+    return {
+      key: "banned",
+      label: "Banned",
+      shortTag: "BANNED",
+      desc: "আপনার অ্যাকাউন্টটি স্থগিত করা হয়েছে। ম্যাচ জয়েন ও উইথড্র সাময়িকভাবে বন্ধ আছে।",
+      actionLabel: "Contact Support",
+      actionType: "support",
+      icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path stroke-linecap="round" d="M5.6 5.6l12.8 12.8"/></svg>`
+    };
+  }
+  const hasValidPhone = normalizeBdPhoneInput(userObj.phone || "").valid;
+  const phoneOk = Boolean(userObj.phoneVerified) && hasValidPhone;
+  const emailMissing = authUser ? authUser.emailVerified === false : false;
+  if (!phoneOk || emailMissing) {
+    const missingParts = [];
+    if (!phoneOk) missingParts.push("মোবাইল নম্বর");
+    if (emailMissing) missingParts.push("ইমেইল");
+    return {
+      key: "restricted",
+      label: "Restricted",
+      shortTag: "RESTRICTED",
+      desc: `${missingParts.join(" ও ")} ভেরিফাই করা বাকি আছে। সব ফিচার আনলক করতে এখনই সম্পন্ন করুন।`,
+      actionLabel: "Fix Now",
+      actionType: !phoneOk ? "edit_info" : "verify_email",
+      icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/></svg>`
+    };
+  }
+  return {
+    key: "active",
+    label: "Active",
+    shortTag: "ACTIVE",
+    desc: "সব টুর্নামেন্ট, ম্যাচ ও ওয়ালেট ফিচার ব্যবহারের জন্য প্রস্তুত।",
+    actionLabel: "",
+    actionType: "",
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z"/><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4"/></svg>`
+  };
 }
 
 function renderProfileView() {
@@ -8606,6 +10064,54 @@ function renderProfileView() {
     avatarBox.innerHTML = buildAvatarInnerHtml(p);
   }
 
+  const primeLvl = resolveUserPrimeLevel(p);
+  const primeMeta = getPrimeTierMeta(primeLvl);
+  const isBadgeEquipped = p.primeBadgeEquipped !== false;
+  const ringWrap = document.getElementById("profileAvatarRingWrap");
+  const frameEl = document.getElementById("profilePrime10Frame");
+  if (ringWrap) ringWrap.classList.toggle("has-prime10-frame", primeLvl >= 10);
+  if (frameEl) {
+    if (primeLvl >= 10) {
+      if (!frameEl.innerHTML.trim()) frameEl.innerHTML = getPrime10FrameSvg();
+      frameEl.classList.remove("hidden");
+    } else {
+      frameEl.classList.add("hidden");
+    }
+  }
+  const avatarPrimeBadge = document.getElementById("profileAvatarPrimeBadge");
+  if (avatarPrimeBadge) {
+    if (primeLvl >= 7) {
+      avatarPrimeBadge.style.setProperty("--prime-color", primeMeta.color);
+      avatarPrimeBadge.style.setProperty("--prime-glow", primeMeta.glow);
+      if (isBadgeEquipped) {
+        avatarPrimeBadge.className = `prime-corner-badge is-profile is-toggleable tier-${primeLvl}`;
+        avatarPrimeBadge.innerHTML = getPrimeCrestSvg(primeLvl);
+        avatarPrimeBadge.title = "ট্যাপ করে Prime ব্যাজ Unequip করুন";
+        avatarPrimeBadge.setAttribute("aria-label", "Unequip Prime Badge");
+      } else {
+        avatarPrimeBadge.className = `prime-corner-badge is-profile is-toggleable is-unequipped tier-${primeLvl}`;
+        avatarPrimeBadge.innerHTML = `<span class="prime-unequipped-dot" title="Equip Prime Badge">+</span>`;
+        avatarPrimeBadge.title = "ট্যাপ করে Prime ব্যাজ Equip করুন";
+        avatarPrimeBadge.setAttribute("aria-label", "Equip Prime Badge");
+      }
+      avatarPrimeBadge.classList.remove("hidden");
+    } else {
+      avatarPrimeBadge.classList.add("hidden");
+    }
+  }
+  const primeEmblem = document.getElementById("profilePrimeEmblem");
+  const primeCrest = document.getElementById("profilePrimeEmblemCrest");
+  const primeTitle = document.getElementById("profilePrimeEmblemTitle");
+  const primeSub = document.getElementById("profilePrimeEmblemSub");
+  if (primeEmblem) {
+    primeEmblem.className = `profile-prime-emblem tier-${primeLvl}`;
+    primeEmblem.style.setProperty("--prime-color", primeMeta.color);
+    primeEmblem.style.setProperty("--prime-glow", primeMeta.glow);
+  }
+  if (primeCrest) primeCrest.innerHTML = getPrimeCrestSvg(primeLvl);
+  if (primeTitle) primeTitle.textContent = `Prime ${primeLvl}`;
+  if (primeSub) primeSub.textContent = primeMeta.name;
+
   const displayNameEl = document.getElementById("profileDisplayName");
   if (displayNameEl) displayNameEl.textContent = p.name || "Demo User";
 
@@ -8633,6 +10139,37 @@ function renderProfileView() {
     statBalanceEl.textContent = `৳${totalBal.toLocaleString("en-US")}`;
   }
 
+  const statusMeta = getAccountStatusMeta(p, state.user);
+  const statusStrip = document.getElementById("profileAccountStatus");
+  const statusIcon = document.getElementById("profileStatusIcon");
+  const statusLabel = document.getElementById("profileStatusLabel");
+  const statusDesc = document.getElementById("profileStatusDesc");
+  const statusActionBtn = document.getElementById("profileStatusActionBtn");
+  if (statusStrip) {
+    statusStrip.className = `profile-status-strip is-${statusMeta.key}`;
+  }
+  if (statusIcon) statusIcon.innerHTML = statusMeta.icon;
+  if (statusLabel) statusLabel.textContent = `Account ${statusMeta.label}`;
+  if (statusDesc) statusDesc.textContent = statusMeta.desc;
+  if (statusActionBtn) {
+    if (statusMeta.actionLabel) {
+      statusActionBtn.textContent = statusMeta.actionLabel;
+      statusActionBtn.classList.remove("hidden");
+      statusActionBtn.onclick = () => {
+        if (statusMeta.actionType === "support") {
+          openDirectSupportModal();
+        } else if (statusMeta.actionType === "edit_info") {
+          openEditInfoModal("info");
+        } else {
+          openChangePasswordModal();
+        }
+      };
+    } else {
+      statusActionBtn.classList.add("hidden");
+      statusActionBtn.onclick = null;
+    }
+  }
+
   const adminCard = document.getElementById("profileAdminCard");
   if (adminCard) adminCard.classList.toggle("hidden", !state.isAdmin);
 }
@@ -8651,8 +10188,11 @@ function openAvatarAndCoverModal(initialFocus = "avatar") {
       <div class="card-surface" style="margin:0;padding:12px;">
         <h4 class="card-title" style="margin-bottom:8px;">প্রোফাইল অবতার (Avatar)</h4>
         <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap;">
-          <div class="profile-avatar-circle" id="modalAvatarPreview" style="width:62px;height:62px;margin:0;font-size:22px;">
-            ${buildAvatarInnerHtml(p)}
+          <div class="avatar-prime-wrap${resolveUserPrimeLevel(p) >= 10 ? " has-prime10-frame" : ""}">
+            <div class="profile-avatar-circle" id="modalAvatarPreview" style="width:62px;height:62px;margin:0;font-size:22px;">
+              ${buildAvatarInnerHtml(p)}
+            </div>
+            ${renderPrime10FrameHtml(p, "is-global")}
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;flex:1;">
             <label class="btn btn-sky btn-xs" style="cursor:pointer;">
@@ -9257,7 +10797,11 @@ function renderReferView() {
                      <div class="refer-lb-row ${topCls} ${isMe ? "is-me" : ""}">
                        <div class="refer-lb-left">
                          <span class="refer-lb-rank">#${rank}</span>
-                         <div class="refer-lb-avatar">${buildAvatarInnerHtml(u)}</div>
+                         <div class="avatar-prime-wrap${resolveUserPrimeLevel(u) >= 10 ? " has-prime10-frame" : ""}">
+                           <div class="refer-lb-avatar">${buildAvatarInnerHtml(u)}</div>
+                           ${renderPrime10FrameHtml(u, "is-global")}
+                           ${renderPrimeCornerBadgeHtml(u, "xs")}
+                         </div>
                          <div class="refer-lb-meta">
                            <span class="refer-lb-name">${esc(u.name || "Player")}${isMe ? " (আপনি)" : ""}</span>
                            <span class="refer-lb-subline">${esc(subParts.join(" · ") || "BooyahDesk Player")}</span>
@@ -9483,7 +11027,13 @@ function openCommunityChatPage() {
 
   let visiblePolls = [];
   const myPollVotes = {};
+  const pollCollapseKey = `booyahdesk_chat_polls_hidden_${state.user?.uid || "guest"}`;
   let pollsCollapsed = false;
+  try {
+    pollsCollapsed = localStorage.getItem(pollCollapseKey) === "1";
+  } catch {
+    pollsCollapsed = false;
+  }
   let votingPollId = "";
 
   const renderPollDock = () => {
@@ -9613,6 +11163,12 @@ function openCommunityChatPage() {
     const toggleBtn = ev.target.closest("[data-toggle-poll-dock]");
     if (toggleBtn) {
       pollsCollapsed = !pollsCollapsed;
+      try {
+        if (pollsCollapsed) localStorage.setItem(pollCollapseKey, "1");
+        else localStorage.removeItem(pollCollapseKey);
+      } catch {
+        // Ignore storage access errors
+      }
       renderPollDock();
       return;
     }
@@ -9734,7 +11290,17 @@ function openCommunityChatPage() {
 
           return `
             <div class="chat-msg-row ${mine ? "is-mine" : ""}">
-              <div class="chat-msg-avatar">${avatarHtml}</div>
+              ${(() => {
+                const liveSender = state.publicProfileCache?.[m.uid]
+                  ? { ...m, ...state.publicProfileCache[m.uid], prime_level: Math.max(resolveUserPrimeLevel(m), resolveUserPrimeLevel(state.publicProfileCache[m.uid])) }
+                  : m;
+                const p10FrameHtml = renderPrime10FrameHtml(liveSender, "is-global");
+                return `<div class="avatar-prime-wrap${p10FrameHtml ? " has-prime10-frame" : ""}">
+                <div class="chat-msg-avatar">${avatarHtml}</div>
+                ${p10FrameHtml}
+                ${renderPrimeCornerBadgeHtml(liveSender, "xs")}
+              </div>`;
+              })()}
               <div class="chat-msg-bubble">
                 <div class="chat-msg-head">
                   <span class="chat-msg-sender ${m.isAdmin ? "is-admin" : ""}">${senderTag}</span>
@@ -9870,6 +11436,10 @@ function openCommunityChatPage() {
               senderUsername: String(state.profile.username || "").slice(0, 40),
               avatarId: String(state.profile.avatarId || "initial").slice(0, 24),
               photoURL: String(state.profile.photoURL || "").slice(0, 150000),
+              prime_level: Number.isFinite(Number(state.profile.prime_level))
+                ? Math.max(0, Math.min(10, Math.floor(Number(state.profile.prime_level))))
+                : 0,
+              primeBadgeEquipped: state.profile.primeBadgeEquipped !== false,
               isAdmin: Boolean(state.isAdmin),
               msgType: "voice",
               voiceUrl: dataUrl,
@@ -9937,6 +11507,10 @@ function openCommunityChatPage() {
       senderUsername: String(state.profile.username || "").slice(0, 40),
       avatarId: String(state.profile.avatarId || "initial").slice(0, 24),
       photoURL: String(state.profile.photoURL || "").slice(0, 150000),
+      prime_level: Number.isFinite(Number(state.profile.prime_level))
+        ? Math.max(0, Math.min(10, Math.floor(Number(state.profile.prime_level))))
+        : 0,
+      primeBadgeEquipped: state.profile.primeBadgeEquipped !== false,
       isAdmin: Boolean(state.isAdmin),
       msgType: pendingImageDataUrl ? "image" : "text",
       createdAtMs: nowMs,
@@ -10663,6 +12237,12 @@ function openDeveloperInfoModal() {
 function setupProfileForms() {
   document.getElementById("changeAvatarBtn")?.addEventListener("click", () => openAvatarAndCoverModal("avatar"));
   document.getElementById("changeCoverBtn")?.addEventListener("click", () => openAvatarAndCoverModal("cover"));
+  document.getElementById("profilePrimeEmblem")?.addEventListener("click", () => openPrimePage("overview"));
+  document.getElementById("profileAvatarPrimeBadge")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePrimeBadgeEquip();
+  });
+  document.getElementById("primeBackBtn")?.addEventListener("click", () => navigateTo(state.primeReturnView || "profile"));
   document.getElementById("openEditInfoBtn")?.addEventListener("click", () => openEditInfoModal("info"));
   document.getElementById("openChangePassBtn")?.addEventListener("click", () => openChangePasswordModal());
 
@@ -10760,9 +12340,12 @@ function resolveChallengePlayerInfo(uid, fallbackNumericId = 0, fallbackName = "
     numericId,
     username: rawHandle,
     avatarUser: {
+      uid: cleanUid,
       name: displayName,
       photoURL: String(lookup?.photoURL || "").trim(),
-      avatarId: String(lookup?.avatarId || "initial").trim()
+      avatarId: String(lookup?.avatarId || "initial").trim(),
+      prime_level: resolveUserPrimeLevel(lookup || state.publicProfileCache?.[cleanUid] || 0),
+      primeBadgeEquipped: lookup?.primeBadgeEquipped ?? state.publicProfileCache?.[cleanUid]?.primeBadgeEquipped
     }
   };
 }
@@ -10781,7 +12364,11 @@ function renderChallengePlayerRowHtml({
   return `
     <div class="ch-player-row${waiting ? " is-waiting" : ""}">
       <div class="ch-player-avatar-col">
-        <div class="ch-player-avatar">${waiting ? "?" : buildAvatarInnerHtml(avatarUser || { name: ign || "P" })}</div>
+        <div class="avatar-prime-wrap${!waiting && renderPrime10FrameHtml(avatarUser) ? " has-prime10-frame" : ""}">
+          <div class="ch-player-avatar">${waiting ? "?" : buildAvatarInnerHtml(avatarUser || { name: ign || "P" })}</div>
+          ${waiting ? "" : renderPrime10FrameHtml(avatarUser, "is-global")}
+          ${waiting ? "" : renderPrimeCornerBadgeHtml(avatarUser, "xs")}
+        </div>
         <span class="ch-player-username" ${!waiting && username ? 'data-i18n-skip="true"' : ""}>${waiting ? "—" : username ? `@${esc(username)}` : "—"}</span>
       </div>
       <div class="ch-player-main">
@@ -11187,9 +12774,11 @@ function openAcceptChallengeModal(cid) {
           winBal -= rem;
         }
 
+        const primeUpdate = buildPrimeSpendPatch(uData, chFee);
         tx.update(uRef, {
           depositBalance: depBal,
           winningBalance: winBal,
+          ...primeUpdate.patch,
           updatedAt: serverTimestamp()
         });
 
@@ -11661,7 +13250,17 @@ function openChallengeChatModal(cid) {
 
           return `
             <div class="chat-msg-row ${mine ? "is-mine" : ""}">
-              <div class="chat-msg-avatar">${avatarHtml}</div>
+              ${(() => {
+                const liveChSender = state.publicProfileCache?.[m.uid]
+                  ? { ...m, ...state.publicProfileCache[m.uid], prime_level: Math.max(resolveUserPrimeLevel(m), resolveUserPrimeLevel(state.publicProfileCache[m.uid])) }
+                  : m;
+                const p10FrameHtml = renderPrime10FrameHtml(liveChSender, "is-global");
+                return `<div class="avatar-prime-wrap${p10FrameHtml ? " has-prime10-frame" : ""}">
+                <div class="chat-msg-avatar">${avatarHtml}</div>
+                ${p10FrameHtml}
+                ${renderPrimeCornerBadgeHtml(liveChSender, "xs")}
+              </div>`;
+              })()}
               <div class="chat-msg-bubble">
                 <div class="chat-msg-head">
                   <span class="chat-msg-sender" data-i18n-skip="true">${senderTag}</span>
@@ -11944,9 +13543,11 @@ function setupChallengeHandlers() {
           winBal -= rem;
         }
 
+        const primeUpdate = buildPrimeSpendPatch(uData, entryFee);
         tx.update(uRef, {
           depositBalance: depBal,
           winningBalance: winBal,
+          ...primeUpdate.patch,
           updatedAt: serverTimestamp()
         });
 
@@ -12262,6 +13863,7 @@ function getAdminSubPageMeta(page) {
     user_inspect: { title: "ইউজারের তথ্য", sub: "আইডি কোড, ইউজারনেম, জিমেইল ও ব্যালেন্স" },
     user_add_balance: { title: "ব্যালেন্স যোগ করুন", sub: "প্লেয়ারের Deposit বা Winning ব্যালেন্সে টাকা যোগ করুন" },
     quests: { title: "মিশন ও টাস্ক", sub: "ডেইলি ও সাপ্তাহিক মিশন ম্যানেজমেন্ট" },
+    prime_level: { title: "প্রাইম লেভেল কন্ট্রোল", sub: "এয়ারড্রপ পাবলিশ, বোনাস রেঞ্জ ও লেভেল ড্রপ সেটিংস" },
     quest_add: { title: "নতুন মিশন যোগ করুন", sub: "টার্গেট ও বোনাস পুরস্কার নির্ধারণ করুন" },
     faqs: { title: "প্রশ্ন ও উত্তর (FAQ)", sub: "হোম স্ক্রিন FAQ প্রশ্নোত্তর সাজান" },
     faq_add: { title: "নতুন প্রশ্ন ও উত্তর", sub: "হোম স্ক্রিনে নতুন FAQ যোগ করুন" },
@@ -12430,6 +14032,7 @@ function renderAdminHub(container) {
     { perm: "settings", type: "settings", icon: "⚙️", title: "সেটিংস ও প্রোমো", sub: state.isSuperAdmin ? "অ্যাপ লোগো, রেফার, স্পিন, প্রোমো, পাসকোড" : "অ্যাপ লোগো, রেফার, ডেইলি বোনাস, স্পিন" },
     { perm: "community_chat", type: "community_chat", icon: "💬", title: "কমিউনিটি চ্যাট ও পোল", sub: "পোল তৈরি ও চ্যাট লোগো" },
     { perm: "quests", type: "quests", icon: "🎯", title: "মিশন ও টাস্ক", sub: "ডেইলি ও সাপ্তাহিক মিশন" },
+    { perm: "prime_level", type: "prime_level", icon: "👑", title: "প্রাইম লেভেল", sub: "এয়ারড্রপ ও বোনাস রেঞ্জ কন্ট্রোল" },
     { perm: "faqs", type: "faqs", icon: "❓", title: "প্রশ্ন ও উত্তর (FAQ)", sub: "হোম FAQ তালিকা" },
     { perm: "guides", type: "guides", icon: "📘", title: "FULL GUIDE", sub: "টিউটোরিয়াল ও গাইড" },
     { perm: "support", type: "support", icon: "🎧", title: "Support ও সোশ্যাল", sub: "অফিসিয়াল সাপোর্ট লিংক" },
@@ -12605,6 +14208,7 @@ function renderAdminView(force = false) {
   else if (t === "shop_product_add") renderAdminShopProductAddPage(content);
   else if (t === "create_settings") renderAdminCreateSettings(content);
   else if (t === "ludo_settings") renderAdminLudoSettings(content);
+  else if (t === "prime_level") renderAdminPrimeLevelPage(content);
   else if (t === "community_chat") renderAdminCommunityChatSettings(content);
   else if (t === "matches") renderAdminMatches(content);
   else if (t === "matches_cat") renderAdminMatchesCatPage(content, topPage.categoryId);
@@ -12731,8 +14335,9 @@ function renderAdminDeposits(container) {
     .map((d) => {
       const avatarUser = resolveAdminRequestAvatarUser(d);
       const displayName = d.userName || avatarUser.name;
+      const p10ReqFrame = renderPrime10FrameHtml(avatarUser, "is-global");
       const avatarHtml = canInspectUser
-        ? `<button
+        ? `<div class="avatar-prime-wrap${p10ReqFrame ? " has-prime10-frame" : ""}"><button
               type="button"
               class="adm-req-avatar-btn"
               data-adm-inspect-user="${esc(d.uid || "")}"
@@ -12740,8 +14345,8 @@ function renderAdminDeposits(container) {
               data-fallback-numid="${esc(d.userNumericId || "")}"
               title="ইউজারের তথ্য দেখুন"
               aria-label="ইউজারের তথ্য দেখুন"
-            >${buildAvatarInnerHtml(avatarUser)}</button>`
-        : `<div class="adm-req-avatar-btn" aria-hidden="true">${buildAvatarInnerHtml(avatarUser)}</div>`;
+            >${buildAvatarInnerHtml(avatarUser)}</button>${p10ReqFrame}</div>`
+        : `<div class="avatar-prime-wrap${p10ReqFrame ? " has-prime10-frame" : ""}"><div class="adm-req-avatar-btn" aria-hidden="true">${buildAvatarInnerHtml(avatarUser)}</div>${p10ReqFrame}</div>`;
       return `
       <div class="admin-item-card">
         <div class="adm-req-top">
@@ -12845,8 +14450,9 @@ function renderAdminWithdrawals(container) {
     .map((w) => {
       const avatarUser = resolveAdminRequestAvatarUser(w);
       const displayName = w.userName || avatarUser.name;
+      const p10WFrame = renderPrime10FrameHtml(avatarUser, "is-global");
       const avatarHtml = canInspectUser
-        ? `<button
+        ? `<div class="avatar-prime-wrap${p10WFrame ? " has-prime10-frame" : ""}"><button
               type="button"
               class="adm-req-avatar-btn"
               data-adm-inspect-user="${esc(w.uid || "")}"
@@ -12854,8 +14460,8 @@ function renderAdminWithdrawals(container) {
               data-fallback-numid="${esc(w.userNumericId || "")}"
               title="ইউজারের তথ্য দেখুন"
               aria-label="ইউজারের তথ্য দেখুন"
-            >${buildAvatarInnerHtml(avatarUser)}</button>`
-        : `<div class="adm-req-avatar-btn" aria-hidden="true">${buildAvatarInnerHtml(avatarUser)}</div>`;
+            >${buildAvatarInnerHtml(avatarUser)}</button>${p10WFrame}</div>`
+        : `<div class="avatar-prime-wrap${p10WFrame ? " has-prime10-frame" : ""}"><div class="adm-req-avatar-btn" aria-hidden="true">${buildAvatarInnerHtml(avatarUser)}</div>${p10WFrame}</div>`;
       return `
       <div class="admin-item-card">
         <div class="adm-req-top">
@@ -13423,10 +15029,14 @@ async function renderAdminMatchResultPage(container, matchId) {
           photoURL: uObj?.photoURL || slotProf?.photoURL || "",
           avatarId: uObj?.avatarId || slotProf?.avatarId || "initial"
         };
+        const p10ResFrame = renderPrime10FrameHtml(uObj || slotProf || { uid: r.uid }, "is-global");
         return `
           <div class="adm-res-row" data-res-uid="${esc(r.uid)}" data-res-reg="${esc(r.id)}" data-res-slot="${r.slotNumber}" data-res-name="${esc(primaryName)}">
             <div class="adm-res-player">
-              <div class="adm-res-avatar">${buildAvatarInnerHtml(avatarObj)}</div>
+              <div class="avatar-prime-wrap${p10ResFrame ? " has-prime10-frame" : ""}">
+                <div class="adm-res-avatar">${buildAvatarInnerHtml(avatarObj)}</div>
+                ${p10ResFrame}
+              </div>
               <div class="adm-res-info">
                 <strong class="adm-res-ign" title="${esc(displayIgn)}">${esc(displayIgn)}</strong>
                 <span class="adm-res-sub">Slot #${r.slotNumber}</span>
@@ -14493,6 +16103,324 @@ function renderAdminCreateSettings(container) {
     } catch (err) {
       btn.disabled = false;
       showToast("স্ট্যাটাস পরিবর্তন ব্যর্থ: " + (err.message || ""), "error");
+    }
+  });
+}
+
+function renderAdminPrimeLevelPage(container) {
+  const settings = getPrimeSettings();
+  const drops = getPublishedPrimeAirdrops();
+
+  // Keep primeAirdropsMap synced in Firestore for legacy drops created before map-based rule validation
+  const existingMap = state.appConfig?.primeAirdropsMap && typeof state.appConfig.primeAirdropsMap === "object" ? state.appConfig.primeAirdropsMap : null;
+  if (drops.length && (!existingMap || drops.some((d) => !existingMap[d.id] || existingMap[d.id].minBonus !== d.minBonus || existingMap[d.id].maxBonus !== d.maxBonus || existingMap[d.id].active !== (d.active !== false)))) {
+    setDoc(doc(db, "app_config", "public"), { primeAirdropsMap: buildPrimeAirdropsMap(drops) }, { merge: true }).catch(() => {});
+  }
+
+  let levelRowsHtml = "";
+  let threshRowsHtml = "";
+  for (let lvl = 1; lvl <= 10; lvl++) {
+    const cfg = settings.levelDrops[lvl];
+    const reqPts = settings.levelThresholds[lvl];
+    threshRowsHtml += `
+      <div class="adm-prime-thresh-row">
+        <div class="adm-prime-lvl-badge">${getPrimeCrestSvg(lvl)}<span>P${lvl}</span></div>
+        <label class="adm-prime-mini-field">
+          <span>প্রয়োজনীয় পয়েন্ট / খরচ (৳)</span>
+          <input type="number" min="1" step="1" data-pt-lvl="${lvl}" value="${reqPts}" />
+        </label>
+      </div>
+    `;
+    levelRowsHtml += `
+      <div class="adm-prime-lvl-row">
+        <div class="adm-prime-lvl-badge">${getPrimeCrestSvg(lvl)}<span>P${lvl}</span></div>
+        <label class="adm-prime-mini-field">
+          <span>ড্রপ খরচ (৳)</span>
+          <input type="number" min="1" step="1" data-pl-lvl="${lvl}" data-pl-field="spendRequired" value="${cfg.spendRequired}" />
+        </label>
+        <label class="adm-prime-mini-field">
+          <span>Min (৳)</span>
+          <input type="number" min="1" step="1" data-pl-lvl="${lvl}" data-pl-field="minBonus" value="${cfg.minBonus}" />
+        </label>
+        <label class="adm-prime-mini-field">
+          <span>Max (৳)</span>
+          <input type="number" min="1" step="1" data-pl-lvl="${lvl}" data-pl-field="maxBonus" value="${cfg.maxBonus}" />
+        </label>
+      </div>
+    `;
+  }
+
+  const publishedHtml = drops.length
+    ? drops
+        .map(
+          (d) => `
+          <div class="adm-prime-drop-item ${d.active === false ? "is-paused" : ""}">
+            <div class="adm-prime-drop-head">
+              <div>
+                <strong>${esc(d.title)}</strong>
+                <span class="adm-prime-drop-tag">${esc(d.levelLabel)} · ${d.mode === "mission" ? "মিশনসহ" : "ফ্রি ড্রপ"}</span>
+              </div>
+              <span class="status-label ${d.active === false ? "status-rejected" : "status-approved"}">${d.active === false ? "বন্ধ" : "চালু"}</span>
+            </div>
+            <p class="row-sub tabular" style="margin:4px 0;">পূরণ করতে খরচ: ৳${d.spendRequired} · র‍্যান্ডম বোনাস: ৳${d.minBonus} – ৳${d.maxBonus}</p>
+            ${d.mode === "mission" ? `<p class="row-sub" style="margin:2px 0;">মিশন: ${esc(d.missionTitle || d.title)} (${esc(d.missionType)}, টার্গেট ${d.missionTarget}, ${d.missionCycle === "weekly" ? "সাপ্তাহিক" : "ডেইলি"})</p>` : ""}
+            <div class="adm-prime-drop-actions">
+              <button type="button" class="btn ${d.active === false ? "btn-emerald" : "btn-outline"} btn-xs" data-adm-drop-toggle="${esc(d.id)}">${d.active === false ? "চালু করুন" : "পজ করুন"}</button>
+              <button type="button" class="btn btn-danger btn-xs" data-adm-drop-del="${esc(d.id)}">ডিলিট</button>
+            </div>
+          </div>`
+        )
+        .join("")
+    : `<div class="empty-state">এখনো কোনো আলাদা এয়ারড্রপ পাবলিশ করা হয়নি।</div>`;
+
+  container.innerHTML = `
+    <div class="card-surface" style="margin-bottom:14px;">
+      <h3 class="card-title">নতুন এয়ারড্রপ পাবলিশ করুন</h3>
+      <p class="row-sub" style="margin-bottom:12px;">নতুন ড্রপ পাবলিশ করলে ইউজারদের আগের অর্ধেক পূরণ করা ড্রপ মুছে যাবে না—নতুনটি Next Drop হিসেবে সিরিয়ালে যুক্ত হবে।</p>
+      <form id="admPublishAirdropForm" class="stack-form">
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="admAdTitle">ড্রপের নাম *</label>
+            <input id="admAdTitle" type="text" required maxlength="60" placeholder="যেমন: Mega Gold Drop" />
+          </div>
+          <div class="form-group">
+            <label for="admAdBadge">লেভেল / ব্যাজ লেখা</label>
+            <input id="admAdBadge" type="text" maxlength="24" placeholder="যেমন: SPECIAL বা PRIME 5" />
+          </div>
+        </div>
+        <div class="form-row-3">
+          <div class="form-group">
+            <label for="admAdSpend">খরচ টার্গেট (৳) *</label>
+            <input id="admAdSpend" type="number" required min="1" step="1" value="500" placeholder="যেকোনো পরিমাণ" />
+          </div>
+          <div class="form-group">
+            <label for="admAdMin">সর্বনিম্ন বোনাস (৳) *</label>
+            <input id="admAdMin" type="number" required min="1" step="1" value="100" placeholder="যেকোনো পরিমাণ" />
+          </div>
+          <div class="form-group">
+            <label for="admAdMax">সর্বোচ্চ বোনাস (৳) *</label>
+            <input id="admAdMax" type="number" required min="1" step="1" value="120" placeholder="যেকোনো পরিমাণ" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="admAdMode">কিভাবে পাবে?</label>
+          <select id="admAdMode">
+            <option value="free">ফ্রি — সরাসরি Gifts সেকশনে চলে যাবে</option>
+            <option value="mission">মিশনসহ — Missions &amp; Quests এবং Gifts উভয় জায়গায় দেখাবে</option>
+          </select>
+        </div>
+        <div id="admAdMissionBox" class="hidden" style="display:none;">
+          <div class="form-group">
+            <label for="admAdMissionTitle">মিশনের শিরোনাম</label>
+            <input id="admAdMissionTitle" type="text" maxlength="80" placeholder="যেমন: ৩টি ম্যাচ খেলুন" />
+          </div>
+          <div class="form-row-3">
+            <div class="form-group">
+              <label for="admAdMissionType">মিশনের ধরন</label>
+              <select id="admAdMissionType">
+                <option value="matches_played">ম্যাচ খেলা</option>
+                <option value="kills">কিল করা</option>
+                <option value="squad_wins">স্কোয়াড জয়</option>
+                <option value="deposit_amount">ডিপোজিট টাকা</option>
+                <option value="referrals">রেফার করা</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="admAdMissionTarget">টার্গেট সংখ্যা</label>
+              <input id="admAdMissionTarget" type="number" min="1" step="1" value="3" />
+            </div>
+            <div class="form-group">
+              <label for="admAdMissionCycle">সময়কাল</label>
+              <select id="admAdMissionCycle">
+                <option value="daily">ডেইলি</option>
+                <option value="weekly">সাপ্তাহিক</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <button type="submit" id="admPublishAirdropBtn" class="btn btn-primary btn-full">এয়ারড্রপ পাবলিশ করুন</button>
+      </form>
+    </div>
+
+    <div class="card-surface" style="margin-bottom:14px;">
+      <h3 class="card-title">পাবলিশড এয়ারড্রপ তালিকা (${drops.length})</h3>
+      <div class="adm-prime-drop-list">${publishedHtml}</div>
+    </div>
+
+    <div class="card-surface" style="margin-bottom:14px;">
+      <h3 class="card-title">Prime লেভেল পয়েন্ট / খরচ থ্রেশহোল্ড (Prime 1 – 10)</h3>
+      <p class="row-sub" style="margin-bottom:10px;">ডিপোজিট করলে Prime লেভেল বাড়বে <strong>না</strong>। অ্যাপের ভিতরে ম্যাচ, চ্যালেঞ্জ, লুডু বা শপে প্রতি ৳১ খরচ করলে ১ পয়েন্ট জমা হবে। কোন লেভেলে উঠতে কত পয়েন্ট লাগবে তা নিচে নির্ধারণ করুন।</p>
+      <div class="adm-prime-thresh-grid">${threshRowsHtml}</div>
+      <button type="button" id="admSavePrimeThresholdsBtn" class="btn btn-primary btn-full" style="margin-top:12px;">লেভেল পয়েন্ট থ্রেশহোল্ড সেভ করুন</button>
+    </div>
+
+    <div class="card-surface">
+      <h3 class="card-title">Prime লেভেল-আপ ড্রপ সেটিংস (Prime 1 – 10)</h3>
+      <p class="row-sub" style="margin-bottom:10px;">প্রতিটি Prime লেভেল পার করলে ইউজার যেই ড্রপটি পাবে তার খরচ টার্গেট এবং গোপন র‍্যান্ডম বোনাস রেঞ্জ (Min – Max) নির্ধারণ করুন।</p>
+      <div class="adm-prime-lvl-grid">${levelRowsHtml}</div>
+      <button type="button" id="admSavePrimeLvlDropsBtn" class="btn btn-emerald btn-full" style="margin-top:12px;">সব লেভেল ড্রপ সেভ করুন</button>
+    </div>
+  `;
+
+  const modeSel = document.getElementById("admAdMode");
+  const missionBox = document.getElementById("admAdMissionBox");
+  const syncModeBox = () => {
+    const isM = modeSel?.value === "mission";
+    if (missionBox) {
+      missionBox.classList.toggle("hidden", !isM);
+      missionBox.style.display = isM ? "flex" : "none";
+      missionBox.style.flexDirection = "column";
+      missionBox.style.gap = "10px";
+    }
+  };
+  modeSel?.addEventListener("change", syncModeBox);
+  syncModeBox();
+
+  document.getElementById("admPublishAirdropForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById("admPublishAirdropBtn");
+    const title = String(document.getElementById("admAdTitle")?.value || "").trim();
+    const levelLabel = String(document.getElementById("admAdBadge")?.value || "").trim();
+    const rawSpend = Number(document.getElementById("admAdSpend")?.value);
+    const rawMin = Number(document.getElementById("admAdMin")?.value);
+    const rawMax = Number(document.getElementById("admAdMax")?.value);
+    if (!title) return showToast("ড্রপের নাম দিন!", "warning");
+    if (!Number.isFinite(rawSpend) || rawSpend < 1) return showToast("সঠিক খরচ টার্গেট দিন!", "warning");
+    if (!Number.isFinite(rawMin) || rawMin < 1 || !Number.isFinite(rawMax) || rawMax < 1) {
+      return showToast("সঠিক সর্বনিম্ন ও সর্বোচ্চ বোনাস দিন!", "warning");
+    }
+    const spendRequired = Math.max(1, Math.round(rawSpend));
+    const minBonus = Math.max(1, Math.round(rawMin));
+    const maxBonus = Math.max(1, Math.round(rawMax));
+    if (maxBonus < minBonus) {
+      return showToast("সর্বোচ্চ বোনাস অবশ্যই সর্বনিম্ন বোনাসের সমান বা বেশি হতে হবে!", "warning");
+    }
+    const mode = modeSel?.value === "mission" ? "mission" : "free";
+
+    const newDrop = {
+      id: `ad_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      title,
+      levelLabel: levelLabel || (mode === "mission" ? "MISSION DROP" : "SPECIAL"),
+      spendRequired,
+      minBonus,
+      maxBonus,
+      mode,
+      missionTitle: mode === "mission" ? String(document.getElementById("admAdMissionTitle")?.value || title).trim() : "",
+      missionType: mode === "mission" ? String(document.getElementById("admAdMissionType")?.value || "matches_played") : "matches_played",
+      missionTarget: mode === "mission" ? Math.max(1, Math.round(Number(document.getElementById("admAdMissionTarget")?.value || 1))) : 1,
+      missionCycle: mode === "mission" ? String(document.getElementById("admAdMissionCycle")?.value || "daily") : "daily",
+      active: true,
+      createdAtMs: Date.now()
+    };
+
+    if (btn) btn.disabled = true;
+    try {
+      const nextList = [...getPublishedPrimeAirdrops(), newDrop];
+      await setDoc(doc(db, "app_config", "public"), {
+        primeAirdrops: nextList,
+        primeAirdropsMap: buildPrimeAirdropsMap(nextList)
+      }, { merge: true });
+      showToast("নতুন এয়ারড্রপ সফলভাবে পাবলিশ হয়েছে!", "success");
+      renderAdminView(true);
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      showToast("পাবলিশ ব্যর্থ: " + (err.message || ""), "error");
+    }
+  });
+
+  container.querySelectorAll("[data-adm-drop-toggle]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = String(btn.dataset.admDropToggle || "");
+      btn.disabled = true;
+      try {
+        const nextList = getPublishedPrimeAirdrops().map((d) => (d.id === id ? { ...d, active: d.active === false } : d));
+        await setDoc(doc(db, "app_config", "public"), {
+          primeAirdrops: nextList,
+          primeAirdropsMap: buildPrimeAirdropsMap(nextList)
+        }, { merge: true });
+        showToast("ড্রপ স্ট্যাটাস আপডেট হয়েছে!", "success");
+        renderAdminView(true);
+      } catch (err) {
+        btn.disabled = false;
+        showToast("আপডেট ব্যর্থ: " + (err.message || ""), "error");
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-adm-drop-del]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = String(btn.dataset.admDropDel || "");
+      btn.disabled = true;
+      try {
+        const nextList = getPublishedPrimeAirdrops().filter((d) => d.id !== id);
+        await setDoc(doc(db, "app_config", "public"), {
+          primeAirdrops: nextList,
+          primeAirdropsMap: buildPrimeAirdropsMap(nextList)
+        }, { merge: true });
+        showToast("এয়ারড্রপ ডিলিট করা হয়েছে।", "success");
+        renderAdminView(true);
+      } catch (err) {
+        btn.disabled = false;
+        showToast("ডিলিট ব্যর্থ: " + (err.message || ""), "error");
+      }
+    });
+  });
+
+  document.getElementById("admSavePrimeThresholdsBtn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    const levelThresholds = {};
+    let prevVal = 0;
+    for (let lvl = 1; lvl <= 10; lvl++) {
+      const inp = container.querySelector(`[data-pt-lvl="${lvl}"]`);
+      const raw = Number(inp?.value || DEFAULT_PRIME_TIERS[lvl].min_spend);
+      const val = Math.max(prevVal + 1, Math.round(Number.isFinite(raw) ? raw : DEFAULT_PRIME_TIERS[lvl].min_spend));
+      levelThresholds[String(lvl)] = val;
+      prevVal = val;
+    }
+    try {
+      const curDrops = getPrimeSettings().levelDrops;
+      const levelDrops = {};
+      for (let lvl = 1; lvl <= 10; lvl++) levelDrops[String(lvl)] = curDrops[lvl];
+      await setDoc(doc(db, "app_config", "public"), { primeSettings: { levelThresholds, levelDrops } }, { merge: true });
+      showToast("Prime 1–10 লেভেল পয়েন্ট থ্রেশহোল্ড সেভ হয়েছে!", "success");
+      renderAdminView(true);
+    } catch (err) {
+      btn.disabled = false;
+      showToast("সেভ ব্যর্থ: " + (err.message || ""), "error");
+    }
+  });
+
+  document.getElementById("admSavePrimeLvlDropsBtn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    const levelDrops = {};
+    for (let lvl = 1; lvl <= 10; lvl++) {
+      const spendEl = container.querySelector(`[data-pl-lvl="${lvl}"][data-pl-field="spendRequired"]`);
+      const minEl = container.querySelector(`[data-pl-lvl="${lvl}"][data-pl-field="minBonus"]`);
+      const maxEl = container.querySelector(`[data-pl-lvl="${lvl}"][data-pl-field="maxBonus"]`);
+      const rawSpend = Number(spendEl?.value || DEFAULT_PRIME_LEVEL_DROPS[lvl].spendRequired);
+      const rawMin = Number(minEl?.value || DEFAULT_PRIME_LEVEL_DROPS[lvl].minBonus);
+      const rawMax = Number(maxEl?.value || DEFAULT_PRIME_LEVEL_DROPS[lvl].maxBonus);
+      const spendRequired = Math.max(1, Math.round(Number.isFinite(rawSpend) ? rawSpend : DEFAULT_PRIME_LEVEL_DROPS[lvl].spendRequired));
+      const minBonus = Math.max(1, Math.round(Number.isFinite(rawMin) ? rawMin : DEFAULT_PRIME_LEVEL_DROPS[lvl].minBonus));
+      const maxBonus = Math.max(1, Math.round(Number.isFinite(rawMax) ? rawMax : DEFAULT_PRIME_LEVEL_DROPS[lvl].maxBonus));
+      if (maxBonus < minBonus) {
+        btn.disabled = false;
+        return showToast(`Prime ${lvl}: সর্বোচ্চ বোনাস অবশ্যই সর্বনিম্ন বোনাসের সমান বা বেশি হতে হবে!`, "warning");
+      }
+      levelDrops[String(lvl)] = { spendRequired, minBonus, maxBonus };
+    }
+    try {
+      const curThresh = getPrimeSettings().levelThresholds;
+      const levelThresholds = {};
+      for (let lvl = 1; lvl <= 10; lvl++) levelThresholds[String(lvl)] = curThresh[lvl];
+      await setDoc(doc(db, "app_config", "public"), { primeSettings: { levelThresholds, levelDrops } }, { merge: true });
+      showToast("Prime 1–10 লেভেল ড্রপ সেটিংস সেভ হয়েছে!", "success");
+      renderAdminView(true);
+    } catch (err) {
+      btn.disabled = false;
+      showToast("সেভ ব্যর্থ: " + (err.message || ""), "error");
     }
   });
 }
@@ -17806,13 +19734,14 @@ function renderAdminAccessPage(container) {
 
 function renderAdminUsers(container) {
   const totalUsers = state.adminUsers.length;
-  const bannedUsers = state.adminUsers.filter((u) => u.banned).length;
-  const activeUsers = Math.max(0, totalUsers - bannedUsers);
+  const bannedUsers = state.adminUsers.filter((u) => getAccountStatusMeta(u).key === "banned").length;
+  const restrictedUsers = state.adminUsers.filter((u) => getAccountStatusMeta(u).key === "restricted").length;
+  const activeUsers = Math.max(0, totalUsers - bannedUsers - restrictedUsers);
 
   container.innerHTML = `
     <div class="admin-kpi-grid" style="margin-bottom:12px;">
       <div class="admin-kpi-card"><span>মোট নিবন্ধিত আইডি</span><strong class="tabular">${totalUsers} জন</strong></div>
-      <div class="admin-kpi-card"><span>সক্রিয় / ব্যানড</span><strong class="tabular">${activeUsers} / ${bannedUsers}</strong></div>
+      <div class="admin-kpi-card"><span>Active / Restricted / Banned</span><strong class="tabular">${activeUsers} / ${restrictedUsers} / ${bannedUsers}</strong></div>
     </div>
     <div class="form-group" style="margin-bottom:8px;">
       <input id="admUserSearch" type="search" placeholder="নাম, Numeric ID, ইমেইল বা IGN দিয়ে খুঁজুন..." />
@@ -17844,13 +19773,16 @@ function renderAdminUsers(container) {
       return;
     }
     listEl.innerHTML = list
-      .map(
-        (u) => `
+      .map((u) => {
+        const st = getAccountStatusMeta(u);
+        const uPrime = resolveUserPrimeLevel(u);
+        const uPrimeMeta = getPrimeTierMeta(uPrime);
+        return `
       <div class="admin-item-card">
         <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <div>
-            <strong>${esc(u.name)} (#${u.numericId})</strong> ${u.banned ? '<span class="status-label status-rejected">BANNED</span>' : ""}
-            <p class="row-sub">${esc(u.email)} · IGN: ${esc(u.ign || "---")} · ডিপোজিট: ৳${u.depositBalance || 0} · উইনিং: ৳${u.winningBalance || 0}</p>
+            <strong>${esc(u.name)} (#${u.numericId})</strong> <span class="adm-status-tag is-${st.key}">${st.shortTag}</span> <span class="adm-prime-tag" style="--prime-color:${uPrimeMeta.color};">P${uPrime}</span>
+            <p class="row-sub">${esc(u.email)} · IGN: ${esc(u.ign || "---")} · ডিপোজিট: ৳${u.depositBalance || 0} · উইনিং: ৳${u.winningBalance || 0} · স্পেন্ড: ৳${Math.round(Number(u.lifetime_spent || 0))}</p>
           </div>
         </div>
         <div class="admin-btn-row">
@@ -17858,8 +19790,8 @@ function renderAdminUsers(container) {
           <button type="button" class="btn btn-emerald btn-xs" data-adm-add-bal="${esc(u.uid)}">ব্যালেন্স যোগ</button>
           <button type="button" class="btn ${u.banned ? "btn-sky" : "btn-danger"} btn-xs" data-adm-ban-user="${esc(u.uid)}">${u.banned ? "Unban" : "Ban"}</button>
         </div>
-      </div>`
-      )
+      </div>`;
+      })
       .join("");
   };
   renderFiltered();
@@ -17896,23 +19828,35 @@ async function renderAdminUserInspectPage(container, targetUid, fallbackName = "
     <div class="card-surface">
       <div class="adm-user-popup-card">
         <div class="adm-user-popup-head">
-          <div class="adm-user-popup-avatar">${buildAvatarInnerHtml({
-            name: displayName,
-            photoURL: userObj?.photoURL || "",
-            avatarId: userObj?.avatarId || "initial"
-          })}</div>
+          <div class="avatar-prime-wrap${resolveUserPrimeLevel(userObj || {}) >= 10 ? " has-prime10-frame" : ""}">
+            <div class="adm-user-popup-avatar">${buildAvatarInnerHtml({
+              name: displayName,
+              photoURL: userObj?.photoURL || "",
+              avatarId: userObj?.avatarId || "initial"
+            })}</div>
+            ${renderPrime10FrameHtml(userObj || {}, "is-global")}
+            ${renderPrimeCornerBadgeHtml(userObj || {}, "sm")}
+          </div>
           <div class="adm-user-popup-title-wrap">
             <strong class="adm-user-popup-name" data-i18n-skip="true">${esc(displayName)}</strong>
             ${ign ? `<span class="adm-user-popup-ign" data-i18n-skip="true">IGN: ${esc(ign)}</span>` : ""}
           </div>
-          ${userObj?.banned ? '<span class="status-label status-rejected">BANNED</span>' : ""}
+          ${(() => {
+            const st = getAccountStatusMeta(userObj || {});
+            const uPrime = resolveUserPrimeLevel(userObj || {});
+            const uPrimeMeta = getPrimeTierMeta(uPrime);
+            return `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
+              <span class="adm-prime-tag" style="--prime-color:${uPrimeMeta.color};">Prime ${uPrime}</span>
+              <span class="adm-status-tag is-${st.key}">${st.shortTag}</span>
+            </div>`;
+          })()}
         </div>
 
         <div class="adm-hub-kpi-strip" style="margin-top:6px;">
           <div class="adm-hub-kpi-item"><span>ডিপোজিট ব্যালেন্স</span><strong class="tabular">৳${Number(userObj?.depositBalance || 0)}</strong></div>
           <div class="adm-hub-kpi-item"><span>উইনিং ব্যালেন্স</span><strong class="tabular">৳${Number(userObj?.winningBalance || 0)}</strong></div>
           <div class="adm-hub-kpi-item"><span>মোট খেলা</span><strong class="tabular">${Number(userObj?.matchesPlayed || 0)}</strong></div>
-          <div class="adm-hub-kpi-item"><span>মোট আয়</span><strong class="tabular">৳${Number(userObj?.totalEarned || 0)}</strong></div>
+          <div class="adm-hub-kpi-item"><span>মোট স্পেন্ড</span><strong class="tabular">৳${Math.round(Number(userObj?.lifetime_spent || 0))}</strong></div>
         </div>
 
         <div class="adm-user-popup-rows">
@@ -20137,8 +22081,12 @@ function setupAdminDelegation() {
           if (!uSnap.exists()) throw new Error("ইউজার পাওয়া যায়নি।");
 
           const depAmt = Number(depSnap.data().amount || d.amount || 0);
+          const uDataDep = uSnap.data() || {};
           tx.update(depRef, { status: "approved", processedAt: serverTimestamp() });
-          tx.update(uRef, { depositBalance: Number(uSnap.data().depositBalance || 0) + depAmt, updatedAt: serverTimestamp() });
+          tx.update(uRef, {
+            depositBalance: Number(uDataDep.depositBalance || 0) + depAmt,
+            updatedAt: serverTimestamp()
+          });
           const txId = `tx_dep_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
           tx.set(doc(db, "transactions", txId), {
             id: txId, uid: d.uid, type: "deposit", amount: depAmt,
@@ -20793,6 +22741,7 @@ function renderAll() {
   renderReferView();
   renderRulesView();
   renderPrivacyPolicyView();
+  renderPrimeView();
   renderLudoView();
   renderAdminView();
   syncLangSwitchButtons();
@@ -21725,6 +23674,12 @@ initLudoModule({
     openPhoneVerifyModal,
     isUserPhoneVerified,
     buildAvatarInnerHtml,
+    buildPrimeSpendPatch,
+    resolveUserPrimeLevel,
+    getPrimeTierMeta,
+    getPrimeCrestSvg,
+    getPrime10FrameSvg,
+    renderPrime10FrameHtml,
     playUiSound,
     handleFirestoreError,
     getEffectiveAppLogoUrl,

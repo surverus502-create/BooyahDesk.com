@@ -26,6 +26,12 @@
         "totalWins": { "type": "number" },
         "matchesPlayed": { "type": "number" },
         "totalEarned": { "type": "number" },
+        "lifetime_spent": { "type": "number" },
+        "prime_level": { "type": "number" },
+        "prime_updated_at": { "type": "number" },
+        "primeBadgeEquipped": { "type": "boolean" },
+        "airdropStartMap": { "type": "object" },
+        "lastAirdropClaimId": { "type": "string", "maxLength": 196 },
         "monthlyKey": { "type": "string", "maxLength": 16 },
         "monthlyEarned": { "type": "number" },
         "monthlyWins": { "type": "number" },
@@ -71,7 +77,9 @@
         "lastEarnedAtMs": { "type": "number" },
         "referralCode": { "type": "string", "maxLength": 24 },
         "referralCount": { "type": "number" },
-        "referralEarned": { "type": "number" }
+        "referralEarned": { "type": "number" },
+        "prime_level": { "type": "number" },
+        "primeBadgeEquipped": { "type": "boolean" }
       },
       "required": ["uid", "name", "totalEarned"]
     },
@@ -95,7 +103,10 @@
         "createMatchRules": { "type": "object" },
         "gameRules": { "type": "array" },
         "privacyPolicy": { "type": "object" },
-        "developerInfo": { "type": "object" }
+        "developerInfo": { "type": "object" },
+        "primeSettings": { "type": "object" },
+        "primeAirdrops": { "type": "array" },
+        "primeAirdropsMap": { "type": "object" }
       },
       "required": ["brandName"]
     },
@@ -398,6 +409,7 @@
         "senderUsername": { "type": "string", "maxLength": 40 },
         "avatarId": { "type": "string", "maxLength": 24 },
         "photoURL": { "type": "string", "maxLength": 150000 },
+        "prime_level": { "type": "number" },
         "isAdmin": { "type": "boolean" },
         "msgType": { "type": "string", "enum": ["text", "image", "voice"] },
         "text": { "type": "string", "maxLength": 300 },
@@ -555,6 +567,24 @@
         "updatedBy": { "type": "string", "maxLength": 160 }
       },
       "required": ["email", "active", "permissions", "grantedList", "createdAtMs", "updatedAtMs"]
+    },
+    "AirdropClaim": {
+      "title": "AirdropClaim",
+      "description": "One-time claimed Prime Level or Admin published airdrop reward",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "dropId": { "type": "string", "maxLength": 80 },
+        "title": { "type": "string", "maxLength": 80 },
+        "level": { "type": "number" },
+        "source": { "type": "string", "enum": ["level", "admin_free", "admin_mission"] },
+        "spendRequired": { "type": "number" },
+        "minBonus": { "type": "number" },
+        "maxBonus": { "type": "number" },
+        "reward": { "type": "number" },
+        "claimedAtMs": { "type": "number" }
+      },
+      "required": ["uid", "dropId", "reward", "claimedAtMs"]
     }
   },
   "firestore": {
@@ -578,6 +608,7 @@
     "/topup_orders/{orderId}": { "schema": { "$ref": "#/entities/TopUpOrder" }, "description": "Diamond top-up orders" },
     "/disputes/{disputeId}": { "schema": { "$ref": "#/entities/Dispute" }, "description": "Anti-cheat dispute reports" },
     "/quest_claims/{claimId}": { "schema": { "$ref": "#/entities/QuestClaim" }, "description": "Daily/Weekly quest reward claims" },
+    "/airdrop_claims/{claimId}": { "schema": { "$ref": "#/entities/AirdropClaim" }, "description": "Prime level & published airdrop reward claims" },
     "/referral_events/{refereeUid}": { "schema": { "$ref": "#/entities/ReferralEvent" }, "description": "Referral tracking events" },
     "/live_feed/{feedId}": { "schema": { "$ref": "#/entities/LiveFeedItem" }, "description": "Public real-time social proof feed" },
     "/custom_challenges/{challengeId}": { "schema": { "$ref": "#/entities/CustomChallenge" }, "description": "1v1/2v2/4v4 player custom challenges" },

@@ -350,6 +350,59 @@ function renderMiniAvatar(profileLike) {
   return esc(String(profileLike?.name || "P").trim().charAt(0).toUpperCase() || "P");
 }
 
+function getLudoPrimeLevel(uid, fallbackObj = null) {
+  const { state, helpers } = ctxRef || {};
+  const resolveFn = helpers?.resolveUserPrimeLevel || ((v) => Number(v?.prime_level ?? v ?? 0));
+  let lvl = resolveFn(fallbackObj || 0);
+  if (uid && state?.user?.uid === uid && state?.profile) {
+    lvl = Math.max(lvl, resolveFn(state.profile));
+  }
+  const cached = uid ? state?.publicProfileCache?.[uid] : null;
+  if (cached) lvl = Math.max(lvl, resolveFn(cached));
+  return lvl;
+}
+
+function renderLudoPrime10FrameHtml(uid, fallbackObj = null) {
+  const safeUid = String(uid || "").trim();
+  const lvl = getLudoPrimeLevel(safeUid, fallbackObj);
+  const svg = lvl >= 10 && ctxRef?.helpers?.getPrime10FrameSvg ? ctxRef.helpers.getPrime10FrameSvg() : "";
+  return `<span class="prime10-avatar-frame is-global is-ludo${lvl >= 10 ? "" : " hidden"}" data-ludo-p10-uid="${esc(safeUid)}" aria-hidden="true">${svg}</span>`;
+}
+
+function hydrateLudoPrimeFrames(uids = []) {
+  const { db, firestore, state, helpers } = ctxRef || {};
+  if (!db || !firestore?.doc || !firestore?.getDoc || !state) return;
+  const unique = [...new Set(uids.map((u) => String(u || "").trim()).filter(Boolean))];
+  if (!state.publicProfileCache) state.publicProfileCache = {};
+  if (!state.publicProfileFetchAttempted) state.publicProfileFetchAttempted = {};
+  const applyUidFrame = (uid) => {
+    const lvl = getLudoPrimeLevel(uid);
+    if (lvl < 10) return;
+    document.querySelectorAll(`[data-ludo-p10-uid="${uid.replace(/"/g, "")}"]`).forEach((el) => {
+      if (!el.innerHTML.trim() && helpers?.getPrime10FrameSvg) {
+        el.innerHTML = helpers.getPrime10FrameSvg();
+      }
+      el.classList.remove("hidden");
+      el.parentElement?.classList.add("has-prime10-frame");
+    });
+  };
+  unique.forEach(async (uid) => {
+    if (state.publicProfileCache[uid]) {
+      applyUidFrame(uid);
+      return;
+    }
+    if (state.publicProfileFetchAttempted[uid]) return;
+    state.publicProfileFetchAttempted[uid] = true;
+    try {
+      const snap = await firestore.getDoc(firestore.doc(db, "leaderboard", uid));
+      if (snap.exists()) {
+        state.publicProfileCache[uid] = snap.data();
+        applyUidFrame(uid);
+      }
+    } catch {}
+  });
+}
+
 function updateTopBar() {
   const { state } = ctxRef;
   const avatarEl = document.getElementById("ludoTopAvatar");
@@ -360,6 +413,11 @@ function updateTopBar() {
     if (avatarEl) avatarEl.textContent = "G";
     if (nameEl) nameEl.textContent = "লগইন করুন";
     if (balEl && !ludoState.balanceAnimActive) balEl.textContent = "0";
+    const topP10Empty = document.getElementById("ludoTopPrime10Frame");
+    if (topP10Empty) {
+      topP10Empty.classList.add("hidden");
+      topP10Empty.parentElement?.classList.remove("has-prime10-frame");
+    }
     return;
   }
 
@@ -367,6 +425,33 @@ function updateTopBar() {
   const totalBal = Math.max(0, Math.round(Number(p.depositBalance || 0) + Number(p.winningBalance || 0)));
   if (avatarEl) {
     avatarEl.innerHTML = renderMiniAvatar(p);
+  }
+  const { helpers } = ctxRef;
+  const pLvl = helpers?.resolveUserPrimeLevel ? helpers.resolveUserPrimeLevel(p) : Number(p.prime_level || 0);
+  const topP10El = document.getElementById("ludoTopPrime10Frame");
+  if (topP10El) {
+    if (pLvl >= 10 && helpers?.getPrime10FrameSvg) {
+      if (!topP10El.innerHTML.trim()) topP10El.innerHTML = helpers.getPrime10FrameSvg();
+      topP10El.classList.remove("hidden");
+      topP10El.parentElement?.classList.add("has-prime10-frame");
+    } else {
+      topP10El.classList.add("hidden");
+      topP10El.parentElement?.classList.remove("has-prime10-frame");
+    }
+  }
+  const primeBadgeEl = document.getElementById("ludoTopPrimeBadge");
+  if (primeBadgeEl) {
+    const isEquipped = p.primeBadgeEquipped !== false;
+    if (pLvl >= 7 && isEquipped && helpers?.getPrimeCrestSvg) {
+      const pMeta = helpers?.getPrimeTierMeta ? helpers.getPrimeTierMeta(pLvl) : { color: "#f59e0b", glow: "rgba(245,158,11,0.45)" };
+      primeBadgeEl.className = `prime-corner-badge is-xs tier-${pLvl}`;
+      primeBadgeEl.style.setProperty("--prime-color", pMeta.color);
+      primeBadgeEl.style.setProperty("--prime-glow", pMeta.glow);
+      primeBadgeEl.innerHTML = helpers.getPrimeCrestSvg(pLvl);
+      primeBadgeEl.classList.remove("hidden");
+    } else {
+      primeBadgeEl.classList.add("hidden");
+    }
   }
   if (nameEl) {
     nameEl.textContent = p.name || p.ign || p.username || "Player";
@@ -644,10 +729,12 @@ async function attemptMatchWithCandidate(cand, tier) {
       winBal -= rem;
     }
 
+    const primePatch = ctxRef.helpers?.buildPrimeSpendPatch ? ctxRef.helpers.buildPrimeSpendPatch(uData, tier.betAmount).patch : {};
     tx.update(uRef, {
       depositBalance: depBal,
       winningBalance: winBal,
       matchesPlayed: Number(uData.matchesPlayed || 0) + 1,
+      ...primePatch,
       updatedAt: fs.serverTimestamp()
     });
 
@@ -794,10 +881,12 @@ async function stakeAsPlayerOne(matchId) {
       }
 
       const nowMs = Date.now();
+      const primePatch = ctxRef.helpers?.buildPrimeSpendPatch ? ctxRef.helpers.buildPrimeSpendPatch(uData, bet).patch : {};
       tx.update(uRef, {
         depositBalance: depBal,
         winningBalance: winBal,
         matchesPlayed: Number(uData.matchesPlayed || 0) + 1,
+        ...primePatch,
         updatedAt: fs.serverTimestamp()
       });
 
@@ -1917,12 +2006,19 @@ export function renderLudoView() {
     const oppAvatarId = isMatched ? (amP1 ? m.p2AvatarId : m.p1AvatarId) : "initial";
     const remSec = Math.max(0, Math.ceil((ludoState.queueExpiresAtMs - Date.now()) / 1000));
 
+    const oppUid = isMatched ? (amP1 ? m.p2Uid : m.p1Uid) : "";
+    const myMmLvl = getLudoPrimeLevel(state.user?.uid || "", state.profile);
+    const oppMmLvl = isMatched ? getLudoPrimeLevel(oppUid) : 0;
+
     stage.innerHTML = `
       <div class="ludo-matchmaking-card">
         <div class="ludo-mm-tier-line">${esc(tier.name || tier.tierName || "Ludo")} · Bet ৳${Number(tier.betAmount || 0)} · Win ৳${Number(tier.winAmount || 0)}</div>
         <div class="ludo-mm-vs-row">
           <div class="ludo-mm-player">
-            <div class="ludo-mm-avatar">${renderMiniAvatar(state.profile || { name: "You" })}</div>
+            <div class="avatar-prime-wrap${myMmLvl >= 10 ? " has-prime10-frame" : ""}">
+              <div class="ludo-mm-avatar">${renderMiniAvatar(state.profile || { name: "You" })}</div>
+              ${renderLudoPrime10FrameHtml(state.user?.uid || "", state.profile)}
+            </div>
             <span class="ludo-mm-pname">${esc(state.profile?.name || "You")}</span>
           </div>
 
@@ -1932,8 +2028,11 @@ export function renderLudoView() {
           </div>
 
           <div class="ludo-mm-player">
-            <div class="ludo-mm-avatar${isMatched ? "" : " is-mystery"}">
-              ${isMatched ? renderMiniAvatar({ name: oppName, photoURL: oppPhoto, avatarId: oppAvatarId }) : "?"}
+            <div class="avatar-prime-wrap${oppMmLvl >= 10 ? " has-prime10-frame" : ""}">
+              <div class="ludo-mm-avatar${isMatched ? "" : " is-mystery"}">
+                ${isMatched ? renderMiniAvatar({ name: oppName, photoURL: oppPhoto, avatarId: oppAvatarId }) : "?"}
+              </div>
+              ${isMatched ? renderLudoPrime10FrameHtml(oppUid) : ""}
             </div>
             <span class="ludo-mm-pname">${esc(oppName)}</span>
           </div>
@@ -1946,6 +2045,7 @@ export function renderLudoView() {
         ${isMatched ? "" : `<button type="button" id="ludoCancelQueueBtn" class="btn btn-secondary btn-sm">বাতিল করুন</button>`}
       </div>
     `;
+    if (isMatched && oppUid) hydrateLudoPrimeFrames([oppUid]);
     return;
   }
 
@@ -1969,6 +2069,11 @@ export function renderLudoView() {
     const oppOffline = Date.now() - Number(m[`${oppKey}LastSeenMs`] || m.updatedAtMs || 0) > 18000;
     const winFmt = Number(m.winAmount || 0).toLocaleString("en-US");
 
+    const myUid = amP1 ? m.p1Uid : m.p2Uid;
+    const oppUid = amP1 ? m.p2Uid : m.p1Uid;
+    const myPrimeLvl = getLudoPrimeLevel(myUid, state.profile);
+    const oppPrimeLvl = getLudoPrimeLevel(oppUid);
+
     if (ludoState.boardHtmlCacheMatchId !== m.id || !document.getElementById("ludoBoardGrid")) {
       ludoState.boardHtmlCacheMatchId = m.id;
       stage.innerHTML = `
@@ -1976,8 +2081,9 @@ export function renderLudoView() {
           <!-- Clean Compact Top Area: Left Player Avatar, Center Total Winning Prize ONLY, Right Opponent Avatar + Corner Menu Arrow -->
           <div class="ludo-match-top-bar">
             <div id="ludoMyHud" class="ludo-corner-player is-left${isMyTurn ? " is-turn" : ""}">
-              <div id="ludoMyAvatarRing" class="ludo-corner-avatar-ring ${myColorClass}">
+              <div id="ludoMyAvatarRing" class="ludo-corner-avatar-ring ${myColorClass}${myPrimeLvl >= 10 ? " has-prime10-frame" : ""}">
                 <div class="ludo-corner-avatar">${renderMiniAvatar({ name: myName, photoURL: myPhoto, avatarId: myAvatarId })}</div>
+                ${renderLudoPrime10FrameHtml(myUid, state.profile)}
                 <span class="ludo-corner-color-dot ${myColorClass}" aria-hidden="true"></span>
                 <span id="ludoMyTurnSec" class="ludo-corner-turn-sec tabular"></span>
               </div>
@@ -2003,8 +2109,9 @@ export function renderLudoView() {
 
             <div class="ludo-corner-right-group">
               <div id="ludoOppHud" class="ludo-corner-player is-right${!isMyTurn ? " is-turn" : ""}">
-                <div id="ludoOppAvatarRing" class="ludo-corner-avatar-ring ${oppColorClass}">
+                <div id="ludoOppAvatarRing" class="ludo-corner-avatar-ring ${oppColorClass}${oppPrimeLvl >= 10 ? " has-prime10-frame" : ""}">
                   <div class="ludo-corner-avatar">${renderMiniAvatar({ name: oppName, photoURL: oppPhoto, avatarId: oppAvatarId })}</div>
+                  ${renderLudoPrime10FrameHtml(oppUid)}
                   <span class="ludo-corner-color-dot ${oppColorClass}" aria-hidden="true"></span>
                   <span id="ludoOppOfflineDot" class="ludo-corner-offline-dot${oppOffline ? " is-visible" : ""}" title="Disconnected" aria-hidden="true"></span>
                   <span id="ludoOppTurnSec" class="ludo-corner-turn-sec tabular"></span>
@@ -2100,6 +2207,7 @@ export function renderLudoView() {
 
     renderDiceControlState();
     renderTokensOnBoard(m, myKey, isFlipped);
+    hydrateLudoPrimeFrames([myUid, oppUid]);
     return;
   }
 
@@ -2125,8 +2233,11 @@ export function renderLudoView() {
           </div>
           <p class="ludo-result-sub">${isWin ? "অভিনন্দন! ম্যাচ বিজয়" : "পরবর্তী ম্যাচে আবার চেষ্টা করুন"}</p>
 
-          <div class="ludo-mm-avatar ludo-result-avatar${isWin ? " is-win" : " is-lose"}">
-            ${renderMiniAvatar({ name: winnerName, photoURL: winnerPhoto, avatarId: winnerAvatarId })}
+          <div class="avatar-prime-wrap${getLudoPrimeLevel(m.winnerUid, isWin ? state.profile : null) >= 10 ? " has-prime10-frame" : ""}" style="margin:0 auto 12px;">
+            <div class="ludo-mm-avatar ludo-result-avatar${isWin ? " is-win" : " is-lose"}" style="margin:0;">
+              ${renderMiniAvatar({ name: winnerName, photoURL: winnerPhoto, avatarId: winnerAvatarId })}
+            </div>
+            ${renderLudoPrime10FrameHtml(m.winnerUid, isWin ? state.profile : null)}
           </div>
 
           <div id="ludoResultPot" class="ludo-result-pot ${isWin ? "is-win" : "is-lose"}">
@@ -2141,6 +2252,7 @@ export function renderLudoView() {
           <button type="button" id="ludoBackToLobbyBtn" class="btn btn-primary btn-full">লুডু লবিতে ফিরুন</button>
         </div>
       `;
+      if (m.winnerUid) hydrateLudoPrimeFrames([m.winnerUid]);
 
       if (isWin && !ludoState.winFlightTriggeredMatchIds.has(m.id)) {
         ludoState.winFlightTriggeredMatchIds.add(m.id);
