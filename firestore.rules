@@ -15,6 +15,7 @@ service cloud.firestore {
     function isRootEmail() {
       return isSignedIn()
         && 'email' in request.auth.token
+        && 'email_verified' in request.auth.token
         && request.auth.token.email_verified == true
         && request.auth.token.email.lower() == 'rakib.hassan.425326@gmail.com';
     }
@@ -42,6 +43,7 @@ service cloud.firestore {
     function isDelegatedAdminActive() {
       return isSignedIn()
         && 'email' in request.auth.token
+        && 'email_verified' in request.auth.token
         && request.auth.token.email_verified == true
         && exists(/databases/$(database)/documents/admin_roles/$(request.auth.token.email.lower()))
         && get(/databases/$(database)/documents/admin_roles/$(request.auth.token.email.lower())).data.active == true;
@@ -120,6 +122,16 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.banned == false;
     }
 
+    function isPhoneVerifiedUser() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && ('phoneVerified' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.phoneVerified == true
+        && ('phone' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.phone is string
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.phone.matches('^01[3-9][0-9]{8}$');
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 196 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -140,31 +152,46 @@ service cloud.firestore {
       return ('lifetime_spent' in data && data.lifetime_spent is number && data.lifetime_spent >= 0) ? data.lifetime_spent : 0;
     }
 
-    function primeThreshold(lvlKey, fallbackVal) {
+    function existingPrimeLevel(data) {
+      return ('prime_level' in data && data.prime_level is number && data.prime_level >= 0 && data.prime_level <= 10)
+        ? data.prime_level
+        : 0;
+    }
+
+    function getPrimeThresholdsMap() {
       return (
         exists(/databases/$(database)/documents/app_config/public)
         && ('primeSettings' in get(/databases/$(database)/documents/app_config/public).data)
+        && get(/databases/$(database)/documents/app_config/public).data.primeSettings is map
         && ('levelThresholds' in get(/databases/$(database)/documents/app_config/public).data.primeSettings)
-        && (lvlKey in get(/databases/$(database)/documents/app_config/public).data.primeSettings.levelThresholds)
-        && get(/databases/$(database)/documents/app_config/public).data.primeSettings.levelThresholds[lvlKey] is number
-        && get(/databases/$(database)/documents/app_config/public).data.primeSettings.levelThresholds[lvlKey] > 0
+        && get(/databases/$(database)/documents/app_config/public).data.primeSettings.levelThresholds is map
       )
-        ? get(/databases/$(database)/documents/app_config/public).data.primeSettings.levelThresholds[lvlKey]
+        ? get(/databases/$(database)/documents/app_config/public).data.primeSettings.levelThresholds
+        : {};
+    }
+
+    function primeThresholdFromMap(m, lvlKey, fallbackVal) {
+      return (lvlKey in m && m[lvlKey] is number && m[lvlKey] > 0)
+        ? m[lvlKey]
         : fallbackVal;
     }
 
-    function expectedPrimeLevel(spent) {
-      return spent >= primeThreshold('10', 45000) ? 10
-        : spent >= primeThreshold('9', 28000) ? 9
-        : spent >= primeThreshold('8', 17000) ? 8
-        : spent >= primeThreshold('7', 10000) ? 7
-        : spent >= primeThreshold('6', 6000) ? 6
-        : spent >= primeThreshold('5', 3500) ? 5
-        : spent >= primeThreshold('4', 2000) ? 4
-        : spent >= primeThreshold('3', 1000) ? 3
-        : spent >= primeThreshold('2', 500) ? 2
-        : spent >= primeThreshold('1', 200) ? 1
+    function expectedPrimeLevelWithMap(spent, m) {
+      return spent >= primeThresholdFromMap(m, '10', 45000) ? 10
+        : spent >= primeThresholdFromMap(m, '9', 28000) ? 9
+        : spent >= primeThresholdFromMap(m, '8', 17000) ? 8
+        : spent >= primeThresholdFromMap(m, '7', 10000) ? 7
+        : spent >= primeThresholdFromMap(m, '6', 6000) ? 6
+        : spent >= primeThresholdFromMap(m, '5', 3500) ? 5
+        : spent >= primeThresholdFromMap(m, '4', 2000) ? 4
+        : spent >= primeThresholdFromMap(m, '3', 1000) ? 3
+        : spent >= primeThresholdFromMap(m, '2', 500) ? 2
+        : spent >= primeThresholdFromMap(m, '1', 200) ? 1
         : 0;
+    }
+
+    function expectedPrimeLevel(spent) {
+      return expectedPrimeLevelWithMap(spent, getPrimeThresholdsMap());
     }
 
     function defaultPrimeLevelMin(lvl) {
@@ -179,11 +206,22 @@ service cloud.firestore {
         : lvl == 9 ? 450 : lvl == 10 ? 650 : 0;
     }
 
-    function isValidConfiguredAirdropReward(claimData) {
+    function isValidAirdropRange(entry, reward) {
+      return entry is map
+        && (!('active' in entry) || entry.active != false)
+        && ('minBonus' in entry) && entry.minBonus is number && entry.minBonus >= 1
+        && ('maxBonus' in entry) && entry.maxBonus is number && entry.maxBonus >= entry.minBonus
+        && reward >= entry.minBonus
+        && reward <= entry.maxBonus;
+    }
+
+    function isValidAirdropConfigData(claimData, cfgData) {
       return claimData.reward is number
         && claimData.reward >= 1
         && ('source' in claimData)
         && claimData.source is string
+        && ('dropId' in claimData)
+        && claimData.dropId is string
         && (
           (
             claimData.source == 'level'
@@ -191,25 +229,23 @@ service cloud.firestore {
             && claimData.level is int
             && claimData.level >= 1
             && claimData.level <= 10
-            && ('dropId' in claimData)
             && claimData.dropId == ('prime_lvl_' + string(claimData.level))
             && (
               (
-                exists(/databases/$(database)/documents/app_config/public)
-                && ('primeSettings' in get(/databases/$(database)/documents/app_config/public).data)
-                && ('levelDrops' in get(/databases/$(database)/documents/app_config/public).data.primeSettings)
-                && (string(claimData.level) in get(/databases/$(database)/documents/app_config/public).data.primeSettings.levelDrops)
-                && get(/databases/$(database)/documents/app_config/public).data.primeSettings.levelDrops[string(claimData.level)].minBonus is number
-                && get(/databases/$(database)/documents/app_config/public).data.primeSettings.levelDrops[string(claimData.level)].maxBonus is number
-                && claimData.reward >= get(/databases/$(database)/documents/app_config/public).data.primeSettings.levelDrops[string(claimData.level)].minBonus
-                && claimData.reward <= get(/databases/$(database)/documents/app_config/public).data.primeSettings.levelDrops[string(claimData.level)].maxBonus
+                ('primeSettings' in cfgData)
+                && cfgData.primeSettings is map
+                && ('levelDrops' in cfgData.primeSettings)
+                && cfgData.primeSettings.levelDrops is map
+                && (string(claimData.level) in cfgData.primeSettings.levelDrops)
+                && isValidAirdropRange(cfgData.primeSettings.levelDrops[string(claimData.level)], claimData.reward)
               )
               || (
                 (
-                  !exists(/databases/$(database)/documents/app_config/public)
-                  || !('primeSettings' in get(/databases/$(database)/documents/app_config/public).data)
-                  || !('levelDrops' in get(/databases/$(database)/documents/app_config/public).data.primeSettings)
-                  || !(string(claimData.level) in get(/databases/$(database)/documents/app_config/public).data.primeSettings.levelDrops)
+                  !('primeSettings' in cfgData)
+                  || !(cfgData.primeSettings is map)
+                  || !('levelDrops' in cfgData.primeSettings)
+                  || !(cfgData.primeSettings.levelDrops is map)
+                  || !(string(claimData.level) in cfgData.primeSettings.levelDrops)
                 )
                 && claimData.reward >= defaultPrimeLevelMin(claimData.level)
                 && claimData.reward <= defaultPrimeLevelMax(claimData.level)
@@ -218,20 +254,32 @@ service cloud.firestore {
           )
           || (
             claimData.source in ['admin_free', 'admin_mission']
-            && ('dropId' in claimData)
-            && claimData.dropId is string
-            && exists(/databases/$(database)/documents/app_config/public)
-            && ('primeAirdropsMap' in get(/databases/$(database)/documents/app_config/public).data)
-            && (claimData.dropId in get(/databases/$(database)/documents/app_config/public).data.primeAirdropsMap)
-            && (!('active' in get(/databases/$(database)/documents/app_config/public).data.primeAirdropsMap[claimData.dropId]) || get(/databases/$(database)/documents/app_config/public).data.primeAirdropsMap[claimData.dropId].active != false)
-            && get(/databases/$(database)/documents/app_config/public).data.primeAirdropsMap[claimData.dropId].minBonus is number
-            && get(/databases/$(database)/documents/app_config/public).data.primeAirdropsMap[claimData.dropId].maxBonus is number
-            && get(/databases/$(database)/documents/app_config/public).data.primeAirdropsMap[claimData.dropId].minBonus >= 1
-            && get(/databases/$(database)/documents/app_config/public).data.primeAirdropsMap[claimData.dropId].maxBonus >= get(/databases/$(database)/documents/app_config/public).data.primeAirdropsMap[claimData.dropId].minBonus
-            && claimData.reward >= get(/databases/$(database)/documents/app_config/public).data.primeAirdropsMap[claimData.dropId].minBonus
-            && claimData.reward <= get(/databases/$(database)/documents/app_config/public).data.primeAirdropsMap[claimData.dropId].maxBonus
+            && ('primeAirdropsMap' in cfgData)
+            && cfgData.primeAirdropsMap is map
+            && (claimData.dropId in cfgData.primeAirdropsMap)
+            && isValidAirdropRange(cfgData.primeAirdropsMap[claimData.dropId], claimData.reward)
           )
         );
+    }
+
+    function isValidConfiguredAirdropReward(claimData) {
+      return (
+        exists(/databases/$(database)/documents/app_config/public)
+        && isValidAirdropConfigData(claimData, get(/databases/$(database)/documents/app_config/public).data)
+      ) || (
+        !exists(/databases/$(database)/documents/app_config/public)
+        && isValidAirdropConfigData(claimData, {})
+      );
+    }
+
+    function isValidUserAirdropClaim(claimData, uid, oldDep, newDep) {
+      return claimData is map
+        && claimData.uid == uid
+        && claimData.reward is number
+        && claimData.reward >= 1
+        && newDep > oldDep
+        && (newDep - oldDep) >= (claimData.reward - 0.01)
+        && (newDep - oldDep) <= (claimData.reward + 0.01);
     }
 
     function isValidUserProfile(data, uid) {
@@ -348,11 +396,12 @@ service cloud.firestore {
                 )
                 || (
                   (!('phoneVerified' in existing()) || existing().phoneVerified != true || existing().phone == '')
-                  && incoming().phone != ''
+                  && incoming().phone.matches('^01[3-9][0-9]{8}$')
                   && exists(/databases/$(database)/documents/phone_numbers/$(incoming().phone))
                   && get(/databases/$(database)/documents/phone_numbers/$(incoming().phone)).data.uid == uid
                 )
               )
+              && (!('phoneVerified' in incoming()) || incoming().phoneVerified != true || incoming().phone.matches('^01[3-9][0-9]{8}$'))
             )
             ||
             // Match join, Custom Challenge stake, Ludo bet, or Diamond/Shop top-up spend (balances can only decrease; lifetime_spent & prime_level strictly tied to debit delta)
@@ -368,13 +417,27 @@ service cloud.firestore {
               && (
                 !incoming().diff(existing()).affectedKeys().hasAny(['lifetime_spent', 'prime_level', 'prime_updated_at'])
                 || (
-                  ('lifetime_spent' in incoming())
-                  && incoming().lifetime_spent is number
-                  && incoming().lifetime_spent >= existingSpent(existing())
-                  && (incoming().lifetime_spent - existingSpent(existing())) <= ((existing().depositBalance + existing().winningBalance) - (incoming().depositBalance + incoming().winningBalance))
-                  && ('prime_level' in incoming())
-                  && incoming().prime_level == expectedPrimeLevel(incoming().lifetime_spent)
-                  && (!('prime_updated_at' in incoming()) || (incoming().prime_updated_at is number && incoming().prime_updated_at <= request.time.toMillis() + 300000))
+                  (!('lifetime_spent' in incoming()) || (
+                    incoming().lifetime_spent is number
+                    && incoming().lifetime_spent >= existingSpent(existing())
+                    && (incoming().lifetime_spent - existingSpent(existing())) <= (((existing().depositBalance + existing().winningBalance) - (incoming().depositBalance + incoming().winningBalance)) + 0.01)
+                  ))
+                  && (!('prime_level' in incoming()) || (
+                    incoming().prime_level is number
+                    && incoming().prime_level >= existingPrimeLevel(existing())
+                    && incoming().prime_level <= 10
+                    && (
+                      incoming().prime_level == existingPrimeLevel(existing())
+                      || (
+                        ('lifetime_spent' in incoming())
+                        && incoming().prime_level <= expectedPrimeLevel(incoming().lifetime_spent)
+                      )
+                    )
+                  ))
+                  && (!('prime_updated_at' in incoming()) || (
+                    incoming().prime_updated_at is number
+                    && incoming().prime_updated_at >= 0
+                  ))
                 )
               )
             )
@@ -391,7 +454,7 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly(['depositBalance', 'lastDailyClaim', 'updatedAt'])
               && incoming().winningBalance == existing().winningBalance
               && incoming().lastDailyClaim is number
-              && incoming().lastDailyClaim <= request.time.toMillis() + 300000
+              && incoming().lastDailyClaim <= request.time.toMillis() + 86400000
               && (!('lastDailyClaim' in existing()) || existing().lastDailyClaim == null || existing().lastDailyClaim == 0 || (incoming().lastDailyClaim - existing().lastDailyClaim) >= 3600000)
               && (
                 !exists(/databases/$(database)/documents/app_config/public)
@@ -400,13 +463,16 @@ service cloud.firestore {
                 || get(/databases/$(database)/documents/app_config/public).data.limits.dailyBonusEnabled != false
               )
               && incoming().depositBalance >= existing().depositBalance
-              && (incoming().depositBalance - existing().depositBalance) <= 1000
+              && (incoming().depositBalance - existing().depositBalance) <= 1000.01
               && (
                 !exists(/databases/$(database)/documents/app_config/public)
                 || !('limits' in get(/databases/$(database)/documents/app_config/public).data)
                 || !('dailyBonusAmount' in get(/databases/$(database)/documents/app_config/public).data.limits)
                 || get(/databases/$(database)/documents/app_config/public).data.limits.dailyBonusAmount > 1000
-                || (incoming().depositBalance - existing().depositBalance) == get(/databases/$(database)/documents/app_config/public).data.limits.dailyBonusAmount
+                || (
+                  (incoming().depositBalance - existing().depositBalance) >= (get(/databases/$(database)/documents/app_config/public).data.limits.dailyBonusAmount - 0.01)
+                  && (incoming().depositBalance - existing().depositBalance) <= (get(/databases/$(database)/documents/app_config/public).data.limits.dailyBonusAmount + 0.01)
+                )
               )
             )
             ||
@@ -415,10 +481,10 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly(['depositBalance', 'lastSpinClaim', 'updatedAt'])
               && incoming().winningBalance == existing().winningBalance
               && incoming().lastSpinClaim is number
-              && incoming().lastSpinClaim <= request.time.toMillis() + 300000
+              && incoming().lastSpinClaim <= request.time.toMillis() + 86400000
               && (!('lastSpinClaim' in existing()) || existing().lastSpinClaim == null || existing().lastSpinClaim == 0 || (incoming().lastSpinClaim - existing().lastSpinClaim) >= 72000000)
               && incoming().depositBalance >= existing().depositBalance
-              && (incoming().depositBalance - existing().depositBalance) <= 1000
+              && (incoming().depositBalance - existing().depositBalance) <= 1000.01
             )
             ||
             // Promo code credit (strict atomic proof via promo_claims + promo_codes validation)
@@ -432,23 +498,24 @@ service cloud.firestore {
               && existsAfter(/databases/$(database)/documents/promo_claims/$(incoming().lastPromoClaimId))
               && getAfter(/databases/$(database)/documents/promo_claims/$(incoming().lastPromoClaimId)).data.uid == uid
               && incoming().depositBalance >= existing().depositBalance
-              && (incoming().depositBalance - existing().depositBalance) == getAfter(/databases/$(database)/documents/promo_claims/$(incoming().lastPromoClaimId)).data.amount
-              && (incoming().depositBalance - existing().depositBalance) <= 500
+              && (incoming().depositBalance - existing().depositBalance) >= (getAfter(/databases/$(database)/documents/promo_claims/$(incoming().lastPromoClaimId)).data.amount - 0.01)
+              && (incoming().depositBalance - existing().depositBalance) <= (getAfter(/databases/$(database)/documents/promo_claims/$(incoming().lastPromoClaimId)).data.amount + 0.01)
+              && (incoming().depositBalance - existing().depositBalance) <= 500.01
             )
             ||
             // One-time referral bonus credit per user account (referrer code remains reusable by unlimited other users)
             (
               incoming().diff(existing()).affectedKeys().hasOnly(['depositBalance', 'referredBy', 'updatedAt'])
-              && (!('referredBy' in existing()) || existing().referredBy == '')
+              && (!('referredBy' in existing()) || existing().referredBy == null || existing().referredBy == '')
               && incoming().referredBy is string
               && incoming().referredBy.size() >= 3
               && incoming().referredBy.size() <= 24
-              && incoming().referredBy != existing().referralCode
+              && (!('referralCode' in existing()) || incoming().referredBy != existing().referralCode)
               && !exists(/databases/$(database)/documents/referral_events/$(uid))
               && existsAfter(/databases/$(database)/documents/referral_events/$(uid))
               && incoming().winningBalance == existing().winningBalance
               && incoming().depositBalance >= existing().depositBalance
-              && (incoming().depositBalance - existing().depositBalance) <= 500
+              && (incoming().depositBalance - existing().depositBalance) <= 500.01
             )
             ||
             // Referrer reward claim (atomic 1-time claim per referral_event matching owner's referralCode)
@@ -465,14 +532,14 @@ service cloud.firestore {
               && (!('claimedByReferrer' in get(/databases/$(database)/documents/referral_events/$(incoming().lastReferralClaimUid)).data) || get(/databases/$(database)/documents/referral_events/$(incoming().lastReferralClaimUid)).data.claimedByReferrer != true)
               && getAfter(/databases/$(database)/documents/referral_events/$(incoming().lastReferralClaimUid)).data.claimedByReferrer == true
               && (
-                (!('referralCount' in existing()) && incoming().referralCount == 1) ||
+                ((!('referralCount' in existing()) || existing().referralCount == null) && incoming().referralCount == 1) ||
                 (existing().referralCount is number && incoming().referralCount == existing().referralCount + 1)
               )
               && incoming().depositBalance >= existing().depositBalance
-              && (incoming().depositBalance - existing().depositBalance) <= 500
+              && (incoming().depositBalance - existing().depositBalance) <= 500.01
               && (
-                (!('referralEarned' in existing()) && incoming().referralEarned == (incoming().depositBalance - existing().depositBalance)) ||
-                (existing().referralEarned is number && (incoming().referralEarned - existing().referralEarned) == (incoming().depositBalance - existing().depositBalance))
+                ((!('referralEarned' in existing()) || existing().referralEarned == null) && incoming().referralEarned >= (incoming().depositBalance - existing().depositBalance - 0.01) && incoming().referralEarned <= (incoming().depositBalance - existing().depositBalance + 0.01)) ||
+                (existing().referralEarned is number && (incoming().referralEarned - existing().referralEarned) >= (incoming().depositBalance - existing().depositBalance - 0.01) && (incoming().referralEarned - existing().referralEarned) <= (incoming().depositBalance - existing().depositBalance + 0.01))
               )
             )
             ||
@@ -487,11 +554,12 @@ service cloud.firestore {
               && existsAfter(/databases/$(database)/documents/quest_claims/$(incoming().lastQuestClaimId))
               && getAfter(/databases/$(database)/documents/quest_claims/$(incoming().lastQuestClaimId)).data.uid == uid
               && incoming().depositBalance > existing().depositBalance
-              && (incoming().depositBalance - existing().depositBalance) == getAfter(/databases/$(database)/documents/quest_claims/$(incoming().lastQuestClaimId)).data.reward
-              && (incoming().depositBalance - existing().depositBalance) <= 1000
+              && (incoming().depositBalance - existing().depositBalance) >= (getAfter(/databases/$(database)/documents/quest_claims/$(incoming().lastQuestClaimId)).data.reward - 0.01)
+              && (incoming().depositBalance - existing().depositBalance) <= (getAfter(/databases/$(database)/documents/quest_claims/$(incoming().lastQuestClaimId)).data.reward + 0.01)
+              && (incoming().depositBalance - existing().depositBalance) <= 1000.01
             )
             ||
-            // Prime Airdrop claim (strict atomic proof via airdrop_claims matched against admin-configured app_config/public ranges — no arbitrary cap)
+            // Prime Airdrop claim (strict atomic proof via airdrop_claims matched against admin-configured app_config/public ranges — single lookup)
             (
               incoming().diff(existing()).affectedKeys().hasOnly(['depositBalance', 'lastAirdropClaimId', 'updatedAt'])
               && incoming().winningBalance == existing().winningBalance
@@ -500,10 +568,12 @@ service cloud.firestore {
               && incoming().lastAirdropClaimId.matches('^' + uid + '_[a-zA-Z0-9_\\-]+$')
               && !exists(/databases/$(database)/documents/airdrop_claims/$(incoming().lastAirdropClaimId))
               && existsAfter(/databases/$(database)/documents/airdrop_claims/$(incoming().lastAirdropClaimId))
-              && getAfter(/databases/$(database)/documents/airdrop_claims/$(incoming().lastAirdropClaimId)).data.uid == uid
-              && incoming().depositBalance > existing().depositBalance
-              && (incoming().depositBalance - existing().depositBalance) == getAfter(/databases/$(database)/documents/airdrop_claims/$(incoming().lastAirdropClaimId)).data.reward
-              && isValidConfiguredAirdropReward(getAfter(/databases/$(database)/documents/airdrop_claims/$(incoming().lastAirdropClaimId)).data)
+              && isValidUserAirdropClaim(
+                getAfter(/databases/$(database)/documents/airdrop_claims/$(incoming().lastAirdropClaimId)).data,
+                uid,
+                existing().depositBalance,
+                incoming().depositBalance
+              )
             )
             ||
             // Custom Challenge open-cancel or auto-expire self-refund (strict atomic cancel OR delete)
@@ -521,7 +591,8 @@ service cloud.firestore {
                 !existsAfter(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId))
                 || getAfter(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.status == 'cancelled'
               )
-              && (incoming().depositBalance - existing().depositBalance) == get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.entryFee
+              && (incoming().depositBalance - existing().depositBalance) >= (get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.entryFee - 0.01)
+              && (incoming().depositBalance - existing().depositBalance) <= (get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.entryFee + 0.01)
             )
             ||
             // Ludo 1v1 Win Payout Claim (strict atomic proof via ludo_matches)
@@ -541,8 +612,10 @@ service cloud.firestore {
               && get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.p2Paid == true
               && get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.payoutClaimed == false
               && getAfter(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.payoutClaimed == true
-              && (incoming().winningBalance - existing().winningBalance) == get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.winAmount
-              && (incoming().totalEarned - existing().totalEarned) == get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.winAmount
+              && (incoming().winningBalance - existing().winningBalance) >= (get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.winAmount - 0.01)
+              && (incoming().winningBalance - existing().winningBalance) <= (get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.winAmount + 0.01)
+              && (incoming().totalEarned - existing().totalEarned) >= (get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.winAmount - 0.01)
+              && (incoming().totalEarned - existing().totalEarned) <= (get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.winAmount + 0.01)
               && incoming().totalWins == existing().totalWins + 1
               && incoming().matchesPlayed >= existing().matchesPlayed
               && incoming().matchesPlayed <= existing().matchesPlayed + 1
@@ -563,7 +636,8 @@ service cloud.firestore {
               && get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.p1Paid == false
               && get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.status == 'staking'
               && getAfter(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.status == 'cancelled'
-              && (incoming().depositBalance - existing().depositBalance) == get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.betAmount
+              && (incoming().depositBalance - existing().depositBalance) >= (get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.betAmount - 0.01)
+              && (incoming().depositBalance - existing().depositBalance) <= (get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.betAmount + 0.01)
             )
           )
         )
@@ -623,10 +697,10 @@ service cloud.firestore {
               incoming().prime_level is number
               && incoming().prime_level >= 0
               && incoming().prime_level <= 10
-              && exists(/databases/$(database)/documents/users/$(uid))
+              && existsAfter(/databases/$(database)/documents/users/$(uid))
               && incoming().prime_level == (
-                ('prime_level' in get(/databases/$(database)/documents/users/$(uid)).data && get(/databases/$(database)/documents/users/$(uid)).data.prime_level is number)
-                  ? get(/databases/$(database)/documents/users/$(uid)).data.prime_level
+                ('prime_level' in getAfter(/databases/$(database)/documents/users/$(uid)).data && getAfter(/databases/$(database)/documents/users/$(uid)).data.prime_level is number)
+                  ? getAfter(/databases/$(database)/documents/users/$(uid)).data.prime_level
                   : 0
               )
             )
@@ -644,7 +718,7 @@ service cloud.firestore {
           ])
           && (!('photoURL' in incoming()) || (incoming().photoURL is string && incoming().photoURL.size() <= 150000))
           && (!('referralCode' in incoming()) || (incoming().referralCode is string && incoming().referralCode.size() <= 24))
-          && (!('matchesPlayed' in incoming()) || !('matchesPlayed' in existing()) || (incoming().matchesPlayed is number && incoming().matchesPlayed >= existing().matchesPlayed && incoming().matchesPlayed <= existing().matchesPlayed + 1))
+          && (!('matchesPlayed' in incoming()) || !('matchesPlayed' in existing()) || !(existing().matchesPlayed is number) || (incoming().matchesPlayed is number && incoming().matchesPlayed >= existing().matchesPlayed && incoming().matchesPlayed <= existing().matchesPlayed + 1))
           && (
             !incoming().diff(existing()).affectedKeys().hasAny(['prime_level'])
             || (
@@ -660,21 +734,29 @@ service cloud.firestore {
             )
           )
           && (
-            !('referralCount' in incoming())
+            !incoming().diff(existing()).affectedKeys().hasAny(['referralCount'])
             || (
               incoming().referralCount is number
               && incoming().referralCount >= 0
               && exists(/databases/$(database)/documents/users/$(uid))
-              && incoming().referralCount <= get(/databases/$(database)/documents/users/$(uid)).data.referralCount
+              && incoming().referralCount <= (
+                ('referralCount' in get(/databases/$(database)/documents/users/$(uid)).data && get(/databases/$(database)/documents/users/$(uid)).data.referralCount is number)
+                  ? get(/databases/$(database)/documents/users/$(uid)).data.referralCount
+                  : 0
+              )
             )
           )
           && (
-            !('referralEarned' in incoming())
+            !incoming().diff(existing()).affectedKeys().hasAny(['referralEarned'])
             || (
               incoming().referralEarned is number
               && incoming().referralEarned >= 0
               && exists(/databases/$(database)/documents/users/$(uid))
-              && incoming().referralEarned <= get(/databases/$(database)/documents/users/$(uid)).data.referralEarned
+              && incoming().referralEarned <= (
+                ('referralEarned' in get(/databases/$(database)/documents/users/$(uid)).data && get(/databases/$(database)/documents/users/$(uid)).data.referralEarned is number)
+                  ? get(/databases/$(database)/documents/users/$(uid)).data.referralEarned
+                  : 0
+              )
             )
           )
         )
@@ -695,6 +777,7 @@ service cloud.firestore {
     function isSelfAdminEmailKey(emailKey) {
       return isSignedIn()
         && 'email' in request.auth.token
+        && 'email_verified' in request.auth.token
         && request.auth.token.email_verified == true
         && emailKey == request.auth.token.email.lower();
     }
@@ -824,6 +907,7 @@ service cloud.firestore {
       allow list: if hasAdminPerm('matches') || (isSignedIn() && resource.data.uid == request.auth.uid);
       allow create: if isValidId(regId)
         && isNotBanned()
+        && isPhoneVerifiedUser()
         && incoming().uid == request.auth.uid
         && regId == (request.auth.uid + '_' + incoming().matchId)
         && incoming().status == 'joined'
@@ -831,6 +915,7 @@ service cloud.firestore {
       allow update: if isValidId(regId) && (
         hasAdminPerm('matches') || (
           isNotBanned()
+          && isPhoneVerifiedUser()
           && existing().uid == request.auth.uid
           && existing().status == 'refunded'
           && incoming().uid == request.auth.uid
@@ -848,6 +933,7 @@ service cloud.firestore {
       allow list: if hasAnyAdminPerm(['deposits', 'overview']) || (isSignedIn() && resource.data.uid == request.auth.uid);
       allow create: if isValidId(depositId)
         && isNotBanned()
+        && isPhoneVerifiedUser()
         && incoming().uid == request.auth.uid
         && incoming().status == 'pending'
         && incoming().amount is number && incoming().amount >= 10 && incoming().amount <= 100000
@@ -872,6 +958,7 @@ service cloud.firestore {
       allow list: if hasAnyAdminPerm(['withdrawals', 'overview']) || (isSignedIn() && resource.data.uid == request.auth.uid);
       allow create: if isValidId(withdrawId)
         && isNotBanned()
+        && isPhoneVerifiedUser()
         && incoming().uid == request.auth.uid
         && incoming().status == 'pending'
         && incoming().amount is number && incoming().amount >= 10 && incoming().amount <= 100000
@@ -1923,7 +2010,13 @@ service cloud.firestore {
             + get(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
           - (getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
             + getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
-        ) == incoming().betAmount;
+        ) >= (incoming().betAmount - 0.01)
+        && (
+          (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
+            + get(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
+          - (getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
+            + getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
+        ) <= (incoming().betAmount + 0.01);
 
       allow update: if isValidId(matchId) && isValidLudoMatch(incoming(), matchId) && (
         hasAnyAdminPerm(['ludo_settings', 'matches', 'overview']) || (
@@ -1955,7 +2048,13 @@ service cloud.firestore {
                   + get(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
                 - (getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
                   + getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
-              ) == existing().betAmount
+              ) >= (existing().betAmount - 0.01)
+              && (
+                (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
+                  + get(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
+                - (getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
+                  + getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
+              ) <= (existing().betAmount + 0.01)
             )
             ||
             // Transition 2: P2 Cancels Unstaked Match After 5s Deadline (P2 gets refunded)

@@ -1158,8 +1158,8 @@ function setupPhoneVerifyModalHandlers() {
       input?.focus();
       return showErr(
         t(
-          "সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)।",
-          "Please enter a valid 11-digit Bangladeshi mobile number (e.g. 017XXXXXXXX).",
+          "সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (শুরুতে 013, 014, 015, 016, 017, 018 বা 019 থাকতে হবে)।",
+          "Please enter a valid 11-digit BD number starting with 013, 014, 015, 016, 017, 018, or 019.",
           lang
         )
       );
@@ -5561,7 +5561,7 @@ async function claimQuestReward(questId) {
         createdAt: serverTimestamp()
       });
       tx.update(uRef, {
-        depositBalance: Number(uData.depositBalance || 0) + reward,
+        depositBalance: Math.round((Number(uData.depositBalance || 0) + reward) * 100) / 100,
         lastQuestClaimId: claimId,
         updatedAt: serverTimestamp()
       });
@@ -5572,7 +5572,7 @@ async function claimQuestReward(questId) {
         uid: state.user.uid,
         type: "quest_bonus",
         amount: reward,
-        title: `মিশন বোনাস: ${quest.title}`,
+        title: `মিশন বোনাস: ${String(quest.title || "Quest")}`.slice(0, 150),
         description: `${quest.cycle === "weekly" ? "সাপ্তাহিক" : "ডেইলি"} মিশন (${prog.periodKey})`,
         balanceType: "deposit",
         createdAtMs: Date.now(),
@@ -7044,15 +7044,24 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
     const teamName = ignInputs[0].slice(0, 50);
 
     if (submitBtn) submitBtn.disabled = true;
+    let joinDiag = { stage: "init", code: "", issues: [], snap: null };
     try {
       const runJoinTx = async () =>
         runTransaction(db, async (tx) => {
+        joinDiag = { stage: "read", code: "", issues: [], snap: null };
         const uRef = doc(db, "users", state.user.uid);
         const mRef = doc(db, "matches", match.id);
         const regRef = doc(db, "registrations", `${state.user.uid}_${match.id}`);
         const lRef = doc(db, "leaderboard", state.user.uid);
+        const cfgRef = doc(db, "app_config", "public");
 
-        const [uSnap, mSnap, regSnap, lSnap] = await Promise.all([tx.get(uRef), tx.get(mRef), tx.get(regRef), tx.get(lRef)]);
+        const [uSnap, mSnap, regSnap, lSnap, cfgSnap] = await Promise.all([
+          tx.get(uRef),
+          tx.get(mRef),
+          tx.get(regRef),
+          tx.get(lRef),
+          tx.get(cfgRef)
+        ]);
         if (!uSnap.exists() || !mSnap.exists()) throw new Error("ম্যাচ বা ইউজার পাওয়া যায়নি।");
         if (regSnap.exists() && regSnap.data().status !== "refunded") {
           throw new Error("আপনি ইতিমধ্যে এই ম্যাচে জয়েন করেছেন!");
@@ -7060,6 +7069,16 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
 
         const uData = uSnap.data();
         const mData = mSnap.data();
+        const serverCfgData = cfgSnap.exists() ? cfgSnap.data() : null;
+        if (uData.banned === true) {
+          joinDiag.code = "J-BAN";
+          throw new Error("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।");
+        }
+        const rawSrvPhone = String(uData.phone || "").trim();
+        if (uData.phoneVerified !== true || !BD_PHONE_REGEX.test(rawSrvPhone)) {
+          joinDiag.code = uData.phoneVerified === true ? "J-PHONE-FMT" : "J-PHONE";
+          throw new Error("ম্যাচে জয়েন করতে আগে বৈধ ১১ ডিজিটের মোবাইল নম্বর (013, 014, 015, 016, 017, 018 বা 019 দিয়ে শুরু) ভেরিফাই করুন।");
+        }
         if (mData.status !== "upcoming" || (Number(mData.startTime || 0) > 0 && Date.now() >= Number(mData.startTime))) {
           throw new Error("এই ম্যাচের সময় শুরু হয়ে গেছে, এখন জয়েন করা যাবে না।");
         }
@@ -7083,11 +7102,11 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
         if (depBal + winBal < feeVal) throw new Error("পর্যাপ্ত ব্যালেন্স নেই!");
 
         if (depBal >= feeVal) {
-          depBal -= feeVal;
+          depBal = Math.round((depBal - feeVal) * 100) / 100;
         } else {
           const rem = feeVal - depBal;
           depBal = 0;
-          winBal -= rem;
+          winBal = Math.round((winBal - rem) * 100) / 100;
         }
 
         const rawPhoto = String(uData.photoURL || "").trim();
@@ -7095,7 +7114,7 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
         const memberName = String(uData.name || uData.ign || teamName || "Player").slice(0, 60);
         const memberHandle = String(uData.username || `player_${uData.numericId || ""}`).replace(/^@+/, "").slice(0, 40);
         const memberNumericId = Number(uData.numericId || 0);
-        const primeUpdate = buildPrimeSpendPatch(uData, feeVal);
+        const primeUpdate = buildPrimeSpendPatch(uData, feeVal, serverCfgData);
         const myMemberObj = {
           uid: state.user.uid,
           numericId: memberNumericId,
@@ -7193,10 +7212,74 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
           };
         }
 
-        const nextMatchesPlayed = Number(uData.matchesPlayed || 0) + 1;
+        const nextMatchesPlayed = Math.max(0, Math.floor(Number(uData.matchesPlayed || 0))) + 1;
         const curMonth = getCurrentMonthKey();
         const lData = lSnap.exists() ? lSnap.data() : {};
+        const prevLbMatches = lSnap.exists() && Number.isFinite(Number(lData.matchesPlayed))
+          ? Math.max(0, Math.floor(Number(lData.matchesPlayed)))
+          : null;
+        const nextLbMatches = prevLbMatches === null ? nextMatchesPlayed : prevLbMatches + 1;
         const nextMonthlyMatches = (lData.monthlyKey === curMonth ? Number(lData.monthlyMatches || 0) : 0) + 1;
+
+        // Collect exhaustive pre-commit schema diagnostics (used only if rules reject commit)
+        const issues = [];
+        if (auth.currentUser?.uid !== state.user.uid) issues.push("UID-DIFF");
+        if (typeof uData.numericId !== "number" || uData.numericId < 100000) issues.push("U-NID");
+        if (typeof uData.email !== "string" || uData.email.length > 160) issues.push("U-MAIL");
+        if (typeof uData.name !== "string" || uData.name.length > 80) issues.push("U-NAME");
+        if (typeof uData.depositBalance !== "number" || uData.depositBalance < 0) issues.push("U-DEP");
+        if (typeof uData.winningBalance !== "number" || uData.winningBalance < 0) issues.push("U-WIN");
+        if (typeof uData.totalKills !== "number" || uData.totalKills < 0) issues.push("U-TK");
+        if (typeof uData.totalWins !== "number" || uData.totalWins < 0) issues.push("U-TW");
+        if (typeof uData.matchesPlayed !== "number" || uData.matchesPlayed < 0) issues.push("U-MP");
+        if (typeof uData.totalEarned !== "number" || uData.totalEarned < 0) issues.push("U-TE");
+        if ("lifetime_spent" in uData && (typeof uData.lifetime_spent !== "number" || uData.lifetime_spent < 0)) issues.push("U-LS");
+        if ("prime_level" in uData && (typeof uData.prime_level !== "number" || uData.prime_level < 0 || uData.prime_level > 10)) issues.push("U-PL");
+        if ("prime_updated_at" in uData && (typeof uData.prime_updated_at !== "number" || uData.prime_updated_at < 0)) issues.push("U-PU");
+        if ("primeBadgeEquipped" in uData && typeof uData.primeBadgeEquipped !== "boolean") issues.push("U-PB");
+        if ("airdropStartMap" in uData && (typeof uData.airdropStartMap !== "object" || uData.airdropStartMap === null || Array.isArray(uData.airdropStartMap))) issues.push("U-AM");
+        if ("lastAirdropClaimId" in uData && (typeof uData.lastAirdropClaimId !== "string" || uData.lastAirdropClaimId.length > 196)) issues.push("U-AC");
+        if ("avatarId" in uData && (typeof uData.avatarId !== "string" || uData.avatarId.length > 24)) issues.push("U-AV");
+        if ("bookmarkedMatches" in uData && (!Array.isArray(uData.bookmarkedMatches) || uData.bookmarkedMatches.length > 50)) issues.push("U-BM");
+        if ("lastLudoClaimMatchId" in uData && (typeof uData.lastLudoClaimMatchId !== "string" || uData.lastLudoClaimMatchId.length > 196)) issues.push("U-LC");
+        if ("lastLudoRefundMatchId" in uData && (typeof uData.lastLudoRefundMatchId !== "string" || uData.lastLudoRefundMatchId.length > 196)) issues.push("U-LR");
+        if ("lastChallengeRefundId" in uData && (typeof uData.lastChallengeRefundId !== "string" || uData.lastChallengeRefundId.length > 196)) issues.push("U-CR");
+        if (rawPhoto.length > 150000) issues.push("U-PIC");
+        if (String(uData.coverUrl || "").length > 200000) issues.push("U-COV");
+        if (uData.banned !== false) issues.push("U-BAN");
+        if (typeof mData.entryFee !== "number") issues.push("M-FEE");
+        if (typeof mData.totalPrize !== "number") issues.push("M-PRZ");
+        if (typeof mData.filledSlots !== "number") issues.push("M-FIL");
+        if (!Array.isArray(mData.takenSlots)) issues.push("M-TKN");
+        if (mData.status !== "upcoming") issues.push("M-ST");
+        if (lSnap.exists() && lData.referralCode && String(lData.referralCode).length > 24) issues.push("L-REF");
+        if (lSnap.exists() && lData.photoURL && String(lData.photoURL).length > 150000) issues.push("L-PIC");
+        if (lSnap.exists() && typeof lData.matchesPlayed !== "number" && lData.matchesPlayed !== undefined) issues.push("L-MP");
+        if (String(mData.title || "").length > 140) issues.push("T-TTL");
+        if (feeVal < 0 || feeVal > 100000) issues.push("T-AMT");
+        joinDiag = {
+          stage: "commit",
+          code: issues.length ? issues[0] : "J-COMMIT",
+          issues,
+          snap: {
+            uid: state.user.uid,
+            uExists: true,
+            lExists: lSnap.exists(),
+            regExists: regSnap.exists(),
+            regStatus: regSnap.exists() ? String(regSnap.data()?.status || "") : "",
+            uDep: uData.depositBalance,
+            uWin: uData.winningBalance,
+            uMp: uData.matchesPlayed,
+            uLs: Number(uData.lifetime_spent || 0),
+            uPl: Number(uData.prime_level || 0),
+            uName: String(uData.name || "Player").slice(0, 80),
+            lMp: prevLbMatches,
+            lPl: lSnap.exists() ? (lData.prime_level ?? null) : null,
+            nextPl: primeUpdate.nextLevel,
+            hasPhone: Boolean(uData.phoneVerified === true),
+            feeVal
+          }
+        };
 
         const uJoinPatch = {
           depositBalance: depBal,
@@ -7207,23 +7290,22 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
         };
         tx.update(uRef, uJoinPatch);
 
-        tx.set(
-          lRef,
-          {
-            uid: state.user.uid,
-            numericId: uData.numericId,
-            name: uData.name || "Player",
-            ign: uData.ign || ignInputs[0] || "",
-            username: uData.username || `player_${uData.numericId}`,
-            avatarId: uData.avatarId || "initial",
-            photoURL: rawPhoto.slice(0, 145000),
-            matchesPlayed: nextMatchesPlayed,
-            prime_level: primeUpdate.nextLevel,
-            monthlyKey: curMonth,
-            monthlyMatches: nextMonthlyMatches
-          },
-          { merge: true }
-        );
+        const lbPayload = {
+          uid: state.user.uid,
+          name: String(uData.name || "Player").slice(0, 80),
+          ign: uData.ign || ignInputs[0] || "",
+          username: uData.username || `player_${uData.numericId}`,
+          avatarId: uData.avatarId || "initial",
+          photoURL: rawPhoto.slice(0, 145000),
+          matchesPlayed: nextLbMatches,
+          prime_level: primeUpdate.nextLevel,
+          monthlyKey: curMonth,
+          monthlyMatches: nextMonthlyMatches
+        };
+        if (!lSnap.exists()) {
+          lbPayload.numericId = uData.numericId;
+        }
+        tx.set(lRef, lbPayload, { merge: true });
 
         tx.update(mRef, {
           filledSlots: nextFilledSlots,
@@ -7260,12 +7342,13 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
           uid: state.user.uid,
           type: "match_join",
           amount: -feeVal,
-          title:
+          title: (
             feeVal <= 0
-              ? `ম্যাচ জয়েন (FREE): ${mData.title}`
+              ? `ম্যাচ জয়েন (FREE): ${mData.title || "Match"}`
               : isRandomSoloSubmit
-              ? `ম্যাচ জয়েন (Random Solo): ${mData.title}`
-              : `ম্যাচ জয়েন: ${mData.title}`,
+              ? `ম্যাচ জয়েন (Random Solo): ${mData.title || "Match"}`
+              : `ম্যাচ জয়েন: ${mData.title || "Match"}`
+          ).slice(0, 150),
           description: `স্লট #${finalSlotNum} · ${ignInputs.join(", ").slice(0, 80)}`,
           balanceType: "deposit",
           createdAtMs: Date.now(),
@@ -7302,8 +7385,14 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
       const lowerMsg = rawMsg.toLowerCase();
       const isPerm = rawCode.includes("permission-denied") || lowerMsg.includes("insufficient permissions") || lowerMsg.includes("permission denied");
       const isOffline = isOfflineFirestoreErr(err);
-      const isBanned = Boolean(state.profile?.banned);
-      const isPhoneIssue = !state.profile?.phoneVerified || !normalizeBdPhoneInput(state.profile?.phone || "").valid;
+      const isBanned = Boolean(state.profile?.banned) || joinDiag.code === "J-BAN";
+      const isPhoneIssue =
+        joinDiag.code === "J-PHONE" ||
+        joinDiag.code === "J-PHONE-FMT" ||
+        !state.profile?.phoneVerified ||
+        !BD_PHONE_REGEX.test(String(state.profile?.phone || "").trim()) ||
+        !normalizeBdPhoneInput(state.profile?.phone || "").valid ||
+        lowerMsg.includes("মোবাইল নম্বর");
       const isBalanceIssue = lowerMsg.includes("ব্যালেন্স নেই") || lowerMsg.includes("balance");
       const isSlotIssue = lowerMsg.includes("স্লট");
       const isAlreadyJoined = lowerMsg.includes("ইতিমধ্যে এই ম্যাচে");
@@ -7326,16 +7415,105 @@ function openJoinMatchModal(matchId, preselectedSlot = null) {
             { label: "Fix Now · ডিপোজিট করুন", cls: "btn-primary", onClick: () => { closeModal("joinMatchModal"); navigateTo("wallet"); } }
           ]
         });
+      } else if (isPhoneIssue) {
+        renderJoinAlert({
+          tone: "warning",
+          title: "মোবাইল নম্বর ভেরিফাই প্রয়োজন",
+          message: "ম্যাচে জয়েন করতে বৈধ ১১ ডিজিটের মোবাইল নম্বর (013, 014, 015, 016, 017, 018 বা 019 দিয়ে শুরু) ভেরিফাই করুন।",
+          actions: [
+            { label: "Fix Now · নম্বর ভেরিফাই করুন", cls: "btn-sky", onClick: () => { closeModal("joinMatchModal"); navigateTo("profile"); openEditInfoModal("info"); } }
+          ]
+        });
       } else if (isPerm) {
-        const detail = isPhoneIssue
-          ? "আপনার অ্যাকাউন্টের মোবাইল নম্বর বা প্রোফাইল তথ্য সঠিকভাবে যাচাই করা নেই। প্রোফাইল ঠিক করে অথবা সাপোর্টে যোগাযোগ করে দ্রুত সমাধান করুন।"
-          : "আপনার অ্যাকাউন্টের সেশন বা ম্যাচ ডেটা সিঙ্কে সাময়িক সমস্যা হয়েছে। একবার আবার লগইন করুন অথবা আমাদের সাপোর্ট টিমকে জানান।";
+        let probeTag = "";
+        if (joinDiag.stage === "commit" && joinDiag.snap && state.user?.uid) {
+          const s = joinDiag.snap;
+          const uRef = doc(db, "users", s.uid);
+          const lRef = doc(db, "leaderboard", s.uid);
+          const isDenied = (e) => String(e?.code || e?.message || "").toLowerCase().includes("permission");
+          try {
+            await updateDoc(uRef, { updatedAt: serverTimestamp() });
+          } catch (eU) {
+            if (isDenied(eU)) probeTag = "P-U";
+          }
+          if (!probeTag && s.lExists) {
+            try {
+              await updateDoc(lRef, { uid: s.uid });
+            } catch (eL) {
+              if (isDenied(eL)) probeTag = "P-L";
+            }
+          }
+          if (!probeTag) {
+            try {
+              await updateDoc(uRef, {
+                depositBalance: s.uDep,
+                winningBalance: s.uWin,
+                matchesPlayed: s.uMp,
+                lifetime_spent: s.uLs,
+                prime_level: s.uPl,
+                prime_updated_at: Date.now(),
+                updatedAt: serverTimestamp()
+              });
+            } catch (eUS) {
+              if (isDenied(eUS)) {
+                const subFail = [];
+                try {
+                  await updateDoc(uRef, { depositBalance: s.uDep, winningBalance: s.uWin, updatedAt: serverTimestamp() });
+                } catch (e1) { if (isDenied(e1)) subFail.push("BAL"); }
+                try {
+                  await updateDoc(uRef, { matchesPlayed: s.uMp, updatedAt: serverTimestamp() });
+                } catch (e2) { if (isDenied(e2)) subFail.push("MP"); }
+                try {
+                  await updateDoc(uRef, { lifetime_spent: s.uLs, prime_level: s.uPl, updatedAt: serverTimestamp() });
+                } catch (e3) { if (isDenied(e3)) subFail.push("LSPL"); }
+                try {
+                  await updateDoc(uRef, { lifetime_spent: s.uLs, prime_level: s.uPl, prime_updated_at: Date.now(), updatedAt: serverTimestamp() });
+                } catch (e4) { if (isDenied(e4)) subFail.push("PU"); }
+                probeTag = `P-US:${subFail.join("+") || "MIX"}:ls${s.uLs},pl${s.uPl},nx${s.nextPl}`;
+              }
+            }
+          }
+          if (!probeTag && s.lExists) {
+            try {
+              await runTransaction(db, async (ptx) => {
+                const pu = await ptx.get(uRef);
+                const pl = await ptx.get(lRef);
+                if (!pu.exists() || !pl.exists()) return;
+                const pd = pu.data();
+                const pld = pl.data();
+                ptx.update(uRef, {
+                  depositBalance: pd.depositBalance,
+                  winningBalance: pd.winningBalance,
+                  matchesPlayed: pd.matchesPlayed,
+                  lifetime_spent: Number(pd.lifetime_spent || 0),
+                  prime_level: Number(pd.prime_level || 0),
+                  prime_updated_at: Date.now(),
+                  updatedAt: serverTimestamp()
+                });
+                ptx.set(lRef, {
+                  uid: s.uid,
+                  name: String(pd.name || "Player").slice(0, 80),
+                  matchesPlayed: Number(pld.matchesPlayed || 0),
+                  prime_level: Number(pd.prime_level || 0)
+                }, { merge: true });
+              });
+            } catch (eUL) {
+              if (isDenied(eUL)) probeTag = "P-UL";
+            }
+          }
+          if (!probeTag) {
+            probeTag = s.regExists ? `P-MRT-R:${s.regStatus || "none"}` : (s.lExists ? "P-MRT" : "P-MRT-NEWL");
+          }
+        }
+        const issueStr = joinDiag.issues.length ? joinDiag.issues.join(",") : "";
+        const refTag = [probeTag, issueStr].filter(Boolean).join("/") || joinDiag.code || "J-PERM";
+        console.warn("Match join permission-denied:", rawCode, rawMsg, refTag, joinDiag);
         renderJoinAlert({
           tone: "error",
           title: "অ্যাকাউন্ট যাচাই প্রয়োজন",
-          message: detail,
+          message: `আপনার অ্যাকাউন্টের সেশন বা ম্যাচ ডেটা সিঙ্কে সাময়িক সমস্যা হয়েছে। একবার আবার লগইন করুন অথবা সাপোর্টে জানান (Ref: ${refTag})।`,
           actions: [
-            { label: "Fix Now · প্রোফাইল দেখুন", cls: "btn-sky", onClick: () => { closeModal("joinMatchModal"); navigateTo("profile"); if (isPhoneIssue) openEditInfoModal("info"); } },
+            { label: "Fix Now · প্রোফাইল দেখুন", cls: "btn-sky", onClick: () => { closeModal("joinMatchModal"); navigateTo("profile"); } },
             { label: "Contact Support", cls: "btn-outline", onClick: () => { closeModal("joinMatchModal"); openDirectSupportModal(); } }
           ]
         });
@@ -7984,7 +8162,7 @@ async function claimDailyBonus() {
       }
       const nowMs = Date.now();
       tx.update(uRef, {
-        depositBalance: Number(uData.depositBalance || 0) + amount,
+        depositBalance: Math.round((Number(uData.depositBalance || 0) + amount) * 100) / 100,
         lastDailyClaim: nowMs,
         updatedAt: serverTimestamp()
       });
@@ -8068,7 +8246,7 @@ async function applyReferralCode(code, silent = false) {
       const nowMs = Date.now();
       tx.update(uRef, {
         referredBy: cleanCode,
-        depositBalance: Number(uData.depositBalance || 0) + bonus,
+        depositBalance: Math.round((Number(uData.depositBalance || 0) + bonus) * 100) / 100,
         updatedAt: serverTimestamp()
       });
       const txId = `tx_ref_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
@@ -8149,13 +8327,13 @@ async function syncUnclaimedReferrerRewards() {
           const bonus = Math.min(500, Math.max(0, Number(evData.bonusAmount ?? state.appConfig.limits?.referralBonusAmount ?? 15)));
           const nowMs = Date.now();
           const nextRefCount = Number(uData.referralCount || 0) + 1;
-          const nextRefEarned = Number(uData.referralEarned || 0) + bonus;
+          const nextRefEarned = Math.round((Number(uData.referralEarned || 0) + bonus) * 100) / 100;
           tx.update(evRef, {
             claimedByReferrer: true,
             claimedAtMs: nowMs
           });
           tx.update(uRef, {
-            depositBalance: Number(uData.depositBalance || 0) + bonus,
+            depositBalance: Math.round((Number(uData.depositBalance || 0) + bonus) * 100) / 100,
             referralCount: nextRefCount,
             referralEarned: nextRefEarned,
             lastReferralClaimUid: ev.id,
@@ -8269,6 +8447,7 @@ function setupWalletForms() {
       await runTransaction(db, async (tx) => {
         const uRef = doc(db, "users", state.user.uid);
         const uSnap = await tx.get(uRef);
+        if (!uSnap.exists()) throw new Error("ইউজার প্রোফাইল পাওয়া যায়নি।");
         const uData = uSnap.data();
         let depBal = Number(uData.depositBalance || 0);
         let winBal = Number(uData.winningBalance || 0);
@@ -8281,6 +8460,8 @@ function setupWalletForms() {
           depBal = 0;
           winBal -= rem;
         }
+        depBal = Math.max(0, Math.round(depBal * 100) / 100);
+        winBal = Math.max(0, Math.round(winBal * 100) / 100);
 
         const primeUpdate = buildPrimeSpendPatch(uData, Number(pkg.price || 0));
         tx.update(uRef, {
@@ -8312,7 +8493,7 @@ function setupWalletForms() {
           uid: state.user.uid,
           type: "topup",
           amount: -Number(pkg.price),
-          title: `ডায়মন্ড শপ: ${pkg.name}`,
+          title: `ডায়মন্ড শপ: ${String(pkg.name || "Diamond")}`.slice(0, 150),
           description: `Player UID: ${playerUid}`,
           balanceType: "deposit",
           createdAtMs: Date.now(),
@@ -8370,6 +8551,7 @@ function setupWalletForms() {
       await runTransaction(db, async (tx) => {
         const uRef = doc(db, "users", state.user.uid);
         const uSnap = await tx.get(uRef);
+        if (!uSnap.exists()) throw new Error("ইউজার প্রোফাইল পাওয়া যায়নি।");
         const uData = uSnap.data();
         let depBal = Number(uData.depositBalance || 0);
         let winBal = Number(uData.winningBalance || 0);
@@ -8382,6 +8564,8 @@ function setupWalletForms() {
           depBal = 0;
           winBal -= rem;
         }
+        depBal = Math.max(0, Math.round(depBal * 100) / 100);
+        winBal = Math.max(0, Math.round(winBal * 100) / 100);
 
         const primeUpdate = buildPrimeSpendPatch(uData, Number(prod.price || 0));
         tx.update(uRef, {
@@ -8414,7 +8598,7 @@ function setupWalletForms() {
           uid: state.user.uid,
           type: "topup",
           amount: -Number(prod.price),
-          title: `শপ অর্ডার: ${prod.name}`,
+          title: `শপ অর্ডার: ${String(prod.name || "Shop Product")}`.slice(0, 150),
           description: `Player UID: ${playerUid}`,
           balanceType: "deposit",
           createdAtMs: Date.now(),
@@ -8441,12 +8625,13 @@ function setupWalletForms() {
     if (state.profile.banned) return showToast("আপনার অ্যাকাউন্ট ব্যান অবস্থায় রয়েছে।", "error");
     const submitBtn = e.target.querySelector('button[type="submit"]');
     const amount = Number(document.getElementById("depAmount").value);
-    const senderPhone = document.getElementById("depSenderPhone").value.trim();
+    const depPhoneNorm = normalizeBdPhoneInput(document.getElementById("depSenderPhone").value.trim());
+    const senderPhone = depPhoneNorm.phone;
     const trxId = document.getElementById("depTrxId").value.trim().toUpperCase().slice(0, 60);
     const { minDeposit, maxDeposit } = state.appConfig.limits;
 
-    if (!BD_PHONE_REGEX.test(senderPhone)) {
-      return showToast("সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)।", "error");
+    if (!depPhoneNorm.valid) {
+      return showToast("সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (শুরুতে 013, 014, 015, 016, 017, 018 বা 019 থাকতে হবে)।", "error");
     }
     if (!Number.isFinite(amount) || amount < minDeposit || amount > maxDeposit) {
       return showToast(`ডিপোজিট ৳${minDeposit} থেকে ৳${maxDeposit}-এর মধ্যে হতে হবে।`, "warning");
@@ -8508,12 +8693,13 @@ function setupWalletForms() {
     if (!elig.allowed) {
       return showToast(elig.blockReason || "এই মুহূর্তে উইথড্র চালু নেই।", "warning");
     }
-    const phone = document.getElementById("wdPhone").value.trim();
+    const wdPhoneNorm = normalizeBdPhoneInput(document.getElementById("wdPhone").value.trim());
+    const phone = wdPhoneNorm.phone;
     const amount = Number(document.getElementById("wdAmount").value);
     const { minWithdraw, maxWithdraw } = state.appConfig.limits;
 
-    if (!BD_PHONE_REGEX.test(phone)) {
-      return showToast("সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর দিন (013–019...)।", "error");
+    if (!wdPhoneNorm.valid) {
+      return showToast("সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (শুরুতে 013, 014, 015, 016, 017, 018 বা 019 থাকতে হবে)।", "error");
     }
     if (!Number.isFinite(amount) || amount < minWithdraw || amount > maxWithdraw) {
       return showToast(`উইথড্র ৳${minWithdraw} থেকে ৳${maxWithdraw}-এর মধ্যে হতে হবে।`, "warning");
@@ -8528,11 +8714,12 @@ function setupWalletForms() {
       await runTransaction(db, async (tx) => {
         const uRef = doc(db, "users", state.user.uid);
         const uSnap = await tx.get(uRef);
+        if (!uSnap.exists()) throw new Error("ইউজার প্রোফাইল পাওয়া যায়নি।");
         const curWin = Number(uSnap.data().winningBalance || 0);
         if (curWin < amount) throw new Error("পর্যাপ্ত উইনিং ব্যালেন্স নেই!");
 
         tx.update(uRef, {
-          winningBalance: curWin - amount,
+          winningBalance: Math.max(0, Math.round((curWin - amount) * 100) / 100),
           updatedAt: serverTimestamp()
         });
         tx.set(doc(db, "withdrawals", wdId), {
@@ -8604,7 +8791,7 @@ function setupWalletForms() {
         tx.update(pRef, { usedCount: Number(pData.usedCount || 0) + 1 });
         tx.set(claimRef, { uid: state.user.uid, code, amount: bonus, createdAtMs: nowMs, createdAt: serverTimestamp() });
         tx.update(uRef, {
-          depositBalance: Number(uSnap.data().depositBalance || 0) + bonus,
+          depositBalance: Math.round((Number(uSnap.data().depositBalance || 0) + bonus) * 100) / 100,
           lastPromoClaimId: claimId,
           updatedAt: serverTimestamp()
         });
@@ -9130,11 +9317,33 @@ function getPrimeProgress(profileObj) {
   return { spent, level, current, next, remaining, pct, isMax: false };
 }
 
-function buildPrimeSpendPatch(uData, spentDeltaRaw) {
+function calcPrimeLevelFromServerConfig(spentRaw, serverCfgData) {
+  const spent = Math.max(0, Number(spentRaw || 0));
+  const rawMap = serverCfgData?.primeSettings?.levelThresholds || {};
+  const threshold = (lvl, fallback) => {
+    const val = rawMap[String(lvl)];
+    return typeof val === "number" && Number.isFinite(val) && val > 0 ? val : fallback;
+  };
+  if (spent >= threshold(10, 45000)) return 10;
+  if (spent >= threshold(9, 28000)) return 9;
+  if (spent >= threshold(8, 17000)) return 8;
+  if (spent >= threshold(7, 10000)) return 7;
+  if (spent >= threshold(6, 6000)) return 6;
+  if (spent >= threshold(5, 3500)) return 5;
+  if (spent >= threshold(4, 2000)) return 4;
+  if (spent >= threshold(3, 1000)) return 3;
+  if (spent >= threshold(2, 500)) return 2;
+  if (spent >= threshold(1, 200)) return 1;
+  return 0;
+}
+
+function buildPrimeSpendPatch(uData, spentDeltaRaw, serverCfgData = null) {
   const delta = Math.max(0, Number(spentDeltaRaw || 0));
   const prevSpent = Math.max(0, Number(uData?.lifetime_spent || 0));
   const nextSpent = Math.round((prevSpent + delta) * 100) / 100;
-  const nextLevel = calcPrimeLevel(nextSpent);
+  const calcLvl = serverCfgData ? calcPrimeLevelFromServerConfig(nextSpent, serverCfgData) : calcPrimeLevel(nextSpent);
+  const prevLvl = Math.max(0, Math.min(10, Math.floor(Number(uData?.prime_level || 0))));
+  const nextLevel = Math.max(prevLvl, calcLvl);
   if (delta <= 0) {
     return { patch: {}, nextSpent: prevSpent, nextLevel: Math.max(resolveUserPrimeLevel(uData), nextLevel), upgraded: false };
   }
@@ -9790,50 +9999,193 @@ async function claimAirdropReward(drop) {
   state.airdropLastWon = null;
   renderPrimeView();
 
+  const adDiag = {
+    stage: "pre",
+    safeDropId,
+    claimId,
+    source: String(drop.source || "level"),
+    level: Math.max(0, Math.min(10, Math.floor(Number(drop.level || 0)))),
+    minB,
+    maxB,
+    reward,
+    depType: "",
+    winType: "",
+    ban: "",
+    curDep: null,
+    nextDep: null,
+    titleLen: 0,
+    txBytes: 0,
+    txId: ""
+  };
+
+  let claimPayload = null;
+  let txPayload = null;
+  let txIdSaved = "";
+
   try {
     await new Promise((res) => setTimeout(res, 720)); // Dramatic crate lift/burst animation
     await runTransaction(db, async (tx) => {
       const uRef = doc(db, "users", state.user.uid);
       const cRef = doc(db, "airdrop_claims", claimId);
+      adDiag.stage = "get";
       const [uSnap, cSnap] = await Promise.all([tx.get(uRef), tx.get(cRef)]);
       if (cSnap.exists()) throw new Error("এই ড্রপটি আগেই ওপেন করা হয়েছে!");
       if (!uSnap.exists()) throw new Error("ইউজার প্রোফাইল পাওয়া যায়নি!");
-      const curDep = Number(uSnap.data().depositBalance || 0);
-      tx.set(cRef, {
+      const uData = uSnap.data() || {};
+      const curDep = Number(uData.depositBalance || 0);
+      const safeTitle = String(drop.title || "Prime Airdrop").slice(0, 80);
+      const safeLabel = String(drop.levelLabel || "Drop").slice(0, 40);
+      const nextDep = Math.round((curDep + reward) * 100) / 100;
+      const nowMs = Date.now();
+      const txTitle = `${safeTitle} (${safeLabel}) এয়ারড্রপ বোনাস`.slice(0, 150);
+      const txId = `tx_ad_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
+      txIdSaved = txId;
+      adDiag.depType = typeof uData.depositBalance;
+      adDiag.winType = typeof uData.winningBalance;
+      adDiag.ban = uData.banned === true ? "1" : (uData.banned === false ? "0" : typeof uData.banned);
+      adDiag.curDep = curDep;
+      adDiag.nextDep = nextDep;
+      adDiag.titleLen = txTitle.length;
+      try { adDiag.txBytes = new TextEncoder().encode(txTitle).length; } catch (_) { adDiag.txBytes = txTitle.length; }
+      adDiag.txId = txId;
+      adDiag.stage = "commit";
+
+      claimPayload = {
         uid: state.user.uid,
         dropId: safeDropId,
-        title: String(drop.title || "Prime Airdrop").slice(0, 80),
-        level: Number(drop.level || 0),
-        source: drop.source || "level",
+        title: safeTitle,
+        level: adDiag.level,
+        source: adDiag.source,
         spendRequired: Number(drop.spendRequired || 0),
         minBonus: minB,
         maxBonus: maxB,
         reward,
-        claimedAtMs: Date.now(),
+        claimedAtMs: nowMs,
         createdAt: serverTimestamp()
-      });
-      tx.update(uRef, {
-        depositBalance: curDep + reward,
-        lastAirdropClaimId: claimId,
-        updatedAt: serverTimestamp()
-      });
-      const txId = `tx_ad_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      tx.set(doc(db, "transactions", txId), {
+      };
+      txPayload = {
         id: txId,
         uid: state.user.uid,
         type: "airdrop_bonus",
         claimId,
         amount: reward,
-        note: `${drop.title} (${drop.levelLabel}) এয়ারড্রপ বোনাস`,
-        createdAtMs: Date.now(),
+        title: txTitle,
+        description: `Prime Airdrop থেকে ৳${reward} গেম ব্যালেন্সে যোগ হয়েছে`,
+        balanceType: "deposit",
+        note: txTitle,
+        createdAtMs: nowMs,
         createdAt: serverTimestamp()
+      };
+
+      tx.set(cRef, claimPayload);
+      tx.update(uRef, {
+        depositBalance: nextDep,
+        lastAirdropClaimId: claimId,
+        updatedAt: serverTimestamp()
       });
+      tx.set(doc(db, "transactions", txId), txPayload);
     });
     playUiSound("reward");
     state.airdropLastWon = { dropId: drop.id, title: drop.title, reward };
     showToast(`অভিনন্দন! ${drop.title} থেকে ৳${reward} বোনাস পেয়েছেন!`, "success");
   } catch (err) {
-    showToast("ড্রপ ওপেন করা যায়নি: " + (err.message || ""), "error");
+    const rawCode = String(err?.code || "").toLowerCase();
+    const rawMsg = String(err?.message || "");
+    const isPerm = rawCode.includes("permission") || rawMsg.toLowerCase().includes("insufficient permissions");
+    if (isPerm && adDiag.stage === "commit" && claimPayload && txPayload) {
+      let cuOk = false;
+      let cuCode = "";
+      try {
+        await runTransaction(db, async (tx2) => {
+          const uRef2 = doc(db, "users", state.user.uid);
+          const cRef2 = doc(db, "airdrop_claims", claimId);
+          const [uSnap2, cSnap2] = await Promise.all([tx2.get(uRef2), tx2.get(cRef2)]);
+          if (cSnap2.exists()) throw new Error("এই ড্রপটি আগেই ওপেন করা হয়েছে!");
+          if (!uSnap2.exists()) throw new Error("ইউজার প্রোফাইল পাওয়া যায়নি!");
+          const curDep2 = Number(uSnap2.data().depositBalance || 0);
+          const nextDep2 = Math.round((curDep2 + reward) * 100) / 100;
+          tx2.set(cRef2, claimPayload);
+          tx2.update(uRef2, {
+            depositBalance: nextDep2,
+            lastAirdropClaimId: claimId,
+            updatedAt: serverTimestamp()
+          });
+        });
+        cuOk = true;
+      } catch (eCU) {
+        cuCode = String(eCU?.code || eCU?.message || "err").replace(/[^a-zA-Z0-9_\-]/g, "").slice(0, 24);
+      }
+
+      if (cuOk) {
+        if (txIdSaved) {
+          try {
+            await setDoc(doc(db, "transactions", txIdSaved), txPayload);
+          } catch (eTx) {
+            console.warn("Airdrop post-claim transaction log failed:", eTx?.code, eTx?.message, adDiag);
+          }
+        }
+        playUiSound("reward");
+        state.airdropLastWon = { dropId: drop.id, title: drop.title, reward };
+        showToast(`অভিনন্দন! ${drop.title} থেকে ৳${reward} বোনাস পেয়েছেন!`, "success");
+        return;
+      }
+
+      const rxOk = new RegExp(`^${state.user.uid}_[a-zA-Z0-9_\\-]+$`).test(claimId);
+      const tags = [
+        `S:${adDiag.stage}`,
+        `CU-FAIL:${cuCode}`,
+        `src:${adDiag.source}`,
+        `r:${reward}`,
+        `a:${state.isAdmin ? 1 : 0}`,
+        `cid:${claimId.length}`,
+        `rx:${rxOk ? 1 : 0}`,
+        `dep:${adDiag.depType}:${adDiag.curDep}->${adDiag.nextDep}`,
+        `win:${adDiag.winType}`,
+        `ban:${adDiag.ban}`,
+        `txb:${adDiag.txBytes}`
+      ];
+      const isDenied = (e) => String(e?.code || e?.message || "").toLowerCase().includes("permission");
+      try {
+        const cCheck = await getDocFromServer(doc(db, "airdrop_claims", claimId));
+        if (cCheck.exists()) tags.push("AD-EX");
+      } catch (eC) {
+        if (isDenied(eC)) tags.push("AD-CR");
+      }
+      try {
+        await updateDoc(doc(db, "users", state.user.uid), { updatedAt: serverTimestamp() });
+      } catch (eU) {
+        if (isDenied(eU)) tags.push("AD-U0");
+      }
+      try {
+        const cfgSnap = await getDocFromServer(doc(db, "app_config", "public"));
+        if (!cfgSnap.exists()) {
+          tags.push("AD-NOCFG");
+        } else {
+          const cfgD = cfgSnap.data() || {};
+          if (adDiag.source === "level") {
+            const ld = cfgD?.primeSettings?.levelDrops?.[String(adDiag.level)];
+            tags.push(ld ? `LD:${ld.minBonus}-${ld.maxBonus}` : `LD:def${adDiag.level}`);
+          } else {
+            const entry = cfgD?.primeAirdropsMap?.[safeDropId];
+            if (!entry) tags.push("AD-NOMAP");
+            else if (entry.active === false) tags.push("AD-INACT");
+            else tags.push(`M:${entry.minBonus}-${entry.maxBonus}`);
+          }
+        }
+      } catch (eCfg) {
+        if (isDenied(eCfg)) tags.push("AD-CFGR");
+      }
+      tags.push(state.user?.emailVerified === true ? "ev1" : "ev0");
+      const refTag = tags.join(",");
+      console.warn("Airdrop claim permission-denied:", rawCode, rawMsg, refTag, adDiag);
+      showToast(`${formatFriendlyError(err, "ড্রপ ওপেন করা যায়নি। আবার চেষ্টা করুন।")} (Ref: ${refTag})`, "error");
+    } else if (isPerm) {
+      const refTag = `S:${adDiag.stage},src:${adDiag.source},r:${reward},${state.user?.emailVerified === true ? "ev1" : "ev0"}`;
+      console.warn("Airdrop claim permission-denied:", rawCode, rawMsg, refTag, adDiag);
+      showToast(`${formatFriendlyError(err, "ড্রপ ওপেন করা যায়নি। আবার চেষ্টা করুন।")} (Ref: ${refTag})`, "error");
+    } else {
+      showToast(formatFriendlyError(err, "ড্রপ ওপেন করা যায়নি। আবার চেষ্টা করুন।"), "error");
+    }
   } finally {
     state.airdropOpeningId = "";
     renderPrimeView();
@@ -10363,7 +10715,7 @@ function renderProfileView() {
   if (displayNameEl) displayNameEl.textContent = p.name || "Demo User";
 
   const verifiedTick = document.getElementById("profileVerifiedIcon");
-  if (verifiedTick) verifiedTick.classList.toggle("hidden", !state.user.emailVerified);
+  if (verifiedTick) verifiedTick.classList.toggle("hidden", !isUserPhoneVerified(p));
 
   const usernameLine = document.getElementById("profileUsernameLine");
   if (usernameLine) {
@@ -10659,7 +11011,7 @@ function openEditInfoModal(initialTab = "info") {
     const phoneNorm = normalizeBdPhoneInput(phoneInput?.value || "");
     if (!phoneNorm.valid) {
       phoneInput?.focus();
-      return showToast("সঠিক ১১ ডিজিটের BD মোবাইল নম্বর দিন (013–019...)।", "error");
+      return showToast("সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (শুরুতে 013, 014, 015, 016, 017, 018 বা 019 থাকতে হবে)।", "error");
     }
     if (qBtn) {
       qBtn.disabled = true;
@@ -10712,7 +11064,7 @@ function openEditInfoModal(initialTab = "info") {
 
     if (!phoneAlreadyLocked && !phoneNorm.empty && !phoneNorm.valid) {
       document.getElementById("profPhone")?.focus();
-      return showToast("সঠিক ১১ ডিজিটের BD মোবাইল নম্বর দিন (013–019...)।", "error");
+      return showToast("সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (শুরুতে 013, 014, 015, 016, 017, 018 বা 019 থাকতে হবে)।", "error");
     }
     if (phoneAlreadyLocked && rawPhone && normalizeBdPhoneInput(rawPhone).phone !== lockedPhoneNorm.phone) {
       return showToast("ভেরিফাইড মোবাইল নম্বর পরিবর্তন করা যাবে না। জরুরি প্রয়োজনে অ্যাডমিনের সাথে যোগাযোগ করুন।", "warning");
@@ -13020,6 +13372,8 @@ function openAcceptChallengeModal(cid) {
           depBal = 0;
           winBal -= rem;
         }
+        depBal = Math.max(0, Math.round(depBal * 100) / 100);
+        winBal = Math.max(0, Math.round(winBal * 100) / 100);
 
         const primeUpdate = buildPrimeSpendPatch(uData, chFee);
         tx.update(uRef, {
@@ -13047,7 +13401,7 @@ function openAcceptChallengeModal(cid) {
           uid: state.user.uid,
           type: "challenge_join",
           amount: -chFee,
-          title: `কাস্টম চ্যালেঞ্জ একসেপ্ট: ${cData.title}`,
+          title: `কাস্টম চ্যালেঞ্জ একসেপ্ট: ${String(cData.title || "Challenge")}`.slice(0, 150),
           description: `${cData.mode} vs ${cData.creatorIgn}`,
           balanceType: "deposit",
           createdAtMs: Date.now(),
@@ -13133,7 +13487,7 @@ async function cancelOpenChallenge(cid, btnEl = null) {
       const refundAmt = Number(cData.entryFee || 0);
       tx.update(cRef, { status: "cancelled", resolvedAtMs: Date.now(), updatedAt: serverTimestamp() });
       tx.update(uRef, {
-        depositBalance: Number(uData.depositBalance || 0) + refundAmt,
+        depositBalance: Math.round((Number(uData.depositBalance || 0) + refundAmt) * 100) / 100,
         lastChallengeRefundId: cid,
         updatedAt: serverTimestamp()
       });
@@ -13145,7 +13499,7 @@ async function cancelOpenChallenge(cid, btnEl = null) {
         challengeId: cid,
         type: "refund",
         amount: refundAmt,
-        title: `কাস্টম চ্যালেঞ্জ বাতিল রিফান্ড: ${cData.title}`,
+        title: `কাস্টম চ্যালেঞ্জ বাতিল রিফান্ড: ${String(cData.title || "Challenge")}`.slice(0, 150),
         description: `চ্যালেঞ্জ ওপেন অবস্থায় বাতিল হওয়ায় রিফান্ড`,
         balanceType: "deposit",
         createdAtMs: Date.now(),
@@ -13789,6 +14143,8 @@ function setupChallengeHandlers() {
           depBal = 0;
           winBal -= rem;
         }
+        depBal = Math.max(0, Math.round(depBal * 100) / 100);
+        winBal = Math.max(0, Math.round(winBal * 100) / 100);
 
         const primeUpdate = buildPrimeSpendPatch(uData, entryFee);
         tx.update(uRef, {
@@ -13839,7 +14195,7 @@ function setupChallengeHandlers() {
           uid: state.user.uid,
           type: "challenge_create",
           amount: -entryFee,
-          title: `কাস্টম চ্যালেঞ্জ তৈরি: ${title}`,
+          title: `কাস্টম চ্যালেঞ্জ তৈরি: ${String(title || "Challenge")}`.slice(0, 150),
           description: `${mode} · ${map}`,
           balanceType: "deposit",
           createdAtMs: nowMs,
@@ -23840,7 +24196,7 @@ function setupGlobalEvents() {
             }
             const nowMs = Date.now();
             tx.update(uRef, {
-              depositBalance: Number(uData.depositBalance || 0) + won,
+              depositBalance: Math.round((Number(uData.depositBalance || 0) + won) * 100) / 100,
               lastSpinClaim: nowMs,
               updatedAt: serverTimestamp()
             });

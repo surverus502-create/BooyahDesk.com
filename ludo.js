@@ -363,6 +363,7 @@ function getLudoPrimeLevel(uid, fallbackObj = null) {
 }
 
 function renderLudoPrime10FrameHtml(uid, fallbackObj = null) {
+  const esc = getEsc();
   const safeUid = String(uid || "").trim();
   const lvl = getLudoPrimeLevel(safeUid, fallbackObj);
   const svg = lvl >= 10 && ctxRef?.helpers?.getPrime10FrameSvg ? ctxRef.helpers.getPrime10FrameSvg() : "";
@@ -728,6 +729,8 @@ async function attemptMatchWithCandidate(cand, tier) {
       depBal = 0;
       winBal -= rem;
     }
+    depBal = Math.max(0, Math.round(depBal * 100) / 100);
+    winBal = Math.max(0, Math.round(winBal * 100) / 100);
 
     const primePatch = ctxRef.helpers?.buildPrimeSpendPatch ? ctxRef.helpers.buildPrimeSpendPatch(uData, tier.betAmount).patch : {};
     tx.update(uRef, {
@@ -745,7 +748,7 @@ async function attemptMatchWithCandidate(cand, tier) {
       type: "ludo_bet",
       ludoMatchId: matchId,
       amount: -tier.betAmount,
-      title: `Ludo ${tier.name} এন্ট্রি বেট`,
+      title: `Ludo ${tier.name} এন্ট্রি বেট`.slice(0, 150),
       description: `${cand.name || "Opponent"}-এর সাথে ১v১ লুডু`,
       createdAtMs: nowMs,
       createdAt: fs.serverTimestamp()
@@ -879,6 +882,8 @@ async function stakeAsPlayerOne(matchId) {
         depBal = 0;
         winBal -= rem;
       }
+      depBal = Math.max(0, Math.round(depBal * 100) / 100);
+      winBal = Math.max(0, Math.round(winBal * 100) / 100);
 
       const nowMs = Date.now();
       const primePatch = ctxRef.helpers?.buildPrimeSpendPatch ? ctxRef.helpers.buildPrimeSpendPatch(uData, bet).patch : {};
@@ -897,7 +902,7 @@ async function stakeAsPlayerOne(matchId) {
         type: "ludo_bet",
         ludoMatchId: matchId,
         amount: -bet,
-        title: `Ludo ${m.tierName} এন্ট্রি বেট`,
+        title: `Ludo ${m.tierName} এন্ট্রি বেট`.slice(0, 150),
         description: `${m.p2Name || "Opponent"}-এর সাথে ১v১ লুডু`,
         createdAtMs: nowMs,
         createdAt: fs.serverTimestamp()
@@ -947,7 +952,7 @@ async function refundUnstakedPlayerTwo(matchId) {
       });
 
       tx.update(uRef, {
-        depositBalance: Number(uData.depositBalance || 0) + bet,
+        depositBalance: Math.round((Number(uData.depositBalance || 0) + bet) * 100) / 100,
         lastLudoRefundMatchId: matchId,
         updatedAt: fs.serverTimestamp()
       });
@@ -959,7 +964,7 @@ async function refundUnstakedPlayerTwo(matchId) {
         type: "ludo_refund",
         ludoMatchId: matchId,
         amount: bet,
-        title: `Ludo বেট রিফান্ড (${m.tierName})`,
+        title: `Ludo বেট রিফান্ড (${m.tierName})`.slice(0, 150),
         description: "প্রতিপক্ষ সংযোগ না হওয়ায় বেট ফেরত",
         createdAtMs: nowMs,
         createdAt: fs.serverTimestamp()
@@ -1010,8 +1015,8 @@ async function claimLudoWinPayout(matchId) {
       });
 
       tx.update(uRef, {
-        winningBalance: Number(uData.winningBalance || 0) + winAmt,
-        totalEarned: Number(uData.totalEarned || 0) + winAmt,
+        winningBalance: Math.round((Number(uData.winningBalance || 0) + winAmt) * 100) / 100,
+        totalEarned: Math.round((Number(uData.totalEarned || 0) + winAmt) * 100) / 100,
         totalWins: Number(uData.totalWins || 0) + 1,
         lastLudoClaimMatchId: matchId,
         updatedAt: fs.serverTimestamp()
@@ -1024,7 +1029,7 @@ async function claimLudoWinPayout(matchId) {
         type: "ludo_win",
         ludoMatchId: matchId,
         amount: winAmt,
-        title: `Ludo ${m.tierName} জয়!`,
+        title: `Ludo ${m.tierName} জয়!`.slice(0, 150),
         description: `Winning Balance-এ ৳${winAmt} যুক্ত হয়েছে`,
         createdAtMs: nowMs,
         createdAt: fs.serverTimestamp()
