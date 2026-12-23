@@ -67,8 +67,8 @@ import {
   initLudoModule
 } from "./ludo.js";
 
-// Initialize Firebase with auto-detected long-polling + memoryLocalCache
-// Uses fast native HTTP/2 streaming when supported and falls back to long-polling only on restrictive networks/proxies
+// Initialize Firebase with forced HTTP long-polling and memoryLocalCache
+// Avoids 10s WebChannel stream stalls behind AI Studio iframes, mobile carriers, and restrictive WebViews
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const fsDbId = firebaseConfig.firestoreDatabaseId || undefined;
@@ -77,7 +77,8 @@ try {
   db = initializeFirestore(
     app,
     {
-      experimentalAutoDetectLongPolling: true,
+      experimentalForceLongPolling: true,
+      experimentalLongPollingOptions: { timeoutSeconds: 25 },
       localCache: memoryLocalCache()
     },
     fsDbId
@@ -120,21 +121,34 @@ async function getDocWithFallback(docRef, retries = 3) {
   throw lastErr;
 }
 
-// Validate Firestore connection only if initial live listeners have not connected within 4.5s
+// Validate Firestore connection only if initial live listeners have not connected within 20s
 let fsStartupConnected = false;
 async function testFirestoreConnection() {
   if (fsStartupConnected) return;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
   try {
-    await getDocFromServer(doc(db, "app_config", "public"));
+    await getDocFromServer(doc(db, "test", "connection"));
     fsStartupConnected = true;
   } catch (err) {
+    if (err?.code === "permission-denied") {
+      // Backend responded cleanly (rules denied the dummy probe doc)
+      fsStartupConnected = true;
+      return;
+    }
     if (isOfflineFirestoreErr(err) && (typeof navigator === "undefined" || navigator.onLine !== false)) {
       console.warn("Firestore connection delayed on startup; operating with cache until connected.");
     }
   }
 }
-setTimeout(testFirestoreConnection, 4500);
+setTimeout(testFirestoreConnection, 20000);
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && !fsStartupConnected) {
+      testFirestoreConnection();
+    }
+  });
+}
 
 let targetCollisionRecoveryTimer = null;
 
@@ -186,6 +200,7 @@ function handleFirestoreError(error, operationType, path) {
 const DEFAULT_APP_CONFIG = {
   brandName: BRAND_CONFIG.brandName,
   appLogoUrl: "",
+  apkDownloadUrl: "",
   maintenanceMode: false,
   maintenanceMessage: "সিস্টেম আরও উন্নত করার জন্য সাময়িক মেইনটেন্যান্স চলছে। কিছুক্ষণ পর আবার চেষ্টা করুন।",
   banners: [
@@ -1346,6 +1361,8 @@ const ADMIN_PAGE_PERMISSION_MAP = {
   settings_spin: "settings",
   settings_promo: "settings",
   settings_passcode: "__super_admin__",
+  settings_app_download: "settings",
+  settings_backup: "__super_admin__",
   community_chat: "community_chat",
   quests: "quests",
   quest_add: "quests",
@@ -2379,7 +2396,10 @@ function openTournamentPrizePoolModal(match) {
 // ============================================================================
 function setupPWA() {
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    navigator.serviceWorker
+      .register("/sw.js", { scope: "/", updateViaCache: "none" })
+      .then((reg) => reg?.update?.().catch(() => {}))
+      .catch(() => {});
   }
 
   const offlineBanner = document.getElementById("offlineBanner");
@@ -2400,23 +2420,62 @@ function setupPWA() {
   const profInstallBtn = document.getElementById("profInstallAppBtn");
   const isStandalone = () =>
     window.matchMedia("(display-mode: standalone)").matches ||
-    window.navigator.standalone === true;
+    window.navigator.standalone === true ||
+    document.referrer.startsWith("android-app://");
   const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
+
+  // Hydrate cached APK URL early so buttons work immediately before first snapshot
+  try {
+    const cachedApkUrl = localStorage.getItem(APK_DOWNLOAD_CACHE_KEY) || "";
+    if (cachedApkUrl && !state.appConfig.apkDownloadUrl && validateApkDownloadUrl(cachedApkUrl).valid) {
+      state.appConfig.apkDownloadUrl = cachedApkUrl;
+    }
+  } catch {
+    // Ignore storage errors
+  }
 
   const syncInstallUi = () => {
     const installed = isStandalone();
+    const { directUrl } = getEffectiveApkDownloadLink();
     if (installBtn) {
-      installBtn.classList.toggle("hidden", installed);
+      const labelEl = installBtn.querySelector("span");
+      if (installed) {
+        installBtn.classList.add("hidden");
+      } else if (directUrl) {
+        installBtn.setAttribute("href", directUrl);
+        installBtn.setAttribute("target", "_blank");
+        installBtn.setAttribute("rel", "noopener noreferrer");
+        installBtn.setAttribute("aria-label", "Download App");
+        installBtn.setAttribute("title", "Download Android APK");
+        installBtn.classList.remove("hidden");
+        if (labelEl) labelEl.textContent = "Download App";
+      } else {
+        installBtn.setAttribute("href", "#install-app");
+        installBtn.removeAttribute("target");
+        installBtn.removeAttribute("rel");
+        installBtn.setAttribute("aria-label", "Install App");
+        installBtn.removeAttribute("title");
+        installBtn.classList.remove("hidden");
+        if (labelEl) labelEl.textContent = "Install App";
+      }
     }
     if (profInstallBtn) {
+      profInstallBtn.classList.toggle("hidden", installed);
+      const titleEl = profInstallBtn.querySelector(".profile-menu-text strong");
       const subEl = profInstallBtn.querySelector(".profile-menu-text small");
-      if (subEl) {
-        subEl.textContent = installed
-          ? "অ্যাপটি ইতিমধ্যে ইনস্টল করা আছে ✓"
-          : "হোম স্ক্রিনে BooyahDesk অ্যাপ ইনস্টল করুন";
+      if (installed) {
+        if (titleEl) titleEl.textContent = "Install App";
+        if (subEl) subEl.textContent = "অ্যাপটি ইতিমধ্যে ইনস্টল করা আছে ✓";
+      } else if (directUrl) {
+        if (titleEl) titleEl.textContent = "Download App (APK)";
+        if (subEl) subEl.textContent = "Android APK ফাইল সরাসরি ডাউনলোড করুন";
+      } else {
+        if (titleEl) titleEl.textContent = "Install App";
+        if (subEl) subEl.textContent = "হোম স্ক্রিনে BooyahDesk অ্যাপ ইনস্টল করুন";
       }
     }
   };
+  syncDownloadAppButtonsRef = syncInstallUi;
 
   syncInstallUi();
 
@@ -2432,10 +2491,25 @@ function setupPWA() {
     showToast("BooyahDesk অ্যাপ ইনস্টল সম্পন্ন হয়েছে!", "success");
   });
 
-  const handleInstallTrigger = async () => {
+  const handleInstallTrigger = async (e) => {
     if (isStandalone()) {
+      if (e?.currentTarget?.tagName === "A") {
+        e.preventDefault();
+      }
       showToast("BooyahDesk ইতিমধ্যে আপনার হোম স্ক্রিনে ইনস্টল করা আছে!", "success");
       return;
+    }
+    const { directUrl } = getEffectiveApkDownloadLink();
+    if (directUrl) {
+      if (e?.currentTarget?.tagName === "A") {
+        // Native anchor opens directly with target="_blank" rel="noopener noreferrer"
+        return;
+      }
+      openExternalLinkNewTab(directUrl);
+      return;
+    }
+    if (e?.currentTarget?.tagName === "A") {
+      e.preventDefault();
     }
     if (state.deferredInstallPrompt) {
       try {
@@ -2480,15 +2554,24 @@ function setupPWA() {
 // ============================================================================
 // Firestore Realtime Public Listeners & Starter Auto-Seed
 // ============================================================================
+let deferredPublicTimer = null;
 function attachPublicListeners() {
+  if (deferredPublicTimer) {
+    clearTimeout(deferredPublicTimer);
+    deferredPublicTimer = null;
+  }
   state.unsubs.forEach((u) => u());
   state.unsubs = [];
 
-  // 1. App Config
+  let heavyListenersAttached = false;
+  let attachHeavyPublicListeners = () => {};
+
+  // 1. App Config (lightweight handshake — triggers heavy listeners immediately on first snapshot)
   const uConfig = onSnapshot(
     doc(db, "app_config", "public"),
     (snap) => {
       fsStartupConnected = true;
+      attachHeavyPublicListeners();
       if (snap.exists()) {
         const raw = snap.data();
         state.appConfig = {
@@ -2539,6 +2622,8 @@ function attachPublicListeners() {
       } else {
         state.appConfig = structuredClone(DEFAULT_APP_CONFIG);
       }
+      persistApkDownloadCache(state.appConfig?.apkDownloadUrl || "");
+      syncDownloadAppButtons();
       renderHeaderAndNotice();
       renderHeroSlider();
       renderHomeQuests();
@@ -2563,59 +2648,13 @@ function attachPublicListeners() {
   const uCats = onSnapshot(
     collection(db, "categories"),
     (snap) => {
+      fsStartupConnected = true;
       const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       list.sort((a, b) => (a.order || 99) - (b.order || 99));
       state.categories = list.length ? list : STARTER_CATEGORIES;
       renderHomeCategories();
     },
     (err) => handleFirestoreError(err, "list", "categories")
-  );
-
-  // 3. Matches
-  const uMatches = onSnapshot(
-    collection(db, "matches"),
-    (snap) => {
-      state.matches = snap.docs
-        .map((d) => ({ id: d.id, ...d.data() }))
-        .sort((a, b) => (a.startTime || 0) - (b.startTime || 0));
-      autoSyncExpiredMatchesToLive();
-      if (state.isAdmin) sweepExpiredCompletedMatches();
-      renderHomeCategories();
-      renderMatchesView();
-      renderLeaderboardView();
-      renderAdminView();
-    },
-    (err) => handleFirestoreError(err, "list", "matches")
-  );
-
-  // 4. Public Leaderboard (Lifetime Top 200 + Monthly Top 100 + Top Referrers)
-  const uLb = onSnapshot(
-    query(collection(db, "leaderboard"), orderBy("totalEarned", "desc"), limit(200)),
-    (snap) => {
-      state.leaderboard = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      renderLeaderboardView();
-      renderReferView();
-      if (state.activeView === "match-details") renderMatchDetailsView();
-    },
-    (err) => handleFirestoreError(err, "list", "leaderboard")
-  );
-
-  const uLbMonthly = onSnapshot(
-    query(collection(db, "leaderboard"), orderBy("monthlyEarned", "desc"), limit(100)),
-    (snap) => {
-      state.monthlyLeaderboard = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      renderLeaderboardView();
-    },
-    (err) => handleFirestoreError(err, "list", "leaderboard")
-  );
-
-  const uRefLb = onSnapshot(
-    query(collection(db, "leaderboard"), orderBy("referralCount", "desc"), limit(50)),
-    (snap) => {
-      state.referralLeaderboard = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      renderReferView();
-    },
-    (err) => handleFirestoreError(err, "list", "leaderboard")
   );
 
   // 5. Public Live Social Feed (Non-PII ticker)
@@ -2645,7 +2684,70 @@ function attachPublicListeners() {
     (err) => handleFirestoreError(err, "list", "custom_challenges")
   );
 
-  state.unsubs.push(uConfig, uCats, uMatches, uLb, uLbMonthly, uRefLb, uLive, uChallenges);
+  state.unsubs.push(uConfig, uCats, uLive, uChallenges);
+
+  // Stage larger payloads (matches ~550KB + 3 leaderboard queries) right after initial handshake
+  // so Firestore marks itself Online quickly instead of stalling the initial 10s connect window.
+  attachHeavyPublicListeners = () => {
+    if (heavyListenersAttached) return;
+    heavyListenersAttached = true;
+    if (deferredPublicTimer) {
+      clearTimeout(deferredPublicTimer);
+      deferredPublicTimer = null;
+    }
+
+    // 3. Matches
+    const uMatches = onSnapshot(
+      collection(db, "matches"),
+      (snap) => {
+        state.matches = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (a.startTime || 0) - (b.startTime || 0));
+        autoSyncExpiredMatchesToLive();
+        if (state.isAdmin) sweepExpiredCompletedMatches();
+        renderHomeCategories();
+        renderMatchesView();
+        renderLeaderboardView();
+        renderAdminView();
+      },
+      (err) => handleFirestoreError(err, "list", "matches")
+    );
+
+    // 4. Public Leaderboard (Lifetime Top 200 + Monthly Top 100 + Top Referrers)
+    const uLb = onSnapshot(
+      query(collection(db, "leaderboard"), orderBy("totalEarned", "desc"), limit(200)),
+      (snap) => {
+        state.leaderboard = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        renderLeaderboardView();
+        renderReferView();
+        if (state.activeView === "match-details") renderMatchDetailsView();
+      },
+      (err) => handleFirestoreError(err, "list", "leaderboard")
+    );
+
+    const uLbMonthly = onSnapshot(
+      query(collection(db, "leaderboard"), orderBy("monthlyEarned", "desc"), limit(100)),
+      (snap) => {
+        state.monthlyLeaderboard = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        renderLeaderboardView();
+      },
+      (err) => handleFirestoreError(err, "list", "leaderboard")
+    );
+
+    const uRefLb = onSnapshot(
+      query(collection(db, "leaderboard"), orderBy("referralCount", "desc"), limit(50)),
+      (snap) => {
+        state.referralLeaderboard = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        renderReferView();
+      },
+      (err) => handleFirestoreError(err, "list", "leaderboard")
+    );
+
+    state.unsubs.push(uMatches, uLb, uLbMonthly, uRefLb);
+  };
+
+  // Fallback timer in case uConfig is delayed on a slow link
+  deferredPublicTimer = setTimeout(attachHeavyPublicListeners, 1500);
 }
 
 async function seedDefaultsIfAdmin(user) {
@@ -3952,8 +4054,7 @@ let noRoomChallengeSweepRunning = false;
 async function autoExpireNoRoomChallenge(c) {
   if (!c?.id || !state.user) return false;
   const isOpponent = Boolean(c.opponentUid && c.opponentUid === state.user.uid);
-  const isCreator = c.creatorUid === state.user.uid;
-  if (!isOpponent && !isCreator && !hasAdminPermission("challenges")) return false;
+  if (!isOpponent && !hasAdminPermission("challenges")) return false;
   if (autoNoRoomExpiredIds.has(c.id)) return false;
   autoNoRoomExpiredIds.add(c.id);
   try {
@@ -4044,7 +4145,7 @@ async function sweepExpiredNoRoomChallenges() {
     if (!c || c.status !== "accepted" || !c.opponentUid || c.roomProvided === true) return false;
     const accAt = Number(c.acceptedAtMs || 0);
     if (!accAt || nowMs < accAt + CHALLENGE_NO_ROOM_TIMEOUT_MS) return false;
-    if (c.opponentUid === state.user.uid || c.creatorUid === state.user.uid) return true;
+    if (c.opponentUid === state.user.uid) return true;
     return Boolean(hasAdminPermission("challenges"));
   });
   if (!candidates.length) return;
@@ -4069,7 +4170,6 @@ function tickChallengeCountdowns() {
       if (!accAt || nowMs < accAt + CHALLENGE_NO_ROOM_TIMEOUT_MS) return false;
       return (
         c.opponentUid === state.user.uid ||
-        c.creatorUid === state.user.uid ||
         hasAdminPermission("challenges")
       );
     });
@@ -9726,15 +9826,57 @@ function getPrime9BottomCrestSvg(gid) {
 }
 
 function getPrime9CardBackingHtml() {
+  const innerSparks = [
+    { x: "8%",  s: "3px",   d: "9.5s",  dl: "-1.2s", dx: "18px",  op: "0.72" },
+    { x: "16%", s: "2.2px", d: "12s",   dl: "-5.0s", dx: "24px",  op: "0.58" },
+    { x: "23%", s: "4px",   d: "11s",   dl: "-3.4s", dx: "14px",  op: "0.66", streak: true },
+    { x: "31%", s: "2.5px", d: "13.5s", dl: "-7.8s", dx: "-12px", op: "0.54" },
+    { x: "42%", s: "3px",   d: "10.5s", dl: "-2.1s", dx: "16px",  op: "0.62" },
+    { x: "52%", s: "2px",   d: "14s",   dl: "-9.2s", dx: "-18px", op: "0.50" },
+    { x: "61%", s: "3.4px", d: "11.5s", dl: "-4.6s", dx: "20px",  op: "0.64", streak: true },
+    { x: "69%", s: "2.2px", d: "12.8s", dl: "-6.3s", dx: "-14px", op: "0.56" },
+    { x: "78%", s: "3.2px", d: "10.2s", dl: "-0.8s", dx: "-22px", op: "0.68" },
+    { x: "86%", s: "2.4px", d: "13.2s", dl: "-8.4s", dx: "-16px", op: "0.58" },
+    { x: "93%", s: "3px",   d: "11.8s", dl: "-5.5s", dx: "-20px", op: "0.60", streak: true },
+    { x: "12%", s: "2.6px", d: "15s",   dl: "-10.5s", dx: "28px", op: "0.52" },
+    { x: "47%", s: "2.8px", d: "12.5s", dl: "-3.0s", dx: "10px",  op: "0.56" },
+    { x: "82%", s: "2px",   d: "14.5s", dl: "-11.2s", dx: "-10px", op: "0.48" }
+  ].map((sp) =>
+    `<i class="p9-spark${sp.streak ? " is-streak" : ""}" style="--sx:${sp.x};--ss:${sp.s};--sd:${sp.d};--sdelay:${sp.dl};--sdrift:${sp.dx};--sop:${sp.op};"></i>`
+  ).join("");
+
   return `
     <div class="p9-outer-bevel"></div>
     <div class="p9-groove-layer"></div>
-    <div class="p9-inner-plate"></div>
+    <div class="p9-inner-plate">
+      <div class="p9-aurora-wash"></div>
+      <div class="p9-light-rays">
+        <span class="p9-ray is-r1"></span>
+        <span class="p9-ray is-r2"></span>
+        <span class="p9-ray is-r3"></span>
+        <span class="p9-ray is-r4"></span>
+      </div>
+      <div class="p9-silk-sweep"></div>
+      <div class="p9-sparks-field">${innerSparks}</div>
+    </div>
   `;
 }
 
 function getPrime9CardChromeHtml() {
   const gid = `p9c_${++_p9FrameSeq}`;
+  const edgeSparks = [
+    { x: "6%",  y: "76%", d: "9.8s",  dl: "-1.5s", dx: "-18px", dy: "-92px",  s: "3px" },
+    { x: "14%", y: "94%", d: "11.4s", dl: "-4.2s", dx: "-10px", dy: "-110px", s: "2.5px" },
+    { x: "32%", y: "96%", d: "12.6s", dl: "-7.0s", dx: "14px",  dy: "-88px",  s: "2.4px" },
+    { x: "68%", y: "96%", d: "11.8s", dl: "-3.1s", dx: "-12px", dy: "-94px",  s: "2.6px" },
+    { x: "86%", y: "92%", d: "10.8s", dl: "-6.4s", dx: "16px",  dy: "-108px", s: "2.8px" },
+    { x: "94%", y: "72%", d: "12.2s", dl: "-2.4s", dx: "20px",  dy: "-96px",  s: "2.6px" },
+    { x: "5%",  y: "34%", d: "13.0s", dl: "-8.2s", dx: "-16px", dy: "-74px",  s: "2.4px" },
+    { x: "95%", y: "38%", d: "12.4s", dl: "-5.1s", dx: "14px",  dy: "-78px",  s: "2.4px" }
+  ].map((sp) =>
+    `<i class="p9-edge-spark" style="--ex:${sp.x};--ey:${sp.y};--ed:${sp.d};--edelay:${sp.dl};--edx:${sp.dx};--edy:${sp.dy};--es:${sp.s};"></i>`
+  ).join("");
+
   return `
     <div class="p9-edge-rail is-top"></div>
     <div class="p9-edge-rail is-bottom"></div>
@@ -9748,6 +9890,7 @@ function getPrime9CardChromeHtml() {
     <span class="p9-crest-bottom">${getPrime9BottomCrestSvg(`${gid}_bc`)}</span>
     <span class="p9-rail-side is-left">${getPrime9SideRailSvg(`${gid}_sl`)}</span>
     <span class="p9-rail-side is-right">${getPrime9SideRailSvg(`${gid}_sr`)}</span>
+    <div class="p9-outer-sparks" aria-hidden="true">${edgeSparks}</div>
   `;
 }
 
@@ -12681,7 +12824,11 @@ function renderPrivacyPolicyView() {
             <h4 class="pp-footer-group-title">PLATFORM</h4>
             <div class="pp-footer-links">
               <button type="button" class="pp-footer-link" data-pp-footer="home">Web Application</button>
-              <button type="button" class="pp-footer-link" data-pp-footer="download">Download App</button>
+              ${
+                getEffectiveApkDownloadLink().directUrl
+                  ? `<a class="pp-footer-link" href="${esc(getEffectiveApkDownloadLink().directUrl)}" target="_blank" rel="noopener noreferrer">Download App</a>`
+                  : `<button type="button" class="pp-footer-link" data-pp-footer="download">Download App</button>`
+              }
               <button type="button" class="pp-footer-link" data-pp-footer="results">Match Results</button>
             </div>
           </div>
@@ -14462,6 +14609,8 @@ function getAdminSubPageMeta(page) {
     settings_spin: { title: "লাকি স্পিন বোর্ড ও গোপন %", sub: "স্পিন ঘরের পুরস্কার ও উইনিং চান্স" },
     settings_promo: { title: "প্রোমো কোড ম্যানেজমেন্ট", sub: "নতুন প্রোমো কোড তৈরি ও ডিলিট করুন" },
     settings_passcode: { title: "অ্যাডমিন পাসকোড পরিবর্তন", sub: "নিরাপত্তার জন্য নতুন পাসকোড সেট করুন" },
+    settings_app_download: { title: "App Download Settings", sub: "Android APK (Google Drive) ডাউনলোড লিংক সেট করুন" },
+    settings_backup: { title: "ডাটাবেজ ব্যাকআপ (JSON)", sub: "ইউজার, ওয়ালেট, ম্যাচ ও সেটিংস ডাউনলোড করুন" },
     users: { title: "ইউজার ম্যানেজমেন্ট", sub: "সকল ইউজার খোঁজা, ব্যালেন্স যোগ ও ব্যান/আনব্যান" },
     user_inspect: { title: "ইউজারের তথ্য", sub: "আইডি কোড, ইউজারনেম, জিমেইল ও ব্যালেন্স" },
     user_add_balance: { title: "ব্যালেন্স যোগ করুন", sub: "প্লেয়ারের Deposit বা Winning ব্যালেন্সে টাকা যোগ করুন" },
@@ -14839,6 +14988,8 @@ function renderAdminView(force = false) {
   else if (t === "settings_spin") renderAdminSettingsSpinPage(content);
   else if (t === "settings_promo") renderAdminSettingsPromoPage(content);
   else if (t === "settings_passcode") renderAdminSettingsPasscodePage(content);
+  else if (t === "settings_app_download") renderAdminSettingsAppDownloadPage(content);
+  else if (t === "settings_backup") renderAdminSettingsBackupPage(content);
   else if (t === "users") renderAdminUsers(content);
   else if (t === "user_inspect") renderAdminUserInspectPage(content, topPage.uid, topPage.fallbackName, topPage.fallbackNumId);
   else if (t === "user_add_balance") renderAdminUserAddBalancePage(content, topPage.uid);
@@ -19035,6 +19186,17 @@ function renderAdminSettings(container) {
         <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
       </button>
 
+      <button type="button" class="adm-menu-card" data-adm-open-page="settings_app_download">
+        <div class="adm-menu-card-left">
+          <span class="adm-menu-card-icon" aria-hidden="true">📲</span>
+          <div class="adm-menu-card-copy">
+            <strong>App Download Settings</strong>
+            <span>${getEffectiveApkDownloadLink().directUrl ? "APK ডাউনলোড লিংক সেট করা আছে ✓" : "এখনো কোনো APK লিংক সেট করা হয়নি"}</span>
+          </div>
+        </div>
+        <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
+      </button>
+
       ${
         state.isSuperAdmin
           ? `<button type="button" class="adm-menu-card" data-adm-open-page="settings_passcode">
@@ -19043,6 +19205,16 @@ function renderAdminSettings(container) {
                 <div class="adm-menu-card-copy">
                   <strong>অ্যাডমিন পাসকোড পরিবর্তন</strong>
                   <span>অ্যাডমিন প্যানেল আনলক পাসকোড আপডেট করুন</span>
+                </div>
+              </div>
+              <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
+            </button>
+            <button type="button" class="adm-menu-card" data-adm-open-page="settings_backup">
+              <div class="adm-menu-card-left">
+                <span class="adm-menu-card-icon" aria-hidden="true">💾</span>
+                <div class="adm-menu-card-copy">
+                  <strong>ডাটাবেজ ব্যাকআপ (JSON)</strong>
+                  <span>ইউজার, ব্যালেন্স, ডিপোজিট, ম্যাচ ও সেটিংস ডাউনলোড করুন</span>
                 </div>
               </div>
               <span class="adm-menu-card-caret" aria-hidden="true">&#8250;</span>
@@ -19735,6 +19907,408 @@ function renderAdminSettingsPasscodePage(container) {
       showToast("পাসকোড আপডেট ব্যর্থ হয়েছে: " + (err.message || ""), "error");
     } finally {
       if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
+
+function serializeBackupValue(val) {
+  if (val === null || val === undefined) return val;
+  if (typeof val !== "object") return val;
+  if (typeof val.toDate === "function") {
+    try { return val.toDate().toISOString(); } catch (_) { return String(val); }
+  }
+  if (Array.isArray(val)) return val.map(serializeBackupValue);
+  const out = {};
+  for (const [k, v] of Object.entries(val)) {
+    out[k] = serializeBackupValue(v);
+  }
+  return out;
+}
+
+function renderAdminSettingsBackupPage(container) {
+  if (!state.isSuperAdmin) {
+    container.innerHTML = `<div class="empty-state">শুধুমাত্র ফুল কন্ট্রোল বা সুপার অ্যাডমিন ডাটাবেজ ব্যাকআপ ডাউনলোড করতে পারবেন।</div>`;
+    return;
+  }
+
+  const BACKUP_GROUPS = [
+    {
+      key: "users_wallet",
+      label: "ইউজার ও ওয়ালেট ডাটা",
+      desc: "ইউজার অ্যাকাউন্ট, ব্যালেন্স, ডিপোজিট, উইথড্র, ট্রানজেকশন, টপ-আপ, রেফারেল ও ফোন/ইউজারনেম লিস্ট",
+      collections: ["users", "deposits", "withdrawals", "transactions", "topup_orders", "used_trx", "referral_events", "usernames", "phone_numbers"]
+    },
+    {
+      key: "matches_games",
+      label: "ম্যাচ, চ্যালেঞ্জ ও গেম ডাটা",
+      desc: "ক্যাটাগরি, ম্যাচ, রেজিস্ট্রেশন, কাস্টম চ্যালেঞ্জ, লুডো ম্যাচ/কিউ, লিডারবোর্ড ও ডিসপিউট",
+      collections: ["categories", "matches", "registrations", "custom_challenges", "ludo_matches", "ludo_queue", "leaderboard", "disputes"]
+    },
+    {
+      key: "config_rewards",
+      label: "সেটিংস, প্রোমো, রিওয়ার্ড ও চ্যাট",
+      desc: "অ্যাপ কনফিগ, কাউন্টার, প্রোমো, কোয়েস্ট/এয়ারড্রপ ক্লেম, নোটিফিকেশন, লাইভ ফিড, চ্যাট ও পোল",
+      collections: ["app_config", "counters", "promo_codes", "promo_claims", "quest_claims", "airdrop_claims", "notifications", "live_feed", "community_chat", "community_polls"]
+    }
+  ];
+
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">ডাটাবেজ ব্যাকআপ (JSON)</h3>
+      <p class="card-desc">এক ক্লিকে আপনার Firebase Firestore ডাটাবেজের সম্পূর্ণ ব্যাকআপ JSON ফাইল হিসেবে নিজের ফোন বা কম্পিউটারে ডাউনলোড করে রাখুন। নিরাপত্তার জন্য অ্যাডমিন পাসকোড ও সিক্রেট কী এই ফাইলে রাখা হয় না।</p>
+      <div class="stack-form" style="margin-top:12px;">
+        ${BACKUP_GROUPS.map((g) => `
+          <label class="checkbox-row" style="display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:12px;border:1px solid rgba(148,163,184,0.18);background:rgba(15,23,42,0.45);cursor:pointer;">
+            <input type="checkbox" class="adm-backup-group-cb" value="${g.key}" checked style="margin-top:3px;flex-shrink:0;" />
+            <span style="display:flex;flex-direction:column;gap:2px;">
+              <strong style="font-size:13.5px;color:#f8fafc;">${g.label}</strong>
+              <span style="font-size:11.5px;color:#94a3b8;line-height:1.4;">${g.desc}</span>
+            </span>
+          </label>
+        `).join("")}
+        <div id="admBackupStatus" class="row-sub" style="min-height:18px;font-size:12px;color:#cbd5e1;"></div>
+        <button type="button" id="admDownloadBackupBtn" class="btn btn-primary btn-full">Download Backup (JSON)</button>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("admDownloadBackupBtn")?.addEventListener("click", async () => {
+    const btn = document.getElementById("admDownloadBackupBtn");
+    const statusEl = document.getElementById("admBackupStatus");
+    const selectedKeys = Array.from(container.querySelectorAll(".adm-backup-group-cb:checked")).map((cb) => cb.value);
+    const collectionsToExport = BACKUP_GROUPS
+      .filter((g) => selectedKeys.includes(g.key))
+      .flatMap((g) => g.collections);
+
+    if (!collectionsToExport.length) {
+      return showToast("কমপক্ষে একটি ডাটা গ্রুপ নির্বাচন করুন।", "warning");
+    }
+
+    if (btn) btn.disabled = true;
+    const prevLabel = btn ? btn.textContent : "";
+    if (btn) btn.textContent = "ব্যাকআপ তৈরি হচ্ছে...";
+
+    const data = {};
+    const collectionCounts = {};
+    const failedCollections = [];
+    let totalDocs = 0;
+
+    try {
+      for (let i = 0; i < collectionsToExport.length; i += 1) {
+        const colName = collectionsToExport[i];
+        if (statusEl) {
+          statusEl.style.color = "#38bdf8";
+          statusEl.textContent = `ডাটা সংগ্রহ করা হচ্ছে (${i + 1}/${collectionsToExport.length}): ${colName}...`;
+        }
+        try {
+          const snap = await getDocs(collection(db, colName));
+          const docsMap = {};
+          snap.forEach((docSnap) => {
+            docsMap[docSnap.id] = serializeBackupValue(docSnap.data());
+          });
+          data[colName] = docsMap;
+          collectionCounts[colName] = snap.size;
+          totalDocs += snap.size;
+        } catch (colErr) {
+          failedCollections.push({
+            collection: colName,
+            error: String(colErr?.code || colErr?.message || "read_error")
+          });
+        }
+      }
+
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+      const payload = {
+        backupVersion: 1,
+        appName: getEffectiveBrandName(),
+        exportedAt: now.toISOString(),
+        exportedBy: String(state.user?.email || ""),
+        totalDocuments: totalDocs,
+        collectionCounts,
+        failedCollections,
+        data
+      };
+
+      const jsonStr = JSON.stringify(payload, null, 2);
+      const blob = new Blob([jsonStr], { type: "application/json;charset=utf-8" });
+      const sizeKb = Math.max(1, Math.round(blob.size / 1024));
+      const sizeLabel = sizeKb >= 1024 ? `${(sizeKb / 1024).toFixed(2)} MB` : `${sizeKb} KB`;
+      const filename = `booyahdesk-backup-${stamp}.json`;
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        a.remove();
+        URL.revokeObjectURL(url);
+      }, 1500);
+
+      if (statusEl) {
+        statusEl.style.color = failedCollections.length ? "#fbbf24" : "#34d399";
+        statusEl.textContent = failedCollections.length
+          ? `ডাউনলোড হয়েছে: ${totalDocs}টি ডকুমেন্ট (${sizeLabel}) · ${failedCollections.length}টি কালেকশন পড়া যায়নি।`
+          : `সফলভাবে ডাউনলোড হয়েছে! মোট ${totalDocs}টি ডকুমেন্ট (${sizeLabel})।`;
+      }
+      showToast(`ব্যাকআপ ডাউনলোড হয়েছে (${totalDocs}টি ডকুমেন্ট, ${sizeLabel})!`, failedCollections.length ? "warning" : "success");
+    } catch (err) {
+      if (statusEl) {
+        statusEl.style.color = "#f87171";
+        statusEl.textContent = "ব্যাকআপ তৈরি ব্যর্থ হয়েছে। আবার চেষ্টা করুন।";
+      }
+      showToast(formatFriendlyError(err, "ব্যাকআপ ডাউনলোড করা যায়নি।"), "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevLabel || "Download Backup (JSON)";
+      }
+    }
+  });
+}
+
+const APK_DOWNLOAD_CACHE_KEY = "booyahdesk_apk_url";
+let syncDownloadAppButtonsRef = null;
+
+function validateApkDownloadUrl(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return { valid: false, reason: "empty", url: "" };
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { valid: false, reason: "protocol", url: "" };
+    }
+    return { valid: true, reason: "", url: parsed.toString() };
+  } catch {
+    return { valid: false, reason: "invalid", url: "" };
+  }
+}
+
+function resolveApkDownloadUrl(raw) {
+  const check = validateApkDownloadUrl(raw);
+  if (!check.valid) return { rawUrl: "", directUrl: "", isDriveDirect: false, valid: false, reason: check.reason };
+  const rawUrl = check.url;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "drive.google.com" || host === "docs.google.com") {
+      const fileMatch = parsed.pathname.match(/\/file\/d\/([a-zA-Z0-9_\-]+)/);
+      const idParam = parsed.searchParams.get("id");
+      const fileId = fileMatch ? fileMatch[1] : (idParam && /^[a-zA-Z0-9_\-]+$/.test(idParam) ? idParam : "");
+      if (fileId) {
+        return {
+          rawUrl,
+          directUrl: `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`,
+          isDriveDirect: true,
+          valid: true,
+          reason: ""
+        };
+      }
+    }
+  } catch {
+    // Fallback to validated rawUrl below
+  }
+  return { rawUrl, directUrl: rawUrl, isDriveDirect: false, valid: true, reason: "" };
+}
+
+function getEffectiveApkDownloadLink() {
+  const configured = String(state.appConfig?.apkDownloadUrl || "").trim();
+  if (configured) {
+    const resolved = resolveApkDownloadUrl(configured);
+    if (resolved.valid) return resolved;
+  }
+  return { rawUrl: "", directUrl: "", isDriveDirect: false, valid: false, reason: "empty" };
+}
+
+function persistApkDownloadCache(url) {
+  try {
+    const clean = String(url || "").trim();
+    if (clean && validateApkDownloadUrl(clean).valid) {
+      localStorage.setItem(APK_DOWNLOAD_CACHE_KEY, clean);
+    } else {
+      localStorage.removeItem(APK_DOWNLOAD_CACHE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function syncDownloadAppButtons() {
+  if (typeof syncDownloadAppButtonsRef === "function") {
+    syncDownloadAppButtonsRef();
+  }
+}
+
+function openExternalLinkNewTab(url) {
+  const check = validateApkDownloadUrl(url);
+  if (!check.valid) return;
+  const a = document.createElement("a");
+  a.href = check.url;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => a.remove(), 300);
+}
+
+function renderAdminSettingsAppDownloadPage(container) {
+  const savedRaw = String(state.appConfig?.apkDownloadUrl || "").trim();
+  const initialResolved = resolveApkDownloadUrl(savedRaw);
+
+  container.innerHTML = `
+    <div class="card-surface">
+      <h3 class="card-title">App Download Settings</h3>
+      <p class="card-desc">এখানে আপনার Android APK ফাইলের ডাউনলোড লিংক (Google Drive শেয়ার লিংক বা যেকোনো সরাসরি https:// লিংক) সেভ করুন। সেভ করলে Navbar ও Footer-এর <strong>Download App</strong> বাটন থেকে ইউজাররা সরাসরি ডাউনলোড করতে পারবে।</p>
+      <form id="admApkDownloadForm" class="stack-form" novalidate style="margin-top:12px;">
+        <div class="form-group">
+          <label for="admApkUrlInput">Android APK Download URL</label>
+          <input
+            id="admApkUrlInput"
+            type="url"
+            inputmode="url"
+            value="${esc(savedRaw)}"
+            placeholder="https://drive.google.com/..."
+            autocomplete="off"
+          />
+          <small id="admApkValidationMsg" class="row-sub" style="display:block;margin-top:6px;font-size:11.5px;min-height:16px;"></small>
+        </div>
+
+        <div id="admApkPreviewBox" style="display:${initialResolved.valid ? "block" : "none"};padding:10px 12px;border-radius:10px;border:1px solid rgba(56,189,248,0.28);background:rgba(15,23,42,0.52);font-size:12px;word-break:break-all;">
+          <div style="font-weight:700;color:#7dd3fc;margin-bottom:4px;">${initialResolved.isDriveDirect ? "Google Drive সরাসরি ডাউনলোড লিংক তৈরি হয়েছে:" : "অ্যাক্টিভ ডাউনলোড লিংক:"}</div>
+          <div id="admApkPreviewUrl" style="color:#e2e8f0;">${esc(initialResolved.directUrl || "")}</div>
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px;">
+          <button type="submit" id="admApkSaveBtn" class="btn btn-primary" style="flex:1 1 140px;">Save Link</button>
+          <a
+            id="admApkTestLink"
+            class="btn btn-secondary"
+            href="${initialResolved.valid ? esc(initialResolved.directUrl) : "#"}"
+            target="_blank"
+            rel="noopener noreferrer"
+            style="flex:1 1 120px;text-align:center;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;"
+          >Test Link</a>
+          <button type="button" id="admApkResetBtn" class="btn btn-danger" style="flex:0 1 auto;">Clear / Reset</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  const inputEl = document.getElementById("admApkUrlInput");
+  const msgEl = document.getElementById("admApkValidationMsg");
+  const previewBox = document.getElementById("admApkPreviewBox");
+  const previewUrlEl = document.getElementById("admApkPreviewUrl");
+  const saveBtn = document.getElementById("admApkSaveBtn");
+  const testLinkEl = document.getElementById("admApkTestLink");
+  const resetBtn = document.getElementById("admApkResetBtn");
+
+  const updatePreviewState = () => {
+    const val = String(inputEl?.value || "").trim();
+    const res = resolveApkDownloadUrl(val);
+    if (!val) {
+      if (msgEl) {
+        msgEl.style.color = "#fbbf24";
+        msgEl.textContent = "ডাউনলোড লিংক ফাঁকা আছে। শুধু http:// বা https:// লিংক দিন।";
+      }
+      if (previewBox) previewBox.style.display = "none";
+      if (testLinkEl) {
+        testLinkEl.setAttribute("href", "#");
+        testLinkEl.dataset.valid = "0";
+      }
+      return res;
+    }
+    if (!res.valid) {
+      if (msgEl) {
+        msgEl.style.color = "#f87171";
+        msgEl.textContent = "সঠিক URL নয়! লিংকটি অবশ্যই http:// বা https:// দিয়ে শুরু হতে হবে।";
+      }
+      if (previewBox) previewBox.style.display = "none";
+      if (testLinkEl) {
+        testLinkEl.setAttribute("href", "#");
+        testLinkEl.dataset.valid = "0";
+      }
+      return res;
+    }
+    if (msgEl) {
+      msgEl.style.color = "#34d399";
+      msgEl.textContent = res.isDriveDirect
+        ? "ভ্যালিড Google Drive লিংক ✓ সরাসরি ডাউনলোডের জন্য অটো কনভার্ট হবে।"
+        : "ভ্যালিড ডাউনলোড লিংক ✓";
+    }
+    if (previewBox) {
+      previewBox.style.display = "block";
+      const titleDiv = previewBox.querySelector("div");
+      if (titleDiv) {
+        titleDiv.textContent = res.isDriveDirect
+          ? "Google Drive সরাসরি ডাউনলোড লিংক তৈরি হয়েছে:"
+          : "অ্যাক্টিভ ডাউনলোড লিংক:";
+      }
+    }
+    if (previewUrlEl) previewUrlEl.textContent = res.directUrl;
+    if (testLinkEl) {
+      testLinkEl.setAttribute("href", res.directUrl);
+      testLinkEl.dataset.valid = "1";
+    }
+    return res;
+  };
+
+  updatePreviewState();
+  inputEl?.addEventListener("input", updatePreviewState);
+
+  testLinkEl?.addEventListener("click", (e) => {
+    const res = updatePreviewState();
+    if (!res.valid) {
+      e.preventDefault();
+      showToast("টেস্ট করার আগে একটি সঠিক http:// বা https:// লিংক লিখুন।", "warning");
+    }
+  });
+
+  document.getElementById("admApkDownloadForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const res = updatePreviewState();
+    if (!res.valid) {
+      showToast(
+        res.reason === "empty"
+          ? "দয়া করে আগে APK ডাউনলোড লিংকটি লিখুন।"
+          : "শুধু সঠিক http:// বা https:// লিংক সেভ করা যাবে।",
+        "warning"
+      );
+      inputEl?.focus();
+      return;
+    }
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      await setDoc(doc(db, "app_config", "public"), { apkDownloadUrl: res.rawUrl }, { merge: true });
+      state.appConfig.apkDownloadUrl = res.rawUrl;
+      persistApkDownloadCache(res.rawUrl);
+      syncDownloadAppButtons();
+      renderPrivacyPolicyView();
+      showToast("App Download লিংক সফলভাবে সেভ হয়েছে!", "success");
+    } catch (err) {
+      showToast(formatFriendlyError(err, "লিংক সেভ করা যায়নি।"), "error");
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  });
+
+  resetBtn?.addEventListener("click", async () => {
+    if (resetBtn) resetBtn.disabled = true;
+    try {
+      await setDoc(doc(db, "app_config", "public"), { apkDownloadUrl: "" }, { merge: true });
+      state.appConfig.apkDownloadUrl = "";
+      persistApkDownloadCache("");
+      if (inputEl) inputEl.value = "";
+      updatePreviewState();
+      syncDownloadAppButtons();
+      renderPrivacyPolicyView();
+      showToast("APK ডাউনলোড লিংক ক্লিয়ার করা হয়েছে।", "info");
+    } catch (err) {
+      showToast(formatFriendlyError(err, "লিংক রিসেট করা যায়নি।"), "error");
+    } finally {
+      if (resetBtn) resetBtn.disabled = false;
     }
   });
 }
@@ -24292,6 +24866,11 @@ initLudoModule({
 setAppLang(getAppLang(), { applyNow: true });
 startLanguageObserver();
 attachPublicListeners();
+
+const requestedShortcutView = (urlParams.get("view") || "").trim().toLowerCase();
+if (["matches", "wallet", "profile", "leaderboard", "rules", "refer"].includes(requestedShortcutView)) {
+  navigateTo(requestedShortcutView);
+}
 
 onAuthStateChanged(auth, async (user) => {
   state.user = user;

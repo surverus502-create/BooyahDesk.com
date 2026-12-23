@@ -1,5 +1,5 @@
 // BooyahDesk Service Worker (Offline Shell & Fast Static Caching)
-const CACHE_NAME = 'booyahdesk-v103';
+const CACHE_NAME = 'booyahdesk-v121';
 const APP_SHELL = [
   './',
   './index.html',
@@ -16,6 +16,7 @@ const APP_SHELL = [
   './pwa-maskable-512x512.png',
   './prize-pool-btn.png',
   './hero-arena.jpg',
+  './screenshot-mobile.jpg',
   './popup-rules.jpg',
   './cat-br.jpg',
   './cat-lonewolf.jpg',

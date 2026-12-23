@@ -17,8 +17,9 @@ export const DEFAULT_LUDO_TIERS = [
 ];
 
 const MATCHMAKING_DURATION_MS = 60000;
-const STAKING_DEADLINE_MS = 6000;
+const STAKING_DEADLINE_MS = 12000;
 const TURN_DURATION_MS = 20000;
+const LUDO_BUILD_VERSION = "v121";
 
 // 52 outer track coordinates [row, col] clockwise around 15x15 Ludo board
 // Index 0 = [13,6] (P1 Red Bottom-Left Start), Index 26 = [1,8] (P2 Emerald Top-Right Start)
@@ -77,7 +78,18 @@ const ludoState = {
   screen: "lobby", // 'lobby' | 'matching' | 'reconnecting' | 'playing' | 'finished'
   searchingTier: null,
   queueExpiresAtMs: 0,
+  myQueueCreatedAtMs: 0,
   queueUnsub: null,
+  queuePoolUnsub: null,
+  matchmakingSessionId: 0,
+  matchAttemptBusy: false,
+  latestQueueCandidates: [],
+  candidateCooldownMap: new Map(),
+  candidateFirstSeenMap: new Map(),
+  lastPoolFallbackScanAtMs: 0,
+  mmStatusMsg: "",
+  mmLastErrToastAtMs: 0,
+  mmErrorReport: null,
   matchId: "",
   matchData: null,
   matchUnsub: null,
@@ -259,11 +271,13 @@ export function buildLudoTierMap(tiers) {
   (Array.isArray(tiers) ? tiers : DEFAULT_LUDO_TIERS).forEach((t, idx) => {
     const id = String(t?.id || `tier_${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40);
     if (!id) return;
+    const rawWin = t?.winAmount;
+    const winNum = rawWin !== undefined && rawWin !== null && rawWin !== "" ? Number(rawWin) : 18;
     map[id] = {
       id,
       name: String(t?.name || id).slice(0, 40),
-      betAmount: Math.max(5, Math.round(Number(t?.betAmount || 10))),
-      winAmount: Math.max(0, Math.round(Number(t?.winAmount || 18))),
+      betAmount: Math.max(5, Math.round(Number(t?.betAmount ?? 10))),
+      winAmount: Math.max(0, Math.round(Number.isFinite(winNum) ? winNum : 18)),
       active: t?.active !== false
     };
   });
@@ -275,14 +289,18 @@ export function getConfiguredLudoTiers(appConfig) {
     ? appConfig.ludoTiers
     : DEFAULT_LUDO_TIERS;
   return raw
-    .map((t, idx) => ({
-      id: String(t?.id || `tier_${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40) || `tier_${idx + 1}`,
-      name: String(t?.name || `Tier ${idx + 1}`).slice(0, 40),
-      betAmount: Math.max(5, Math.round(Number(t?.betAmount || 10))),
-      winAmount: Math.max(0, Math.round(Number(t?.winAmount || 18))),
-      active: t?.active !== false,
-      order: Number(t?.order ?? idx + 1)
-    }))
+    .map((t, idx) => {
+      const rawWin = t?.winAmount;
+      const winNum = rawWin !== undefined && rawWin !== null && rawWin !== "" ? Number(rawWin) : 18;
+      return {
+        id: String(t?.id || `tier_${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40) || `tier_${idx + 1}`,
+        name: String(t?.name || `Tier ${idx + 1}`).slice(0, 40),
+        betAmount: Math.max(5, Math.round(Number(t?.betAmount ?? 10))),
+        winAmount: Math.max(0, Math.round(Number.isFinite(winNum) ? winNum : 18)),
+        active: t?.active !== false,
+        order: Number(t?.order ?? idx + 1)
+      };
+    })
     .sort((a, b) => a.order - b.order);
 }
 
@@ -482,6 +500,16 @@ function clearQueueListener() {
     ludoState.queueUnsub();
     ludoState.queueUnsub = null;
   }
+  if (typeof ludoState.queuePoolUnsub === "function") {
+    ludoState.queuePoolUnsub();
+    ludoState.queuePoolUnsub = null;
+  }
+  ludoState.latestQueueCandidates = [];
+  ludoState.matchAttemptBusy = false;
+  ludoState.candidateCooldownMap.clear();
+  ludoState.candidateFirstSeenMap.clear();
+  ludoState.lastPoolFallbackScanAtMs = 0;
+  ludoState.mmStatusMsg = "";
 }
 
 function clearMatchListener() {
@@ -501,9 +529,11 @@ export function cleanupLudoResources() {
   }
   ludoState.balanceAnimActive = false;
   document.getElementById("ludoCoinFlightLayer")?.remove();
+  ludoState.matchmakingSessionId += 1;
   ludoState.screen = "lobby";
   ludoState.searchingTier = null;
   ludoState.queueExpiresAtMs = 0;
+  ludoState.myQueueCreatedAtMs = 0;
   ludoState.lastCountdownTickSec = -1;
   ludoState.matchId = "";
   ludoState.matchData = null;
@@ -571,21 +601,180 @@ function startLobbyView() {
   ludoState.leaveConfirmOpen = false;
   ludoState.actionBusy = false;
   ludoState.resultHtmlCacheMatchId = "";
+  ludoState.mmErrorReport = null;
   ludoState.needsLobbyScrollToBottom = true;
   renderLudoView();
 }
 
 async function cancelMatchmaking(reasonToast = "") {
+  ludoState.matchmakingSessionId += 1;
   stopLudoTimers();
   clearQueueListener();
   await deleteOwnQueueEntry();
   ludoState.searchingTier = null;
   ludoState.queueExpiresAtMs = 0;
+  ludoState.myQueueCreatedAtMs = 0;
   ludoState.lastCountdownTickSec = -1;
   ludoState.screen = "lobby";
+  ludoState.actionBusy = false;
+  ludoState.mmErrorReport = null;
   ludoState.needsLobbyScrollToBottom = true;
   if (reasonToast) ctxRef.helpers.showToast(reasonToast, "info");
   renderLudoView();
+}
+
+function setMatchmakingStatusMsg(text) {
+  ludoState.mmStatusMsg = String(text || "");
+  const el = document.getElementById("ludoMmStatusMsg");
+  if (el && ludoState.matchData?.status !== "staking") {
+    el.textContent = ludoState.mmStatusMsg || "একই টিয়ারে প্রতিপক্ষ খোঁজা হচ্ছে...";
+  }
+}
+
+function filterWaitingTierCandidates(docs, tier, myUid, nowMs = Date.now()) {
+  const { db, fs } = ctxRef;
+  const active = [];
+  let otherTierCount = 0;
+  for (const d of docs) {
+    const entry = d && typeof d.data === "function" ? { id: d.id, ...d.data() } : d;
+    if (!entry || !entry.uid || entry.uid === myUid) continue;
+    const expMs = Number(entry.expiresAtMs || 0);
+    // Only prune clearly stale docs (3+ min past expiry) so phone clock skew never deletes a live player
+    if (expMs > 0 && nowMs > expMs + 180000) {
+      fs.deleteDoc(fs.doc(db, "ludo_queue", entry.uid)).catch(() => {});
+      continue;
+    }
+    if (entry.status !== "waiting") continue;
+    if (entry.tierId === tier.id && Number(entry.betAmount) === Number(tier.betAmount)) {
+      active.push(entry);
+    } else if (expMs === 0 || expMs > nowMs - 30000) {
+      otherTierCount += 1;
+    }
+  }
+  active.sort((a, b) => {
+    const diff = Number(b.updatedAtMs || b.createdAtMs || 0) - Number(a.updatedAtMs || a.createdAtMs || 0);
+    if (diff !== 0) return diff;
+    return String(a.uid).localeCompare(String(b.uid));
+  });
+  return { active, otherTierCount };
+}
+
+function finalizeMatchedSession(matchId, sessionId, deleteQueue = false) {
+  if (!matchId || sessionId !== ludoState.matchmakingSessionId) return;
+  ludoState.matchmakingSessionId += 1;
+  ludoState.actionBusy = false;
+  ludoState.mmErrorReport = null;
+  clearQueueListener();
+  stopLudoTimers();
+  playLudoSfx("match_found");
+  if (deleteQueue) {
+    deleteOwnQueueEntry();
+  }
+  attachMatchListener(matchId, true);
+}
+
+async function processWaitingCandidates(tier, sessionId, { fromQueue = true, forceImmediate = false } = {}) {
+  const { state, helpers } = ctxRef;
+  if (
+    !state.user ||
+    sessionId !== ludoState.matchmakingSessionId ||
+    ludoState.screen !== "matching" ||
+    ludoState.matchData?.status === "staking" ||
+    ludoState.matchAttemptBusy
+  ) {
+    return "";
+  }
+
+  const nowMs = Date.now();
+  const { active: candidates, otherTierCount } = filterWaitingTierCandidates(
+    ludoState.latestQueueCandidates,
+    tier,
+    state.user.uid,
+    nowMs
+  );
+  if (!candidates.length) {
+    if (otherTierCount > 0) {
+      setMatchmakingStatusMsg(`একই টিয়ারে প্রতিপক্ষ খোঁজা হচ্ছে... (অন্য টিয়ারে ${otherTierCount} জন অপেক্ষায়)`);
+    } else {
+      setMatchmakingStatusMsg("একই টিয়ারে প্রতিপক্ষ খোঁজা হচ্ছে...");
+    }
+    return "";
+  }
+
+  setMatchmakingStatusMsg(`প্রতিপক্ষ পাওয়া গেছে (${candidates.length} জন)! সংযুক্ত হচ্ছে...`);
+  ludoState.matchAttemptBusy = true;
+  try {
+    let lastErrLabel = "";
+    for (const cand of candidates) {
+      if (sessionId !== ludoState.matchmakingSessionId || ludoState.screen !== "matching") return "";
+      const cooldownUntil = Number(ludoState.candidateCooldownMap.get(cand.uid) || 0);
+      if (cooldownUntil > nowMs) continue;
+
+      // Deterministic symmetry breaking when both players join within the same second:
+      // newer waiter (or lexicographically larger uid on exact tie) initiates immediately;
+      // older waiter waits 1.2s local elapsed time as fallback in case the newer client lags.
+      if (fromQueue && !forceImmediate) {
+        if (!ludoState.candidateFirstSeenMap.has(cand.uid)) {
+          ludoState.candidateFirstSeenMap.set(cand.uid, nowMs);
+        }
+        const firstSeenAt = Number(ludoState.candidateFirstSeenMap.get(cand.uid) || nowMs);
+        const myCreated = Number(ludoState.myQueueCreatedAtMs || nowMs);
+        const candCreated = Number(cand.createdAtMs || 0);
+        const iShouldInitiate =
+          myCreated > candCreated || (myCreated === candCreated && state.user.uid > cand.uid);
+        if (!iShouldInitiate && nowMs - firstSeenAt < 1200) {
+          continue;
+        }
+      }
+
+      try {
+        const res = await attemptMatchWithCandidate(cand, tier, { deleteOwnQueue: fromQueue });
+        if (res?.alreadyMatchedId) {
+          finalizeMatchedSession(res.alreadyMatchedId, sessionId, true);
+          return res.alreadyMatchedId;
+        }
+        if (res?.matchId) {
+          finalizeMatchedSession(res.matchId, sessionId, false);
+          return res.matchId;
+        }
+      } catch (err) {
+        const code = err?.code || "";
+        const msg = String(err?.message || "");
+        lastErrLabel = code || msg || "error";
+        if (code === "permission-denied") {
+          ludoState.candidateCooldownMap.set(cand.uid, Date.now() + 4500);
+          const report = err?.ludoErrorReport || {
+            title: "ম্যাচ তৈরির অনুমতি পাওয়া যায়নি (Rules Block)",
+            stage: "ম্যাচ তৈরি (ludo_matches / ludo_queue)",
+            cause: "ফায়ারস্টোর সিকিউরিটি রুলস লেনদেনটি আটকে দিয়েছে।",
+            action: "নিচের টেকনিক্যাল রিপোর্টটি কপি করে পাঠান।",
+            tech: `${LUDO_BUILD_VERSION} | stage:match_create | code:${code} | ${err?.ludoDiagRef || "no-diag"}`
+          };
+          setUrgentMmError(report);
+          console.warn("Ludo matchmaking permission-denied:", cand.uid, msg, report.tech);
+          if (Date.now() - ludoState.mmLastErrToastAtMs > 8000) {
+            ludoState.mmLastErrToastAtMs = Date.now();
+            helpers.showToast(`🚨 ${report.title}: ${report.cause}`, "error");
+          }
+        } else if (msg === "NO_BALANCE") {
+          helpers.showToast(`এই ম্যাচ খেলতে কমপক্ষে ৳${tier.betAmount} ব্যালেন্স প্রয়োজন।`, "error");
+          cancelMatchmaking();
+          return "";
+        } else {
+          // Transient contention or candidate just got matched — short cooldown then retry if still waiting
+          ludoState.candidateCooldownMap.set(cand.uid, Date.now() + 1500);
+          console.warn("Ludo matchmaking candidate retry:", cand.uid, lastErrLabel);
+        }
+      }
+    }
+
+    if (lastErrLabel) {
+      setMatchmakingStatusMsg(`প্রতিপক্ষ পাওয়া গেছে, কিন্তু সংযোগে বাধা পড়েছে (${lastErrLabel}) — আবার চেষ্টা হচ্ছে...`);
+    }
+    return "";
+  } finally {
+    ludoState.matchAttemptBusy = false;
+  }
 }
 
 async function startTierMatchmaking(tier) {
@@ -606,6 +795,9 @@ async function startTierMatchmaking(tier) {
     helpers.showToast("লুডু গেম সাময়িকভাবে বন্ধ আছে।", "info");
     return;
   }
+  if (ludoState.actionBusy && ludoState.screen === "matching") {
+    return;
+  }
 
   const totalBal = Number(state.profile.depositBalance || 0) + Number(state.profile.winningBalance || 0);
   if (totalBal < tier.betAmount) {
@@ -613,81 +805,83 @@ async function startTierMatchmaking(tier) {
     return;
   }
 
+  // Clear any leftover queue listeners before starting a new search
+  clearQueueListener();
+  stopLudoTimers();
+  const sessionId = ++ludoState.matchmakingSessionId;
+
   // First ensure player isn't already in an active match
   const existingActive = await findMyUnfinishedLudoMatch();
+  if (sessionId !== ludoState.matchmakingSessionId) return;
   if (existingActive) {
     resumeMatchWithReconnectOverlay(existingActive.id, existingActive);
     return;
   }
 
+  const startMs = Date.now();
   ludoState.searchingTier = tier;
-  ludoState.queueExpiresAtMs = Date.now() + MATCHMAKING_DURATION_MS;
+  ludoState.myQueueCreatedAtMs = startMs;
+  ludoState.queueExpiresAtMs = startMs + MATCHMAKING_DURATION_MS;
   ludoState.screen = "matching";
   ludoState.actionBusy = true;
+  ludoState.latestQueueCandidates = [];
+  ludoState.candidateCooldownMap.clear();
+  ludoState.lastPoolFallbackScanAtMs = startMs;
+  ludoState.mmErrorReport = null;
   renderLudoView();
 
   try {
-    // Look for an active waiting opponent in the EXACT same tier
-    const qSnap = await fs.getDocs(
-      fs.query(
-        fs.collection(db, "ludo_queue"),
-        fs.where("status", "==", "waiting"),
-        fs.limit(30)
-      )
-    );
-    const nowMs = Date.now();
-    const candidates = qSnap.docs
-      .map((d) => ({ id: d.id, ...d.data() }))
-      .filter((entry) =>
-        entry.uid !== state.user.uid &&
-        entry.tierId === tier.id &&
-        Number(entry.betAmount) === Number(tier.betAmount) &&
-        Number(entry.expiresAtMs || 0) > nowMs + 2500
-      )
-      .sort((a, b) => Number(a.createdAtMs || 0) - Number(b.createdAtMs || 0));
-
-    let matchedId = "";
-    for (const cand of candidates) {
-      try {
-        matchedId = await attemptMatchWithCandidate(cand, tier);
-        if (matchedId) break;
-      } catch {
-        // Candidate taken or unavailable; try next
-      }
-    }
-
-    if (matchedId) {
-      ludoState.actionBusy = false;
-      playLudoSfx("match_found");
-      attachMatchListener(matchedId, true);
-      return;
-    }
-
-    // No active opponent yet: register own 60s queue entry
+    // 1. Register own queue entry immediately so any opponent clicking in the same second can see us right away
     const myAvatarPhoto = getSafePhoto(state.profile.photoURL);
     await fs.setDoc(fs.doc(db, "ludo_queue", state.user.uid), {
       uid: state.user.uid,
       tierId: tier.id,
-      tierName: tier.name,
-      betAmount: tier.betAmount,
-      winAmount: tier.winAmount,
+      tierName: String(tier.name || "Tier").slice(0, 40),
+      betAmount: Number(tier.betAmount),
+      winAmount: Number(tier.winAmount),
       name: String(state.profile.name || state.profile.ign || "Player").slice(0, 80),
       photoURL: myAvatarPhoto.slice(0, 150000),
       avatarId: String(state.profile.avatarId || "initial").slice(0, 24),
       status: "waiting",
       matchId: "",
       matchedWithUid: "",
-      createdAtMs: nowMs,
+      createdAtMs: startMs,
       expiresAtMs: ludoState.queueExpiresAtMs,
-      updatedAtMs: nowMs
+      updatedAtMs: startMs
     });
+
+    if (sessionId !== ludoState.matchmakingSessionId) {
+      await deleteOwnQueueEntry();
+      return;
+    }
 
     ludoState.actionBusy = false;
     playLudoSfx("matchmaking");
-    attachOwnQueueListener();
-    startMatchmakingTicker();
+
+    // 2. Listen to OWN queue doc (in case opponent matches us first)
+    attachOwnQueueListener(sessionId);
+
+    // 3. Listen to LIVE waiting queue pool (catches simultaneous joins within milliseconds!)
+    attachQueuePoolListener(tier, sessionId);
+
+    // 4. Also perform one immediate server-fresh scan so existing waiters pair instantly
+    const qSnap = await fs.getDocs(
+      fs.query(
+        fs.collection(db, "ludo_queue"),
+        fs.where("status", "==", "waiting"),
+        fs.limit(100)
+      )
+    );
+    if (sessionId !== ludoState.matchmakingSessionId) return;
+    ludoState.latestQueueCandidates = qSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const matchedId = await processWaitingCandidates(tier, sessionId, { fromQueue: true, forceImmediate: true });
+    if (matchedId || sessionId !== ludoState.matchmakingSessionId) return;
+
+    startMatchmakingTicker(tier, sessionId);
   } catch (err) {
+    if (sessionId !== ludoState.matchmakingSessionId) return;
     ludoState.actionBusy = false;
+    clearQueueListener();
     await deleteOwnQueueEntry();
     ludoState.screen = "lobby";
     helpers.showToast("ম্যাচমেকিং শুরু করা যায়নি: " + (err?.message || "ত্রুটি"), "error");
@@ -695,145 +889,521 @@ async function startTierMatchmaking(tier) {
   }
 }
 
-async function attemptMatchWithCandidate(cand, tier) {
+function setUrgentMmError(report) {
+  ludoState.mmErrorReport = report || null;
+  const host = document.getElementById("ludoMmUrgentErrHost");
+  if (host) {
+    host.innerHTML = renderUrgentMmErrorHtml();
+  }
+}
+
+function renderUrgentMmErrorHtml() {
+  const r = ludoState.mmErrorReport;
+  if (!r) return "";
+  const esc = getEsc();
+  return `
+    <div class="ludo-mm-urgent-err" role="alert">
+      <div class="ludo-mm-urgent-head">🚨 ${esc(r.title || "ম্যাচ সংযোগে জরুরি সমস্যা")}</div>
+      <div class="ludo-mm-urgent-line"><strong>কোথায় আটকাচ্ছে:</strong> ${esc(r.stage || "অজানা ধাপ")}</div>
+      <div class="ludo-mm-urgent-line"><strong>আসল কারণ:</strong> ${esc(r.cause || "সার্ভার অনুমতি দেয়নি")}</div>
+      <div class="ludo-mm-urgent-line"><strong>করণীয়:</strong> ${esc(r.action || "পেজ রিফ্রেশ করে আবার চেষ্টা করুন।")}</div>
+      <div class="ludo-mm-urgent-tech">${esc(r.tech || "")}</div>
+      <button type="button" id="ludoCopyDiagBtn" class="ludo-mm-copy-btn">রিপোর্ট কপি করুন</button>
+    </div>
+  `;
+}
+
+async function diagnoseLudoFailure({ stage, err, cand = null, tier = null, userData = null, matchId = "", includeDeleteOwn = false }) {
+  const { db, fs, state } = ctxRef;
+  const code = String(err?.code || "unknown");
+  const rawMsg = String(err?.message || "");
+  const isDenied = code === "permission-denied" || rawMsg.toLowerCase().includes("permission");
+  const myUid = state.user?.uid || "";
+  const bet = Number(tier?.betAmount || 0);
+  const winAmt = Number(tier?.winAmount || 0);
+  const commPct = getLudoCommissionPercent(state.appConfig);
+  const checks = [];
+  const findings = [];
+  let hostName = "";
+  try { hostName = location.host || ""; } catch {}
+
+  // 1. Check user doc & basic update permission
+  let uCheck = "unknown";
+  let liveUser = userData;
+  if (myUid) {
+    try {
+      const uSnap = await fs.getDoc(fs.doc(db, "users", myUid));
+      if (!uSnap.exists()) {
+        uCheck = "MISSING";
+        findings.push("আপনার ইউজার প্রোফাইল সার্ভারে পাওয়া যায়নি।");
+      } else {
+        liveUser = uSnap.data();
+        if (liveUser.banned === true) {
+          uCheck = "BANNED";
+          findings.push("আপনার অ্যাকাউন্টটি ব্যান করা আছে।");
+        } else if (bet > 0 && (Number(liveUser.depositBalance || 0) + Number(liveUser.winningBalance || 0)) < bet) {
+          uCheck = "LOW_BAL";
+          findings.push(`ব্যালেন্স কম (আছে ৳${Number(liveUser.depositBalance || 0) + Number(liveUser.winningBalance || 0)}, দরকার ৳${bet})।`);
+        } else {
+          uCheck = `ok(dep:${liveUser.depositBalance ?? 0},win:${liveUser.winningBalance ?? 0})`;
+        }
+      }
+    } catch (eU) {
+      uCheck = `ERR:${eU?.code || "fail"}`;
+      findings.push("ইউজার প্রোফাইল পড়া যায়নি (ইন্টারনেট বা রুলস সমস্যা)।");
+    }
+
+    try {
+      await fs.updateDoc(fs.doc(db, "users", myUid), { updatedAt: fs.serverTimestamp() });
+      checks.push("uWrite:ok");
+    } catch (eUW) {
+      checks.push(`uWrite:${eUW?.code || "fail"}`);
+      if (String(eUW?.code || "").includes("permission")) {
+        findings.push("আপনার users প্রোফাইল আপডেট করতে রুলস অনুমতি দিচ্ছে না।");
+      }
+    }
+  }
+
+  // 2. Check tier settings in app_config/public
+  let tmCheck = "skip";
+  if (tier?.id) {
+    try {
+      const cfgSnap = await fs.getDoc(fs.doc(db, "app_config", "public"));
+      if (!cfgSnap.exists()) {
+        tmCheck = "nocfg";
+      } else {
+        const entry = cfgSnap.data()?.ludoTierMap?.[tier.id];
+        if (!entry) {
+          tmCheck = "missing";
+          findings.push(`সার্ভারে '${tier.id}' টিয়ারের কনফিগ পাওয়া যায়নি।`);
+        } else if (entry.active !== true) {
+          tmCheck = "inactive";
+          findings.push(`'${tier.name || tier.id}' টিয়ারটি অ্যাডমিন প্যানেলে বন্ধ করা আছে।`);
+        } else if (Number(entry.betAmount) !== bet || Number(entry.winAmount) !== winAmt) {
+          tmCheck = `mismatch(${entry.betAmount}/${entry.winAmount}!=${bet}/${winAmt})`;
+          findings.push(`সার্ভারের টিয়ার অ্যামাউন্ট (৳${entry.betAmount}/৳${entry.winAmount}) আর আপনার স্ক্রিনের (৳${bet}/৳${winAmt}) মিলছে না — Admin → Ludo Settings থেকে Save দিন অথবা পেজ রিফ্রেশ করুন।`);
+        } else {
+          tmCheck = "ok";
+        }
+      }
+    } catch (eC) {
+      tmCheck = `ERR:${eC?.code || "fail"}`;
+    }
+  }
+
+  // 3. Check opponent & own queue doc
+  let qCheck = "skip";
+  if (cand?.uid) {
+    try {
+      const qSnap = await fs.getDoc(fs.doc(db, "ludo_queue", cand.uid));
+      if (!qSnap.exists()) {
+        qCheck = "gone";
+        findings.push("প্রতিপক্ষ কিউ থেকে বেরিয়ে গেছেন বা অন্য ম্যাচে ঢুকে গেছেন।");
+      } else {
+        const qd = qSnap.data();
+        if (qd.status !== "waiting") {
+          qCheck = `status:${qd.status}`;
+          findings.push(`প্রতিপক্ষ আর waiting অবস্থায় নেই (বর্তমান অবস্থা: ${qd.status})।`);
+        } else if (tier && (qd.tierId !== tier.id || Number(qd.betAmount) !== bet)) {
+          qCheck = `tier:${qd.tierId}/${qd.betAmount}`;
+          findings.push(`প্রতিপক্ষ ভিন্ন টিয়ারে/বেটে (${qd.tierId} ৳${qd.betAmount}) আছেন।`);
+        } else {
+          qCheck = `ok(${qd.tierId}/${qd.betAmount}/${qd.winAmount})`;
+        }
+      }
+    } catch (eQ) {
+      qCheck = `ERR:${eQ?.code || "fail"}`;
+    }
+  }
+
+  let mQCheck = "skip";
+  if (myUid && stage === "match_create") {
+    try {
+      const mySnap = await fs.getDoc(fs.doc(db, "ludo_queue", myUid));
+      mQCheck = mySnap.exists() ? `${mySnap.data()?.status || "?"}` : "gone";
+      if (!mySnap.exists()) {
+        findings.push("আপনার নিজের কিউ এন্ট্রি মুছে গেছে — আবার স্টার্ট করুন।");
+      }
+    } catch (eM) {
+      mQCheck = `ERR:${eM?.code || "fail"}`;
+    }
+  }
+
+  // 4. Check match doc & exact rule-mirror checks when failing during P1 bet confirm
+  let mCheck = "skip";
+  let ruleMirror = "";
+  if (matchId && stage === "p1_stake") {
+    try {
+      const mSnap = await fs.getDoc(fs.doc(db, "ludo_matches", matchId));
+      if (!mSnap.exists()) {
+        mCheck = "gone";
+        findings.push("ম্যাচ ডকুমেন্টটি পাওয়া যায়নি।");
+      } else {
+        const md = mSnap.data();
+        mCheck = `${md.status}(p1:${md.p1Paid ? 1 : 0},p2:${md.p2Paid ? 1 : 0},bet:${md.betAmount})`;
+        if (md.status !== "staking") {
+          findings.push(`ম্যাচটি আর staking অবস্থায় নেই (${md.status})।`);
+        } else if (md.p1Paid === true) {
+          findings.push("আপনার বেট আগেই কনফার্ম হয়ে গেছে।");
+        }
+        const fails = [];
+        if (md.p1Uid !== myUid) fails.push("m.p1!=me");
+        if (md.p1Uid === md.p2Uid) fails.push("m.sameUid");
+        if (md.id !== matchId) fails.push("m.id!=key");
+        if (typeof md.betAmount !== "number" || md.betAmount < 5 || md.betAmount > 50000) fails.push("m.betRange");
+        if (typeof md.winAmount !== "number" || md.winAmount < 0 || md.winAmount > md.betAmount * 2 || md.winAmount > 100000) fails.push("m.winRange");
+        if (typeof md.commissionPercent !== "number" || md.commissionPercent < 0 || md.commissionPercent > 50) fails.push("m.comm");
+        if (md.p2Paid !== true) fails.push("m.p2Paid!=1");
+        if (md.payoutClaimed !== false) fails.push("m.pc!=0");
+        if (md.turnUid !== md.p1Uid && md.turnUid !== md.p2Uid) fails.push("m.turnUid");
+        if (md.turnPhase !== "roll" && md.turnPhase !== "move") fails.push("m.turnPhase");
+        if (typeof md.p1Photo === "string" && md.p1Photo.length > 150000) fails.push("m.p1PhLen");
+        if (typeof md.p2Photo === "string" && md.p2Photo.length > 150000) fails.push("m.p2PhLen");
+        if (typeof md.p1Name !== "string" || md.p1Name.length < 1 || md.p1Name.length > 80) fails.push("m.p1Name");
+        if (typeof md.p2Name !== "string" || md.p2Name.length < 1 || md.p2Name.length > 80) fails.push("m.p2Name");
+        if (typeof md.tierName !== "string" || md.tierName.length < 1 || md.tierName.length > 40) fails.push("m.tierName");
+        if (liveUser) {
+          if (liveUser.banned !== false) fails.push(`u.ban=${String(liveUser.banned)}`);
+          if (typeof liveUser.numericId !== "number" || liveUser.numericId < 100000) fails.push(`u.nid=${String(liveUser.numericId)}`);
+          if (typeof liveUser.matchesPlayed !== "number" || liveUser.matchesPlayed < 0) fails.push(`u.mp=${String(liveUser.matchesPlayed)}`);
+          if ("lifetime_spent" in liveUser && (typeof liveUser.lifetime_spent !== "number" || liveUser.lifetime_spent < 0)) fails.push(`u.ls=${typeof liveUser.lifetime_spent}`);
+          if ("prime_level" in liveUser && (typeof liveUser.prime_level !== "number" || liveUser.prime_level < 0 || liveUser.prime_level > 10)) fails.push(`u.pl=${String(liveUser.prime_level)}`);
+          if ("lastLudoBetAmount" in liveUser && (typeof liveUser.lastLudoBetAmount !== "number" || liveUser.lastLudoBetAmount < 0 || liveUser.lastLudoBetAmount > 50000)) fails.push(`u.lbA=${String(liveUser.lastLudoBetAmount)}`);
+          if ("lastLudoBetMatchId" in liveUser && liveUser.lastLudoBetMatchId === matchId) fails.push("u.sameLastBet");
+          const primeP = ctxRef.helpers?.buildPrimeSpendPatch ? ctxRef.helpers.buildPrimeSpendPatch(liveUser, Number(md.betAmount || 0)).patch : {};
+          const exSpent = (typeof liveUser.lifetime_spent === "number" && liveUser.lifetime_spent >= 0) ? liveUser.lifetime_spent : 0;
+          const exLvl = (typeof liveUser.prime_level === "number" && liveUser.prime_level >= 0 && liveUser.prime_level <= 10) ? liveUser.prime_level : 0;
+          if (typeof primeP.lifetime_spent === "number" && (primeP.lifetime_spent - exSpent) > Number(md.betAmount || 0) + 0.01) fails.push("p.spentDelta");
+          ruleMirror = `ls:${liveUser.lifetime_spent ?? "u"}/${primeP.lifetime_spent ?? "-"} pl:${exLvl}->${primeP.prime_level ?? "-"} mp:${liveUser.matchesPlayed ?? "u"} lbA:${liveUser.lastLudoBetAmount ?? "u"}`;
+        }
+        if (fails.length) {
+          ruleMirror = `FAIL[${fails.join(",")}] ${ruleMirror}`.trim();
+          findings.push(`ডাটা ভ্যালিডেশনে ত্রুটি ধরা পড়েছে: ${fails.join(", ")}`);
+        }
+      }
+    } catch (eMatch) {
+      mCheck = `ERR:${eMatch?.code || "fail"}`;
+    }
+  }
+
+  const stageLabelMap = {
+    match_create: "ম্যাচ তৈরি (users + ludo_matches + ludo_queue)",
+    p1_stake: "P1 বেট কনফার্ম (users + ludo_matches active)",
+    queue_start: "কিউ-তে জয়েন (ludo_queue create)",
+    queue_pool: "প্রতিপক্ষ খোঁজা (ludo_queue listener)"
+  };
+  const stageLabel = stageLabelMap[stage] || stage;
+
+  let title = "ম্যাচ সংযোগে বাধা পড়েছে";
+  let cause = findings[0] || "";
+  let action = "নিচের 'রিপোর্ট কপি করুন' বাটনে চাপ দিয়ে রিপোর্টটি পাঠিয়ে দিন।";
+
+  if (!cause) {
+    if (isDenied) {
+      title = "ফায়ারস্টোর রুলস অনুমতি দেয়নি (permission-denied)";
+      if (stage === "match_create") {
+        cause = "ইউজার প্রোফাইল, টিয়ার সেটিংস ও প্রতিপক্ষের কিউ ঠিক আছে—কিন্তু সার্ভারের 'ludo_matches' তৈরি বা 'lastLudoBetMatchId' রুলস চেক আটকে গেছে।";
+        action = "নিশ্চিত করুন দুটি ফোনই একই নতুন ভার্সনে (v121) আছে; তারপর রিপোর্টটি কপি করে পাঠান।";
+      } else if (stage === "p1_stake") {
+        cause = "ম্যাচ তৈরি হয়েছে, কিন্তু আপনার P1 বেট কনফার্ম ট্রানজ্যাকশনটি সার্ভারে আটকে গেছে।";
+        action = "নিচের রিপোর্টটি কপি করে পাঠিয়ে দিন — এতে আসল কারণ স্পষ্ট দেখা যাবে।";
+      } else if (stage === "queue_pool") {
+        cause = "অপেক্ষমাণ প্লেয়ারদের তালিকা পড়ার অনুমতি (ludo_queue list) পাওয়া যায়নি।";
+      } else {
+        cause = "সার্ভারের সিকিউরিটি রুলস এই অপারেশনটি বাতিল করেছে।";
+      }
+    } else if (code === "unavailable" || code === "deadline-exceeded" || rawMsg.toLowerCase().includes("offline")) {
+      title = "ইন্টারনেট বা সার্ভার সংযোগ সমস্যা";
+      cause = "ফায়ারবেস সার্ভারের সাথে যোগাযোগ বিচ্ছিন্ন হয়েছে বা টাইমআউট হয়েছে।";
+      action = "ইন্টারনেট/ওয়াই-ফাই চেক করে পেজ রিফ্রেশ দিন।";
+    } else if (code === "failed-precondition" || code === "aborted") {
+      title = "একই সময়ে দুইজনের ক্লিক সংঘর্ষ (Retry needed)";
+      cause = "দুইজন প্লেয়ার ঠিক একই মিলিসেকেন্ডে একই ম্যাচ আপডেট করার চেষ্টা করায় সার্ভার একটি বাতিল করেছে।";
+      action = "কয়েক সেকেন্ড অপেক্ষা করুন, স্বয়ংক্রিয়ভাবে আবার চেষ্টা হবে।";
+    } else {
+      cause = rawMsg || `এরর কোড: ${code}`;
+    }
+  } else if (isDenied) {
+    title = "ম্যাচ সংযোগে রুলস ব্লক (permission-denied)";
+  }
+
+  const tech = [
+    LUDO_BUILD_VERSION,
+    `host:${hostName || "?"}`,
+    `stage:${stage}`,
+    `code:${code}`,
+    `u:${uCheck}`,
+    ...checks,
+    `tm:${tmCheck}`,
+    `q:${qCheck}`,
+    `mq:${mQCheck}`,
+    `m:${mCheck}`,
+    ruleMirror || null,
+    `adm:${state.isAdmin ? 1 : 0}`,
+    `dq:${includeDeleteOwn ? 1 : 0}`,
+    `bet:${bet}/win:${winAmt}/c:${commPct}`,
+    `lastBet:${liveUser?.lastLudoBetMatchId ? "set" : "none"}`
+  ].filter(Boolean).join(" | ");
+
+  return { title, stage: stageLabel, cause, action, tech };
+}
+
+async function attemptMatchWithCandidate(cand, tier, { deleteOwnQueue = false } = {}) {
   const { db, fs, state } = ctxRef;
   const matchId = `lm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const nowMs = Date.now();
   const commPct = getLudoCommissionPercent(state.appConfig);
   const myPhoto = getSafePhoto(state.profile.photoURL).slice(0, 150000);
   const myName = String(state.profile.name || state.profile.ign || "Player").slice(0, 80);
+  const safeTierName = String(tier.name || "Tier").slice(0, 40);
+  const txId = `tx_ludo_bet_${matchId}_${state.user.uid.slice(0, 6)}`;
 
-  await fs.runTransaction(db, async (tx) => {
-    const qRef = fs.doc(db, "ludo_queue", cand.uid);
-    const uRef = fs.doc(db, "users", state.user.uid);
-    const mRef = fs.doc(db, "ludo_matches", matchId);
+  let lastUserData = null;
+  let savedTxPayload = null;
 
-    const [qSnap, uSnap] = await Promise.all([tx.get(qRef), tx.get(uRef)]);
-    if (!qSnap.exists()) throw new Error("Queue expired");
-    const qData = qSnap.data();
-    if (qData.status !== "waiting" || qData.tierId !== tier.id || Number(qData.expiresAtMs || 0) <= nowMs) {
-      throw new Error("Candidate unavailable");
+  const execMatchTx = async (includeTxDoc) => {
+    let alreadyMatchedId = "";
+    savedTxPayload = null;
+    await fs.runTransaction(db, async (tx) => {
+      alreadyMatchedId = "";
+      const nowMs = Date.now();
+      const qRef = fs.doc(db, "ludo_queue", cand.uid);
+      const uRef = fs.doc(db, "users", state.user.uid);
+      const mRef = fs.doc(db, "ludo_matches", matchId);
+      const myQRef = deleteOwnQueue ? fs.doc(db, "ludo_queue", state.user.uid) : null;
+
+      const reads = [tx.get(qRef), tx.get(uRef)];
+      if (myQRef) reads.push(tx.get(myQRef));
+      const snaps = await Promise.all(reads);
+      const qSnap = snaps[0];
+      const uSnap = snaps[1];
+      const myQSnap = myQRef ? snaps[2] : null;
+
+      // Atomically guard our own queue doc so simultaneous mutual attempts can NEVER double-match
+      if (myQRef) {
+        if (!myQSnap || !myQSnap.exists()) {
+          throw new Error("Own queue cancelled");
+        }
+        const myQData = myQSnap.data();
+        if (myQData.status === "matched" && myQData.matchId) {
+          alreadyMatchedId = myQData.matchId;
+          return;
+        }
+        if (myQData.status !== "waiting") {
+          throw new Error("Own queue unavailable");
+        }
+      }
+
+      if (!qSnap.exists()) throw new Error("Queue expired");
+      const qData = qSnap.data();
+      if (
+        qData.status !== "waiting" ||
+        qData.tierId !== tier.id ||
+        Number(qData.betAmount) !== Number(tier.betAmount) ||
+        (Number(qData.expiresAtMs || 0) > 0 && Number(qData.expiresAtMs || 0) <= nowMs - 120000)
+      ) {
+        throw new Error("Candidate unavailable");
+      }
+      if (!uSnap.exists()) throw new Error("Profile not found");
+      const uData = uSnap.data();
+      lastUserData = uData;
+      let depBal = Number(uData.depositBalance || 0);
+      let winBal = Number(uData.winningBalance || 0);
+      if (depBal + winBal < tier.betAmount) {
+        throw new Error("NO_BALANCE");
+      }
+
+      if (depBal >= tier.betAmount) {
+        depBal -= tier.betAmount;
+      } else {
+        const rem = tier.betAmount - depBal;
+        depBal = 0;
+        winBal -= rem;
+      }
+      depBal = Math.max(0, Math.round(depBal * 100) / 100);
+      winBal = Math.max(0, Math.round(winBal * 100) / 100);
+
+      const primePatch = ctxRef.helpers?.buildPrimeSpendPatch ? ctxRef.helpers.buildPrimeSpendPatch(uData, tier.betAmount).patch : {};
+      tx.update(uRef, {
+        depositBalance: depBal,
+        winningBalance: winBal,
+        matchesPlayed: Number(uData.matchesPlayed || 0) + 1,
+        lastLudoBetMatchId: matchId,
+        lastLudoBetAmount: Number(tier.betAmount),
+        ...primePatch,
+        updatedAt: fs.serverTimestamp()
+      });
+
+      const txPayload = {
+        id: txId,
+        uid: state.user.uid,
+        type: "ludo_bet",
+        ludoMatchId: matchId,
+        amount: -Number(tier.betAmount),
+        title: `Ludo ${safeTierName} এন্ট্রি বেট`.slice(0, 150),
+        description: `${cand.name || "Opponent"}-এর সাথে ১v১ লুডু`,
+        createdAtMs: nowMs,
+        createdAt: fs.serverTimestamp()
+      };
+      savedTxPayload = txPayload;
+      if (includeTxDoc) {
+        tx.set(fs.doc(db, "transactions", txId), txPayload);
+      }
+
+      tx.set(mRef, {
+        id: matchId,
+        tierId: tier.id,
+        tierName: safeTierName,
+        betAmount: Number(tier.betAmount),
+        winAmount: Number(tier.winAmount),
+        commissionPercent: commPct,
+        p1Uid: cand.uid,
+        p1Name: String(cand.name || "Player 1").slice(0, 80),
+        p1Photo: getSafePhoto(cand.photoURL).slice(0, 150000),
+        p1AvatarId: String(cand.avatarId || "initial").slice(0, 24),
+        p2Uid: state.user.uid,
+        p2Name: myName,
+        p2Photo: myPhoto,
+        p2AvatarId: String(state.profile.avatarId || "initial").slice(0, 24),
+        p1Paid: false,
+        p2Paid: true,
+        stakingDeadlineMs: nowMs + STAKING_DEADLINE_MS,
+        status: "staking",
+        turnUid: cand.uid,
+        turnPhase: "roll",
+        diceValue: 0,
+        consecutiveSixes: 0,
+        turnSequence: 0,
+        turnStartedAtMs: nowMs,
+        turnDeadlineMs: nowMs + TURN_DURATION_MS,
+        p1LastSeenMs: nowMs,
+        p2LastSeenMs: nowMs,
+        tokens: {
+          p1: [-1, -1, -1, -1],
+          p2: [-1, -1, -1, -1]
+        },
+        winnerUid: "",
+        forfeitBy: "",
+        finishReason: "",
+        payoutClaimed: false,
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs
+      });
+
+      tx.update(qRef, {
+        status: "matched",
+        matchId,
+        matchedWithUid: state.user.uid,
+        updatedAtMs: nowMs
+      });
+
+      if (myQRef) {
+        tx.delete(myQRef);
+      }
+    });
+    return alreadyMatchedId;
+  };
+
+  try {
+    const alreadyMatchedId = await execMatchTx(true);
+    return alreadyMatchedId ? { alreadyMatchedId } : { matchId };
+  } catch (err) {
+    if (err?.code !== "permission-denied") {
+      throw err;
     }
-    if (!uSnap.exists()) throw new Error("Profile not found");
-    const uData = uSnap.data();
-    let depBal = Number(uData.depositBalance || 0);
-    let winBal = Number(uData.winningBalance || 0);
-    if (depBal + winBal < tier.betAmount) {
-      throw new Error("পর্যাপ্ত ব্যালেন্স নেই!");
+    // Retry escrow-atomic 4-doc transaction (excluding audit tx row) to stay under Enterprise rule-evaluation overhead
+    try {
+      const alreadyMatchedId = await execMatchTx(false);
+      if (!alreadyMatchedId && savedTxPayload) {
+        fs.setDoc(fs.doc(db, "transactions", txId), savedTxPayload).catch((eTx) => {
+          console.warn("Ludo post-match tx log warning:", eTx?.code || eTx?.message);
+        });
+      }
+      return alreadyMatchedId ? { alreadyMatchedId } : { matchId };
+    } catch (err2) {
+      if (err2?.code === "permission-denied") {
+        try {
+          const report = await diagnoseLudoFailure({
+            stage: "match_create",
+            err: err2,
+            cand,
+            tier,
+            userData: lastUserData,
+            includeDeleteOwn: deleteOwnQueue
+          });
+          err2.ludoErrorReport = report;
+          err2.ludoDiagRef = report.tech;
+        } catch {
+          err2.ludoDiagRef = `${LUDO_BUILD_VERSION}|diag-err`;
+        }
+      }
+      throw err2;
     }
-
-    if (depBal >= tier.betAmount) {
-      depBal -= tier.betAmount;
-    } else {
-      const rem = tier.betAmount - depBal;
-      depBal = 0;
-      winBal -= rem;
-    }
-    depBal = Math.max(0, Math.round(depBal * 100) / 100);
-    winBal = Math.max(0, Math.round(winBal * 100) / 100);
-
-    const primePatch = ctxRef.helpers?.buildPrimeSpendPatch ? ctxRef.helpers.buildPrimeSpendPatch(uData, tier.betAmount).patch : {};
-    tx.update(uRef, {
-      depositBalance: depBal,
-      winningBalance: winBal,
-      matchesPlayed: Number(uData.matchesPlayed || 0) + 1,
-      ...primePatch,
-      updatedAt: fs.serverTimestamp()
-    });
-
-    const txId = `tx_ludo_bet_${matchId}_${state.user.uid.slice(0, 6)}`;
-    tx.set(fs.doc(db, "transactions", txId), {
-      id: txId,
-      uid: state.user.uid,
-      type: "ludo_bet",
-      ludoMatchId: matchId,
-      amount: -tier.betAmount,
-      title: `Ludo ${tier.name} এন্ট্রি বেট`.slice(0, 150),
-      description: `${cand.name || "Opponent"}-এর সাথে ১v১ লুডু`,
-      createdAtMs: nowMs,
-      createdAt: fs.serverTimestamp()
-    });
-
-    tx.update(qRef, {
-      status: "matched",
-      matchId,
-      matchedWithUid: state.user.uid,
-      updatedAtMs: nowMs
-    });
-
-    tx.set(mRef, {
-      id: matchId,
-      tierId: tier.id,
-      tierName: tier.name,
-      betAmount: tier.betAmount,
-      winAmount: tier.winAmount,
-      commissionPercent: commPct,
-      p1Uid: cand.uid,
-      p1Name: String(cand.name || "Player 1").slice(0, 80),
-      p1Photo: getSafePhoto(cand.photoURL).slice(0, 150000),
-      p1AvatarId: String(cand.avatarId || "initial").slice(0, 24),
-      p2Uid: state.user.uid,
-      p2Name: myName,
-      p2Photo: myPhoto,
-      p2AvatarId: String(state.profile.avatarId || "initial").slice(0, 24),
-      p1Paid: false,
-      p2Paid: true,
-      stakingDeadlineMs: nowMs + STAKING_DEADLINE_MS,
-      status: "staking",
-      turnUid: cand.uid,
-      turnPhase: "roll",
-      diceValue: 0,
-      consecutiveSixes: 0,
-      turnSequence: 0,
-      turnStartedAtMs: nowMs,
-      turnDeadlineMs: nowMs + TURN_DURATION_MS,
-      p1LastSeenMs: nowMs,
-      p2LastSeenMs: nowMs,
-      tokens: {
-        p1: [-1, -1, -1, -1],
-        p2: [-1, -1, -1, -1]
-      },
-      winnerUid: "",
-      forfeitBy: "",
-      finishReason: "",
-      payoutClaimed: false,
-      createdAtMs: nowMs,
-      updatedAtMs: nowMs
-    });
-  });
-
-  return matchId;
+  }
 }
 
-function attachOwnQueueListener() {
+function attachOwnQueueListener(sessionId = ludoState.matchmakingSessionId) {
   const { db, fs, state, helpers } = ctxRef;
-  clearQueueListener();
+  if (typeof ludoState.queueUnsub === "function") {
+    ludoState.queueUnsub();
+    ludoState.queueUnsub = null;
+  }
   if (!state.user) return;
 
   ludoState.queueUnsub = fs.onSnapshot(
     fs.doc(db, "ludo_queue", state.user.uid),
     (snap) => {
+      if (sessionId !== ludoState.matchmakingSessionId) return;
       if (!snap.exists()) return;
       const data = snap.data();
       if (data.status === "matched" && data.matchId) {
-        clearQueueListener();
-        stopLudoTimers();
-        playLudoSfx("match_found");
-        deleteOwnQueueEntry();
-        attachMatchListener(data.matchId, true);
+        finalizeMatchedSession(data.matchId, sessionId, true);
       }
     },
     (err) => helpers.handleFirestoreError(err, "get", `ludo_queue/${state.user?.uid || ""}`)
   );
 }
 
-function startMatchmakingTicker() {
+function attachQueuePoolListener(tier, sessionId = ludoState.matchmakingSessionId) {
+  const { db, fs, state } = ctxRef;
+  if (typeof ludoState.queuePoolUnsub === "function") {
+    ludoState.queuePoolUnsub();
+    ludoState.queuePoolUnsub = null;
+  }
+  if (!state.user) return;
+
+  ludoState.queuePoolUnsub = fs.onSnapshot(
+    fs.query(
+      fs.collection(db, "ludo_queue"),
+      fs.where("status", "==", "waiting"),
+      fs.limit(100)
+    ),
+    (snap) => {
+      if (sessionId !== ludoState.matchmakingSessionId) return;
+      ludoState.latestQueueCandidates = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      processWaitingCandidates(tier, sessionId, { fromQueue: true, forceImmediate: false });
+    },
+    async (err) => {
+      const code = err?.code || err?.message || "listener-error";
+      console.warn("Ludo queue pool listener warning:", code);
+      setMatchmakingStatusMsg(`সার্ভার সংযোগে সমস্যা (${code}) — আবার চেষ্টা হচ্ছে...`);
+      if (code === "permission-denied") {
+        try {
+          const report = await diagnoseLudoFailure({ stage: "queue_pool", err, tier });
+          setUrgentMmError(report);
+        } catch {}
+      }
+    }
+  );
+}
+
+function startMatchmakingTicker(tier = ludoState.searchingTier, sessionId = ludoState.matchmakingSessionId) {
   stopLudoTimers();
   ludoState.lastCountdownTickSec = Math.ceil(Math.max(0, ludoState.queueExpiresAtMs - Date.now()) / 1000) + 1;
   ludoState.tickTimer = setInterval(() => {
-    if (ludoState.screen !== "matching") return;
+    if (sessionId !== ludoState.matchmakingSessionId || ludoState.screen !== "matching") return;
     if (ludoState.matchData?.status === "staking") return;
-    const remMs = Math.max(0, ludoState.queueExpiresAtMs - Date.now());
+    const nowMs = Date.now();
+    const remMs = Math.max(0, ludoState.queueExpiresAtMs - nowMs);
     const remSec = Math.ceil(remMs / 1000);
     const secEl = document.getElementById("ludoMmCountdownSec");
     if (secEl) secEl.textContent = String(remSec);
@@ -847,7 +1417,32 @@ function startMatchmakingTicker() {
         ringEl.classList.add("is-tick-pulse");
       }
       playLudoSfx("tick", { urgent: remSec <= 10 });
+
+      // Retry pairing locally from already-streamed candidates (handles 1.2s symmetry fallback & cooldown retries with 0 extra reads)
+      if (tier && ludoState.latestQueueCandidates.length > 0 && !ludoState.matchAttemptBusy) {
+        processWaitingCandidates(tier, sessionId, { fromQueue: true, forceImmediate: false });
+      }
     }
+
+    // Light safety fallback rescan every 8s in case mobile long-polling drops a snapshot event
+    if (tier && remMs > 3000 && !ludoState.matchAttemptBusy && nowMs - ludoState.lastPoolFallbackScanAtMs >= 8000) {
+      ludoState.lastPoolFallbackScanAtMs = nowMs;
+      const { db, fs } = ctxRef;
+      fs.getDocs(
+        fs.query(
+          fs.collection(db, "ludo_queue"),
+          fs.where("status", "==", "waiting"),
+          fs.limit(100)
+        )
+      )
+        .then((qSnap) => {
+          if (sessionId !== ludoState.matchmakingSessionId || ludoState.screen !== "matching") return;
+          ludoState.latestQueueCandidates = qSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          processWaitingCandidates(tier, sessionId, { fromQueue: true, forceImmediate: true });
+        })
+        .catch(() => {});
+    }
+
     if (remMs <= 0) {
       cancelMatchmaking("৬০ সেকেন্ডে কোনো প্রতিপক্ষ পাওয়া যায়নি। আবার চেষ্টা করুন।");
     }
@@ -859,7 +1454,10 @@ async function stakeAsPlayerOne(matchId) {
   ludoState.stakingInFlightIds.add(matchId);
   const { db, fs, state, helpers } = ctxRef;
 
-  try {
+  const txId = `tx_ludo_bet_${matchId}_${state.user.uid.slice(0, 6)}`;
+  let savedTxPayload = null;
+  const execStakeTx = async (includeTxDoc, includeExtras = true) => {
+    savedTxPayload = null;
     await fs.runTransaction(db, async (tx) => {
       const mRef = fs.doc(db, "ludo_matches", matchId);
       const uRef = fs.doc(db, "users", state.user.uid);
@@ -886,17 +1484,21 @@ async function stakeAsPlayerOne(matchId) {
       winBal = Math.max(0, Math.round(winBal * 100) / 100);
 
       const nowMs = Date.now();
-      const primePatch = ctxRef.helpers?.buildPrimeSpendPatch ? ctxRef.helpers.buildPrimeSpendPatch(uData, bet).patch : {};
-      tx.update(uRef, {
+      const userPatch = {
         depositBalance: depBal,
         winningBalance: winBal,
-        matchesPlayed: Number(uData.matchesPlayed || 0) + 1,
-        ...primePatch,
+        lastLudoBetMatchId: matchId,
+        lastLudoBetAmount: bet,
         updatedAt: fs.serverTimestamp()
-      });
+      };
+      if (includeExtras) {
+        const primePatch = ctxRef.helpers?.buildPrimeSpendPatch ? ctxRef.helpers.buildPrimeSpendPatch(uData, bet).patch : {};
+        userPatch.matchesPlayed = Number(uData.matchesPlayed || 0) + 1;
+        Object.assign(userPatch, primePatch);
+      }
+      tx.update(uRef, userPatch);
 
-      const txId = `tx_ludo_bet_${matchId}_${state.user.uid.slice(0, 6)}`;
-      tx.set(fs.doc(db, "transactions", txId), {
+      const txPayload = {
         id: txId,
         uid: state.user.uid,
         type: "ludo_bet",
@@ -906,7 +1508,11 @@ async function stakeAsPlayerOne(matchId) {
         description: `${m.p2Name || "Opponent"}-এর সাথে ১v১ লুডু`,
         createdAtMs: nowMs,
         createdAt: fs.serverTimestamp()
-      });
+      };
+      savedTxPayload = txPayload;
+      if (includeTxDoc) {
+        tx.set(fs.doc(db, "transactions", txId), txPayload);
+      }
 
       tx.update(mRef, {
         p1Paid: true,
@@ -918,8 +1524,37 @@ async function stakeAsPlayerOne(matchId) {
         updatedAtMs: nowMs
       });
     });
+  };
+
+  try {
+    try {
+      await execStakeTx(true, true);
+    } catch (err) {
+      if (err?.code !== "permission-denied") throw err;
+      try {
+        await execStakeTx(false, true);
+      } catch (err2) {
+        if (err2?.code !== "permission-denied") throw err2;
+        await execStakeTx(false, false);
+      }
+      if (savedTxPayload) {
+        fs.setDoc(fs.doc(db, "transactions", txId), savedTxPayload).catch(() => {});
+      }
+    }
   } catch (err) {
-    helpers.showToast("বেট কনফার্ম ব্যর্থ: " + (err?.message || "ত্রুটি"), "error");
+    const code = err?.code ? ` (${err.code})` : "";
+    try {
+      const report = await diagnoseLudoFailure({
+        stage: "p1_stake",
+        err,
+        tier: ludoState.searchingTier || ludoState.matchData,
+        matchId
+      });
+      setUrgentMmError(report);
+      helpers.showToast(`🚨 ${report.title}: ${report.cause}`, "error");
+    } catch {
+      helpers.showToast("বেট কনফার্ম ব্যর্থ: " + (err?.message || "ত্রুটি") + code, "error");
+    }
   } finally {
     ludoState.stakingInFlightIds.delete(matchId);
   }
@@ -930,7 +1565,10 @@ async function refundUnstakedPlayerTwo(matchId) {
   ludoState.refundedMatchIds.add(matchId);
   const { db, fs, state, helpers } = ctxRef;
 
-  try {
+  const txId = `tx_ludo_ref_${matchId}_${state.user.uid.slice(0, 6)}`;
+  let savedTxPayload = null;
+  const execRefundTx = async (includeTxDoc) => {
+    savedTxPayload = null;
     await fs.runTransaction(db, async (tx) => {
       const mRef = fs.doc(db, "ludo_matches", matchId);
       const uRef = fs.doc(db, "users", state.user.uid);
@@ -957,8 +1595,7 @@ async function refundUnstakedPlayerTwo(matchId) {
         updatedAt: fs.serverTimestamp()
       });
 
-      const txId = `tx_ludo_ref_${matchId}_${state.user.uid.slice(0, 6)}`;
-      tx.set(fs.doc(db, "transactions", txId), {
+      const txPayload = {
         id: txId,
         uid: state.user.uid,
         type: "ludo_refund",
@@ -968,13 +1605,36 @@ async function refundUnstakedPlayerTwo(matchId) {
         description: "প্রতিপক্ষ সংযোগ না হওয়ায় বেট ফেরত",
         createdAtMs: nowMs,
         createdAt: fs.serverTimestamp()
-      });
+      };
+      savedTxPayload = txPayload;
+      if (includeTxDoc) {
+        tx.set(fs.doc(db, "transactions", txId), txPayload);
+      }
     });
+  };
+
+  try {
+    try {
+      await execRefundTx(true);
+    } catch (err) {
+      if (err?.code !== "permission-denied") throw err;
+      await execRefundTx(false);
+      if (savedTxPayload) {
+        fs.setDoc(fs.doc(db, "transactions", txId), savedTxPayload).catch(() => {});
+      }
+    }
 
     helpers.showToast("প্রতিপক্ষ ম্যাচ শুরু করতে না পারায় আপনার বেট ফেরত দেওয়া হয়েছে।", "info");
     startLobbyView();
   } catch (err) {
     ludoState.refundedMatchIds.delete(matchId);
+    console.warn("Ludo P2 refund failed:", err);
+    const nowMs = Date.now();
+    if (nowMs - Number(ludoState.refundErrToastAtMs || 0) > 8000) {
+      ludoState.refundErrToastAtMs = nowMs;
+      const code = err?.code ? ` (${err.code})` : "";
+      helpers.showToast(`বেট রিফান্ডে সমস্যা হয়েছে${code} — একটু পর আবার চেষ্টা করা হবে।`, "error");
+    }
   }
 }
 
@@ -983,8 +1643,12 @@ async function claimLudoWinPayout(matchId) {
   ludoState.claimedMatchIds.add(matchId);
   const { db, fs, state, helpers } = ctxRef;
 
-  try {
-    let creditedAmt = 0;
+  const txId = `tx_ludo_win_${matchId}_${state.user.uid.slice(0, 6)}`;
+  let savedTxPayload = null;
+  let creditedAmt = 0;
+  const execClaimTx = async (includeTxDoc) => {
+    savedTxPayload = null;
+    creditedAmt = 0;
     await fs.runTransaction(db, async (tx) => {
       const mRef = fs.doc(db, "ludo_matches", matchId);
       const uRef = fs.doc(db, "users", state.user.uid);
@@ -1022,8 +1686,7 @@ async function claimLudoWinPayout(matchId) {
         updatedAt: fs.serverTimestamp()
       });
 
-      const txId = `tx_ludo_win_${matchId}_${state.user.uid.slice(0, 6)}`;
-      tx.set(fs.doc(db, "transactions", txId), {
+      const txPayload = {
         id: txId,
         uid: state.user.uid,
         type: "ludo_win",
@@ -1033,8 +1696,24 @@ async function claimLudoWinPayout(matchId) {
         description: `Winning Balance-এ ৳${winAmt} যুক্ত হয়েছে`,
         createdAtMs: nowMs,
         createdAt: fs.serverTimestamp()
-      });
+      };
+      savedTxPayload = txPayload;
+      if (includeTxDoc) {
+        tx.set(fs.doc(db, "transactions", txId), txPayload);
+      }
     });
+  };
+
+  try {
+    try {
+      await execClaimTx(true);
+    } catch (err) {
+      if (err?.code !== "permission-denied") throw err;
+      await execClaimTx(false);
+      if (savedTxPayload) {
+        fs.setDoc(fs.doc(db, "transactions", txId), savedTxPayload).catch(() => {});
+      }
+    }
 
     if (creditedAmt > 0) {
       playLudoSfx("win");
@@ -2017,7 +2696,7 @@ export function renderLudoView() {
 
     stage.innerHTML = `
       <div class="ludo-matchmaking-card">
-        <div class="ludo-mm-tier-line">${esc(tier.name || tier.tierName || "Ludo")} · Bet ৳${Number(tier.betAmount || 0)} · Win ৳${Number(tier.winAmount || 0)}</div>
+        <div class="ludo-mm-tier-line">${esc(tier.name || tier.tierName || "Ludo")} · Bet ৳${Number(tier.betAmount || 0)} · Win ৳${Number(tier.winAmount || 0)} · <span class="ludo-mm-ver">${LUDO_BUILD_VERSION}</span></div>
         <div class="ludo-mm-vs-row">
           <div class="ludo-mm-player">
             <div class="avatar-prime-wrap${myMmLvl >= 10 ? " has-prime10-frame" : ""}">
@@ -2042,11 +2721,12 @@ export function renderLudoView() {
             <span class="ludo-mm-pname">${esc(oppName)}</span>
           </div>
         </div>
-        <p class="ludo-mm-status-msg">
+        <p id="ludoMmStatusMsg" class="ludo-mm-status-msg">
           ${isMatched
             ? `প্রতিপক্ষ পাওয়া গেছে! ৳${Number(tier.betAmount || 0)} বেট কেটে বোর্ড চালু হচ্ছে...`
-            : "একই টিয়ারে প্রতিপক্ষ খোঁজা হচ্ছে..."}
+            : esc(ludoState.mmStatusMsg || "একই টিয়ারে প্রতিপক্ষ খোঁজা হচ্ছে...")}
         </p>
+        <div id="ludoMmUrgentErrHost">${renderUrgentMmErrorHtml()}</div>
         ${isMatched ? "" : `<button type="button" id="ludoCancelQueueBtn" class="btn btn-secondary btn-sm">বাতিল করুন</button>`}
       </div>
     `;
@@ -2511,6 +3191,22 @@ export function initLudoModule(context) {
     if (e.target.closest("#ludoCancelQueueBtn")) {
       playLudoSfx("tap");
       cancelMatchmaking("ম্যাচমেকিং বাতিল করা হয়েছে।");
+      return;
+    }
+
+    if (e.target.closest("#ludoCopyDiagBtn")) {
+      playLudoSfx("tap");
+      const r = ludoState.mmErrorReport;
+      if (r) {
+        const text = `${r.title}\nকোথায় আটকাচ্ছে: ${r.stage}\nআসল কারণ: ${r.cause}\nকরণীয়: ${r.action}\n${r.tech}`;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text)
+            .then(() => ctxRef.helpers.showToast("রিপোর্ট কপি হয়েছে!", "success"))
+            .catch(() => ctxRef.helpers.showToast(text, "error"));
+        } else {
+          ctxRef.helpers.showToast("স্ক্রিনশট নিয়ে পাঠিয়ে দিন।", "info");
+        }
+      }
       return;
     }
 

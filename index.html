@@ -39,10 +39,10 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="BooyahDesk" />
-  <link rel="manifest" href="./manifest.json" />
-  <link id="appFaviconSvg" rel="icon" type="image/svg+xml" href="./icon.svg" />
-  <link rel="icon" type="image/png" sizes="192x192" href="./pwa-192x192.png" />
-  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.json" />
+  <link id="appFaviconSvg" rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
 
   <!-- Fonts: Hind Siliguri (Bengali + UI), Outfit (Display), JetBrains Mono (Tabular Numerals) -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -161,12 +161,12 @@
       </button>
 
       <div class="header-actions">
-        <button type="button" id="pwaInstallBtn" class="header-chip install-chip" aria-label="Install App">
+        <a id="pwaInstallBtn" href="#install-app" class="header-chip install-chip" role="button" aria-label="Install App">
           <svg viewBox="0 0 24 24" class="icon-sm" fill="none" stroke="currentColor" stroke-width="2">
             <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5m0 0l5-5m-5 5V3" />
           </svg>
           <span>Install App</span>
-        </button>
+        </a>
 
         <span id="headerNumericId" class="header-chip numeric-chip hidden" title="আপনার ইউজার আইডি">ID: #---</span>
 
@@ -1535,5 +1535,14 @@
   </div>
 
   <script type="module" src="./app.js"></script>
+  <script>
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", function () {
+        navigator.serviceWorker.register("/sw.js", { scope: "/", updateViaCache: "none" }).then(function (reg) {
+          if (reg && typeof reg.update === "function") reg.update().catch(function () {});
+        }).catch(function () {});
+      });
+    }
+  </script>
 </body>
 </html>

@@ -306,6 +306,8 @@ service cloud.firestore {
         && (!('coverUrl' in data) || (data.coverUrl is string && data.coverUrl.size() <= 200000))
         && (!('avatarId' in data) || (data.avatarId is string && data.avatarId.size() <= 24))
         && (!('bookmarkedMatches' in data) || (data.bookmarkedMatches is list && data.bookmarkedMatches.size() <= 50))
+        && (!('lastLudoBetMatchId' in data) || (data.lastLudoBetMatchId is string && data.lastLudoBetMatchId.size() <= 196))
+        && (!('lastLudoBetAmount' in data) || (data.lastLudoBetAmount is number && data.lastLudoBetAmount >= 0 && data.lastLudoBetAmount <= 50000))
         && (!('lastLudoClaimMatchId' in data) || (data.lastLudoClaimMatchId is string && data.lastLudoClaimMatchId.size() <= 196))
         && (!('lastLudoRefundMatchId' in data) || (data.lastLudoRefundMatchId is string && data.lastLudoRefundMatchId.size() <= 196))
         && (!('lastChallengeRefundId' in data) || (data.lastChallengeRefundId is string && data.lastChallengeRefundId.size() <= 196));
@@ -606,22 +608,21 @@ service cloud.firestore {
               && (!('lastLudoClaimMatchId' in existing()) || existing().lastLudoClaimMatchId != incoming().lastLudoClaimMatchId)
               && exists(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId))
               && existsAfter(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId))
-              && get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.winnerUid == uid
-              && get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.status == 'finished'
-              && get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.p1Paid == true
-              && get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.p2Paid == true
-              && get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.payoutClaimed == false
-              && getAfter(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.payoutClaimed == true
-              && (incoming().winningBalance - existing().winningBalance) >= (get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.winAmount - 0.01)
-              && (incoming().winningBalance - existing().winningBalance) <= (get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.winAmount + 0.01)
-              && (incoming().totalEarned - existing().totalEarned) >= (get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.winAmount - 0.01)
-              && (incoming().totalEarned - existing().totalEarned) <= (get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data.winAmount + 0.01)
+              && isValidLudoWinClaimData(
+                get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data,
+                getAfter(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoClaimMatchId)).data,
+                uid,
+                existing().winningBalance,
+                incoming().winningBalance,
+                existing().totalEarned,
+                incoming().totalEarned
+              )
               && incoming().totalWins == existing().totalWins + 1
               && incoming().matchesPlayed >= existing().matchesPlayed
               && incoming().matchesPlayed <= existing().matchesPlayed + 1
             )
             ||
-            // Ludo 1v1 Unstaked Match Timeout Self-Refund (P2 refund if P1 didn't stake in 5s)
+            // Ludo 1v1 Unstaked Match Timeout Self-Refund (P2 refund if P1 didn't stake in deadline)
             (
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'depositBalance', 'lastLudoRefundMatchId', 'updatedAt'
@@ -631,13 +632,60 @@ service cloud.firestore {
               && isValidId(incoming().lastLudoRefundMatchId)
               && (!('lastLudoRefundMatchId' in existing()) || existing().lastLudoRefundMatchId != incoming().lastLudoRefundMatchId)
               && exists(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId))
-              && get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.p2Uid == uid
-              && get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.p2Paid == true
-              && get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.p1Paid == false
-              && get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.status == 'staking'
-              && getAfter(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.status == 'cancelled'
-              && (incoming().depositBalance - existing().depositBalance) >= (get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.betAmount - 0.01)
-              && (incoming().depositBalance - existing().depositBalance) <= (get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data.betAmount + 0.01)
+              && existsAfter(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId))
+              && isValidLudoRefundClaimData(
+                get(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data,
+                getAfter(/databases/$(database)/documents/ludo_matches/$(incoming().lastLudoRefundMatchId)).data,
+                uid,
+                existing().depositBalance,
+                incoming().depositBalance
+              )
+            )
+            ||
+            // Ludo 1v1 Bet Stake (one-way DAG receipt: strictly debits lastLudoBetAmount with ZERO getAfter cycle)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'depositBalance', 'winningBalance', 'matchesPlayed',
+                'lifetime_spent', 'prime_level', 'prime_updated_at',
+                'lastLudoBetMatchId', 'lastLudoBetAmount', 'updatedAt'
+              ])
+              && incoming().depositBalance <= existing().depositBalance
+              && incoming().winningBalance <= existing().winningBalance
+              && incoming().matchesPlayed >= existing().matchesPlayed
+              && incoming().matchesPlayed <= existing().matchesPlayed + 1
+              && incoming().lastLudoBetMatchId is string
+              && isValidId(incoming().lastLudoBetMatchId)
+              && (!('lastLudoBetMatchId' in existing()) || existing().lastLudoBetMatchId != incoming().lastLudoBetMatchId)
+              && incoming().lastLudoBetAmount is number
+              && incoming().lastLudoBetAmount >= 5
+              && incoming().lastLudoBetAmount <= 50000
+              && isLudoBalanceDebitedData(existing(), incoming(), incoming().lastLudoBetAmount)
+              && (
+                !incoming().diff(existing()).affectedKeys().hasAny(['lifetime_spent', 'prime_level', 'prime_updated_at'])
+                || (
+                  (!('lifetime_spent' in incoming()) || (
+                    incoming().lifetime_spent is number
+                    && incoming().lifetime_spent >= existingSpent(existing())
+                    && (incoming().lifetime_spent - existingSpent(existing())) <= (((existing().depositBalance + existing().winningBalance) - (incoming().depositBalance + incoming().winningBalance)) + 0.01)
+                  ))
+                  && (!('prime_level' in incoming()) || (
+                    incoming().prime_level is number
+                    && incoming().prime_level >= existingPrimeLevel(existing())
+                    && incoming().prime_level <= 10
+                    && (
+                      incoming().prime_level == existingPrimeLevel(existing())
+                      || (
+                        ('lifetime_spent' in incoming())
+                        && incoming().prime_level <= expectedPrimeLevel(incoming().lifetime_spent)
+                      )
+                    )
+                  ))
+                  && (!('prime_updated_at' in incoming()) || (
+                    incoming().prime_updated_at is number
+                    && incoming().prime_updated_at >= 0
+                  ))
+                )
+              )
             )
           )
         )
@@ -666,7 +714,8 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.acceptedAtMs is number
           && request.time.toMillis() >= get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.acceptedAtMs + 900000
           && !existsAfter(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId))
-          && (incoming().depositBalance - existing().depositBalance) == get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.entryFee
+          && (incoming().depositBalance - existing().depositBalance) >= (get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.entryFee - 0.01)
+          && (incoming().depositBalance - existing().depositBalance) <= (get(/databases/$(database)/documents/custom_challenges/$(incoming().lastChallengeRefundId)).data.entryFee + 0.01)
         )
       );
 
@@ -1424,11 +1473,10 @@ service cloud.firestore {
               resource.data.creatorUid == request.auth.uid
               && resource.data.status == 'open'
               && (!('opponentUid' in resource.data) || resource.data.opponentUid == '')
-              && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastChallengeRefundId == challengeId
             )
             ||
             (
-              (resource.data.opponentUid == request.auth.uid || resource.data.creatorUid == request.auth.uid)
+              resource.data.opponentUid == request.auth.uid
               && resource.data.status == 'accepted'
               && resource.data.opponentUid is string && resource.data.opponentUid.size() >= 6
               && (!('roomProvided' in resource.data) || resource.data.roomProvided != true)
@@ -1441,7 +1489,6 @@ service cloud.firestore {
                 || !('roomPassword' in get(/databases/$(database)/documents/custom_challenges/$(challengeId)/private/room).data)
                 || get(/databases/$(database)/documents/custom_challenges/$(challengeId)/private/room).data.roomPassword == ''
               )
-              && getAfter(/databases/$(database)/documents/users/$(resource.data.opponentUid)).data.lastChallengeRefundId == challengeId
             )
           )
         )
@@ -1747,8 +1794,7 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/community_polls/$(pollId)).data.active == true
           && incoming().optionIndex is int
           && incoming().optionIndex >= 0
-          && incoming().optionIndex < get(/databases/$(database)/documents/community_polls/$(pollId)).data.options.size()
-          && getAfter(/databases/$(database)/documents/community_polls/$(pollId)).data.totalVotes == get(/databases/$(database)/documents/community_polls/$(pollId)).data.totalVotes + 1;
+          && incoming().optionIndex < get(/databases/$(database)/documents/community_polls/$(pollId)).data.options.size();
         allow update: if isValidId(pollId)
           && isValidId(uid)
           && isOwner(uid)
@@ -1763,8 +1809,7 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/community_polls/$(pollId)).data.active == true
           && incoming().optionIndex is int
           && incoming().optionIndex >= 0
-          && incoming().optionIndex < get(/databases/$(database)/documents/community_polls/$(pollId)).data.options.size()
-          && getAfter(/databases/$(database)/documents/community_polls/$(pollId)).data.totalVotes == get(/databases/$(database)/documents/community_polls/$(pollId)).data.totalVotes;
+          && incoming().optionIndex < get(/databases/$(database)/documents/community_polls/$(pollId)).data.options.size();
         allow delete: if isValidId(pollId) && isValidId(uid) && hasAdminPerm('community_chat');
       }
     }
@@ -1864,6 +1909,13 @@ service cloud.firestore {
         && (data.expiresAtMs - data.createdAtMs) <= 90000;
     }
 
+    function isLudoQueueMatchAfterValid(mAfter, uid, existingData) {
+      return mAfter.p1Uid == uid
+        && mAfter.p2Uid == request.auth.uid
+        && mAfter.tierId == existingData.tierId
+        && mAfter.betAmount == existingData.betAmount;
+    }
+
     match /ludo_queue/{uid} {
       allow get: if isValidId(uid) && isSignedIn();
       allow list: if hasAnyAdminPerm(['ludo_settings', 'matches', 'overview']) || (isSignedIn() && (resource.data.status == 'waiting' || resource.data.uid == request.auth.uid));
@@ -1885,17 +1937,18 @@ service cloud.firestore {
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'matchId', 'matchedWithUid', 'updatedAtMs'])
               && ('matchId' in incoming()) && isValidId(incoming().matchId)
               && existsAfter(/databases/$(database)/documents/ludo_matches/$(incoming().matchId))
-              && getAfter(/databases/$(database)/documents/ludo_matches/$(incoming().matchId)).data.p1Uid == uid
-              && getAfter(/databases/$(database)/documents/ludo_matches/$(incoming().matchId)).data.p2Uid == request.auth.uid
-              && getAfter(/databases/$(database)/documents/ludo_matches/$(incoming().matchId)).data.tierId == existing().tierId
-              && getAfter(/databases/$(database)/documents/ludo_matches/$(incoming().matchId)).data.betAmount == existing().betAmount
+              && isLudoQueueMatchAfterValid(
+                getAfter(/databases/$(database)/documents/ludo_matches/$(incoming().matchId)).data,
+                uid,
+                existing()
+              )
             )
           )
         )
       );
       allow delete: if isValidId(uid) && (
-        hasAnyAdminPerm(['ludo_settings', 'matches', 'overview'])
-        || isOwner(uid)
+        isOwner(uid)
+        || hasAnyAdminPerm(['ludo_settings', 'matches', 'overview'])
         || (isSignedIn() && resource.data.expiresAtMs is number && request.time.toMillis() > resource.data.expiresAtMs + 10000)
       );
     }
@@ -1934,17 +1987,68 @@ service cloud.firestore {
       return arr[0] == 56 && arr[1] == 56 && arr[2] == 56 && arr[3] == 56;
     }
 
-    function isValidLudoTierMatch(data) {
-      return (
-        !exists(/databases/$(database)/documents/app_config/public)
-        || !('ludoTierMap' in get(/databases/$(database)/documents/app_config/public).data)
-        || !(data.tierId in get(/databases/$(database)/documents/app_config/public).data.ludoTierMap)
-        || (
-          get(/databases/$(database)/documents/app_config/public).data.ludoTierMap[data.tierId].active == true
-          && data.betAmount == get(/databases/$(database)/documents/app_config/public).data.ludoTierMap[data.tierId].betAmount
-          && data.winAmount == get(/databases/$(database)/documents/app_config/public).data.ludoTierMap[data.tierId].winAmount
-        )
+    function isInitialLudoTokens(arr) {
+      return arr is list
+        && arr.size() == 4
+        && arr[0] == -1 && arr[1] == -1 && arr[2] == -1 && arr[3] == -1;
+    }
+
+    function isLudoDeltaInRange(delta, target) {
+      return delta >= (target - 0.01) && delta <= (target + 0.01);
+    }
+
+    function isLudoBalanceDebitedData(uBefore, uAfter, betAmount) {
+      return isLudoDeltaInRange(
+        (uBefore.depositBalance + uBefore.winningBalance)
+          - (uAfter.depositBalance + uAfter.winningBalance),
+        betAmount
       );
+    }
+
+    function isLudoUserBetReceiptMatch(uAfter, matchId, betAmount) {
+      return ('lastLudoBetMatchId' in uAfter)
+        && uAfter.lastLudoBetMatchId == matchId
+        && ('lastLudoBetAmount' in uAfter)
+        && uAfter.lastLudoBetAmount == betAmount;
+    }
+
+    function isValidLudoWinClaimData(mBefore, mAfter, uid, oldWin, newWin, oldEarn, newEarn) {
+      return mBefore.winnerUid == uid
+        && mBefore.status == 'finished'
+        && mBefore.p1Paid == true
+        && mBefore.p2Paid == true
+        && mBefore.payoutClaimed == false
+        && mAfter.payoutClaimed == true
+        && isLudoDeltaInRange(newWin - oldWin, mBefore.winAmount)
+        && isLudoDeltaInRange(newEarn - oldEarn, mBefore.winAmount);
+    }
+
+    function isValidLudoRefundClaimData(mBefore, mAfter, uid, oldDep, newDep) {
+      return mBefore.p2Uid == uid
+        && mBefore.p2Paid == true
+        && mBefore.p1Paid == false
+        && mBefore.status == 'staking'
+        && mAfter.status == 'cancelled'
+        && isLudoDeltaInRange(newDep - oldDep, mBefore.betAmount);
+    }
+
+    function isValidLudoTierEntry(data, tier) {
+      return tier is map
+        && tier.active == true
+        && data.betAmount == tier.betAmount
+        && data.winAmount == tier.winAmount;
+    }
+
+    function isValidLudoTierMatchWithCfg(data, cfgData) {
+      return !('ludoTierMap' in cfgData)
+        || !(cfgData.ludoTierMap is map)
+        || !(data.tierId in cfgData.ludoTierMap)
+        || isValidLudoTierEntry(data, cfgData.ludoTierMap[data.tierId]);
+    }
+
+    function isValidLudoTierMatch(data) {
+      return !exists(/databases/$(database)/documents/app_config/public)
+        || isValidLudoTierMatchWithCfg(data, get(/databases/$(database)/documents/app_config/public).data);
     }
 
     function isValidLudoMatch(data, matchId) {
@@ -2003,20 +2107,13 @@ service cloud.firestore {
         && incoming().p2Paid == true
         && incoming().payoutClaimed == false
         && incoming().turnSequence == 0
-        && incoming().tokens.p1 == [-1, -1, -1, -1]
-        && incoming().tokens.p2 == [-1, -1, -1, -1]
-        && (
-          (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
-            + get(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
-          - (getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
-            + getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
-        ) >= (incoming().betAmount - 0.01)
-        && (
-          (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
-            + get(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
-          - (getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
-            + getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
-        ) <= (incoming().betAmount + 0.01);
+        && isInitialLudoTokens(incoming().tokens.p1)
+        && isInitialLudoTokens(incoming().tokens.p2)
+        && isLudoUserBetReceiptMatch(
+          getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data,
+          matchId,
+          incoming().betAmount
+        );
 
       allow update: if isValidId(matchId) && isValidLudoMatch(incoming(), matchId) && (
         hasAnyAdminPerm(['ludo_settings', 'matches', 'overview']) || (
@@ -2043,18 +2140,11 @@ service cloud.firestore {
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'p1Paid', 'status', 'startedAtMs', 'turnStartedAtMs', 'turnDeadlineMs', 'p1LastSeenMs', 'updatedAtMs'
               ])
-              && (
-                (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
-                  + get(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
-                - (getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
-                  + getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
-              ) >= (existing().betAmount - 0.01)
-              && (
-                (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
-                  + get(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
-                - (getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.depositBalance
-                  + getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.winningBalance)
-              ) <= (existing().betAmount + 0.01)
+              && isLudoUserBetReceiptMatch(
+                getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data,
+                matchId,
+                existing().betAmount
+              )
             )
             ||
             // Transition 2: P2 Cancels Unstaked Match After 5s Deadline (P2 gets refunded)
@@ -2141,7 +2231,6 @@ service cloud.firestore {
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'payoutClaimed', 'payoutClaimedAtMs', 'updatedAtMs'
               ])
-              && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastLudoClaimMatchId == matchId
             )
           )
         )
